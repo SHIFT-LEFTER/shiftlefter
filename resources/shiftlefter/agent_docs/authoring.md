@@ -98,6 +98,26 @@ Never wrap a mutation in it; never poll a bare negation (waiting-for-gone =
 poll a negated predicate, explicitly). `(step/timing ctx)` reads the budget
 without polling.
 
+**Negative checks never wait — assert a settled marker first.** `should not
+see X` answers at once: present → fail, absent → pass, whether X is a plain
+element or a scoped one (inside a collection instance, under an intent
+`:root`, in an intent that owns a collection). There is no "wait until X is
+gone" frame. So an absence asserted right after an action can pass against
+the page that has not re-rendered yet. Assert a POSITIVE marker of the
+settled state first — it polls — then the absence:
+
+```gherkin
+When :visitor clicks Feed.previews[3].readMore
+And :visitor waits for Article.title             # the settled marker — polls
+Then :visitor should not see Article.commentBody  # the absence — answers at once
+```
+
+Every positive frame polls on absence of any kind until the step deadline — a
+plain element the driver cannot find, a scoped element whose container is not
+rendered yet — and a deadline that passes with the element still absent is a
+FAILED verdict on both backends. On Playwright the driver's own auto-wait is
+bound to the same deadline, never its 30 s default.
+
 Footnote — the nil-to-continue form (`(step/poll-until ctx #(when done? …))`,
 no `:until`) still works, since the default test is truthiness, but it
 **leaves `:last-value` empty on timeout**: a predicate that returns nil to
@@ -146,14 +166,20 @@ alone.
 (config, features, glossaries, steps) lives in the project's `sl/` directory,
 and config-declared paths resolve from it (so `"steps/"` means `sl/steps/`).
 Note `:step-paths` lives **under `:runner`** — a top-level `:step-paths` is
-ignored. This is one instance of a general lint: any plausible key placed at
-the top level (`:step-paths`, `:junit-xml`, `:dialect`, `:unknown-subject`,
-…) is ignored by every reader, and the runner warns with the correct nested
-path (`did you mean [:runner :step-paths]?`); a key it cannot place gets a
-plain unknown-key warning. Warnings, never errors — a newer config must
-still run on an older version. Under `--edn` the same lints ride the record
-as `:config-lints`, and `sl orient` reports them too. (Warned since 0.5.2;
-older versions ignore silently.)
+refused. Every config key is checked, at every level: a key its block does
+not read is a planning error (exit 2) naming where it sits, what that block
+takes, and the likeliest key you meant. A known nested key placed at the top
+level gets the path it belongs at (`did you mean [:runner :step-paths]?`); a
+misspelled one inside a block gets the near spelling (`[:runner] has unknown
+key :max-paralel — … did you mean :max-parallel?`). Values are checked
+against their spec too (`[:runner :halt-on-observation-failure] must be
+false or true or one of :group :run, got: :runn`). Two warnings remain
+warnings: `:default` written as a key inside a full interface map, and a
+costume declared on an adapter that cannot wear one. Under `--edn` those
+ride the record as `:config-lints`, `sl orient` reports them too, and the
+HTML report lists them under "Warnings"; the JUnit file carries the same
+lines as `<system-err>` on each feature suite. (Top-level keys warned from
+0.5.2 to 0.5.7; refused since 0.5.8.)
 
 ```clojure
 {:runner {:step-paths ["steps/"]}
@@ -221,12 +247,45 @@ the message — because exit 0 is existential.
 |-------|-----|
 | `(defstep #"..." [n] ...)` | `(defstep #"..." [ctx n] ...)` — `ctx` is always first |
 | Forget to return `ctx` | Return `ctx` or `(assoc ctx ...)` from every step |
-| `:step-paths` at config top level (warned since 0.5.2, ignored either way) | Nest it under `:runner` |
+| `:step-paths` at config top level (a planning error since 0.5.8) | Nest it under `:runner` |
 | `When :login-form submits` | Subjects are actors: `When :user/alice clicks Login.submit` |
 | Compare a capture as a number | `(parse-long n)` first — captures are strings |
 | Hand-roll `Thread/sleep` or a polling loop in a step | `(step/poll-until ctx observe {:until done?})` — rides the `:timing` ladder, fails legibly with the last observation aboard |
 | Poll with a predicate that returns nil to keep going | Return what you observed and pass `:until` — a nil-idiom timeout carries no `:last-value` (the record's `:hint` says so) |
 | Retry a click/type/send that "flakes" | Mutations never retry — fix the oracle before it, or the app |
+| `clears X` then `fills X with '…'` to set a field | `fills` already replaces (both backends); reach for `types '…' into X` only when the page reacts per keystroke (typeahead, masked inputs) — it appends with real key events |
+| Empty a field and save it | `clears X`, then the save. On both backends the page hears an `input` event, so a form that keeps its own model (Angular, React, Vue) saves the empty value. A read-only or disabled field is refused, not skipped |
+
+## Handing a page from one actor to another
+
+When one actor makes or reaches a thing and another must open the same
+thing (Alice publishes an article, Bob visits it), the page ADDRESS is the
+handle. Capture it from the first actor's browser and hand the binding to
+the second:
+
+```gherkin
+When :member/alice clicks Editor.publish
+And  :member/alice captures the page address path matching /(?<articleAddress>\/article\/.+)/
+And  :member/bob   opens the browser to {articleAddress}
+Then :member/bob   should be on {articleAddress}
+```
+
+- A `(?<name>...)` group in the pattern becomes the `{name}` binding. The
+  dry run checks every `{name}` has a producer before anything runs.
+- The capture polls, so a single-page app that moves the address after the
+  click returns is waited for (the verification budget, 3 s by default).
+- A captured path or whole address goes straight into `opens the browser
+  to {name}` and `should be on {name}`.
+- Write a pattern only the DESTINATION matches. The step reads the address
+  the browser has now, and a pattern that also fits the address being left
+  binds the old value at once.
+- Each actor has its own browser session; nothing else is shared, so the
+  binding is the only thing that crosses.
+
+The frames (whole address, path, a query parameter raw or decoded,
+fragment) are in `sl agent-doc builtins` under "captures the page
+address"; the long form for a person is `docs/multiple-actors.md`,
+"Handing a page from one member to another".
 
 ## URL assertions beyond the built-in frames
 
@@ -234,13 +293,22 @@ the message — because exit 0 is existential.
 string ignored (query is state, not region), host ignored, trailing slash
 normalized. **Quoted = literal, always; bare = ref**: a bare intent name
 (`should be on Feed`) resolves via the intent's `:location`; a quoted value
-(`should be on '/feed'`) is a literal. `should be on exactly '<url>'` asserts the exact resource + state
+(`should be on '/feed'`) is a literal. A path pattern (`/article/:slug`,
+`/docs/*`) is declared on an intent's `:location :path` and reached by the
+bare name; in a quoted value or a captured `{binding}`, `*` and `:slug` are
+just characters (`should be on '/files/*'` is on the region only at
+`/files/*`). `should be on exactly '<url>'` asserts the exact resource + state
 structurally: full URL required, path and fragment exact, query compared as a
 multimap — cross-key order insignificant, duplicate-key value order
 significant. It takes a quoted literal or a captured `{binding}` token
 (`should be on exactly {resetLink}`); bare intent names stay region-only.
 
-Anything more exotic — percent-encoding normalization, host-case rules,
+Both frames read the address the browser reports, which is already in the
+form the URL standard gives it. A few characters it leaves raw, such as
+`|`, `{`, `}` and `^` in a query, or a `%` that starts no escape, are
+percent-encoded for the comparison only, on both sides. So `/a|b` and
+`/a%7Cb` compare equal; nothing else is normalized and nothing is
+decoded. Anything more exotic — percent-encoding normalization, host-case rules,
 byte-exact string comparison — is deliberately not built in. Write a custom
 step assertion (`defstep` + the browser's current URL) for the case at hand,
 or petition for a third frame if the need is general.

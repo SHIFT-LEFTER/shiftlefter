@@ -79,7 +79,7 @@ source.
 ### Adapters
 
 - `:etaoin` — provides `:shiftlefter.browser.protocol/IBrowser`
-- `:playwright` — provides `:shiftlefter.browser.protocol/IBrowser` (not bundled — add com.microsoft.playwright/playwright {:mvn/version "1.50.0"} to your deps.edn, or drop the resolved jars in sl/lib/; see docs/INSTALL-TIERS.md)
+- `:playwright` — provides `:shiftlefter.browser.protocol/IBrowser` (not bundled — add com.microsoft.playwright/playwright {:mvn/version "1.65.0"} to your deps.edn, or drop the resolved jars in sl/lib/; see docs/INSTALL-TIERS.md)
 
 ### Verbs
 
@@ -95,14 +95,24 @@ source.
 - frame `:at-exactly` — schema (not a step): S is on exactly O — O: literal URL
   - bind with: `:alice should be on exactly '/dashboard?tab=1'`
 
-#### `:capture` — Observe an element's text and bind its declared shape's named groups
+#### `:capture` — Observe an element's text or the page address and bind the pattern's named groups
 
+- frame `:address` — schema (not a step): S captures the page address matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address`
+  - bind with: `:alice captures the page address matching /(?<articleAddress>\/article\/.+)/`
+- frame `:decoded-parameter` — schema (not a step): S captures the decoded page address parameter NAME matching MATCH — args `:name` (literal or `{binding}`), `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-parameter-decoded`
+  - bind with: `:alice captures the decoded page address parameter 'q' matching /(?<q>.*)/`
 - frame `:default` — schema (not a step): S captures O
   - bind with: `:alice captures Checkout.total`
+- frame `:fragment` — schema (not a step): S captures the page address fragment matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-fragment`
+  - bind with: `:alice captures the page address fragment matching /(?<anchor>.*)/`
 - frame `:matching` — schema (not a step): S captures O matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings)
   - bind with: `:alice captures {:id "total"} matching /(?<amount>[0-9.]+)/`
+- frame `:parameter` — schema (not a step): S captures the page address parameter NAME matching MATCH — args `:name` (literal or `{binding}`), `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-parameter`
+  - bind with: `:alice captures the page address parameter 'tab' matching /(?<tab>.*)/`
+- frame `:path` — schema (not a step): S captures the page address path matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-path`
+  - bind with: `:alice captures the page address path matching /(?<articlePath>\/article\/.+)/`
 
-#### `:clear` — Clear input field contents
+#### `:clear` — Empty an input field so the page hears about it (an input event fires, as when a person deletes the text)
 
 - frame `:default` — schema (not a step): S clears O
   - bind with: `:alice clears {:id "search"}`
@@ -127,9 +137,9 @@ source.
 - frame `:to` — schema (not a step): S drags O to TARGET — args `:target`
   - bind with: `:alice drags {:id "card"} to {:id "done-column"}`
 
-#### `:fill` — Enter text into an input field
+#### `:fill` — Replace the field's text with the given value
 
-- frame `:with` — schema (not a step): S fills O with VALUE — args `:value` (literal or `{binding}`)
+- frame `:with` — schema (not a step): S fills O with VALUE — args `:value` (literal or `{binding}`) — note: the two browser backends type differently: WebDriver empties the field with real key presses and then sends a key event per character; Playwright sets the value with one input event and no key events (use `types … into` for per-character key events on both)
   - bind with: `:alice fills {:id "email"} with 'alice@example.com'`
 
 #### `:hover` — Hover the mouse over an element (delegates to the move-to kernel op)
@@ -167,7 +177,7 @@ source.
 - frame `:invisible` — schema (not a step): S does not see O
   - bind with: `:alice should not see {:id "error"}`
 
-#### `:press` — Press a single keyboard key; the key is the object
+#### `:press` — Press a single keyboard key — to the focused element, or the page when nothing is focused; the key is the object
 
 - frame `:default` — schema (not a step): S presses O — O: key name (closed W3C KeyboardEvent.key set) or quoted single character
   - bind with: `:alice presses Enter`
@@ -204,9 +214,9 @@ source.
   - bind with: `:alice should see {:id "link"} with attribute 'href' equal to '/home'`
 - frame `:count` — schema (not a step): S sees COUNT O — args `:count`
   - bind with: `:alice should see 3 {:css ".row"} elements`
-- frame `:disabled` — schema (not a step): S sees O disabled
+- frame `:disabled` — schema (not a step): S sees O disabled — note: the two browser backends differ on an aria-disabled control (WebDriver: the native HTML state; Playwright: also aria-disabled) — docs/INSTALL-TIERS.md § Errata, sl-d5c4
   - bind with: `:alice should see {:id "submit"} disabled`
-- frame `:enabled` — schema (not a step): S sees O enabled
+- frame `:enabled` — schema (not a step): S sees O enabled — note: the two browser backends differ on an aria-disabled control (WebDriver: the native HTML state; Playwright: also aria-disabled) — docs/INSTALL-TIERS.md § Errata, sl-d5c4
   - bind with: `:alice should see {:id "submit"} enabled`
 - frame `:matching` — schema (not a step): S sees O matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings)
   - bind with: `:alice should see {:id "total"} matching /\d+ items/`
@@ -235,8 +245,17 @@ source.
 
 #### `:switch-window` — Switch to another browser window or tab
 
+- frame `:address-contains` — schema (not a step): S switches to the window whose address contains TEXT — args `:text` (literal or `{binding}`) — implicit object `:window`
+  - bind with: `:alice switches to the window whose address contains '/panel'`
+- frame `:address-matches` — schema (not a step): S switches to the window whose address matches MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:window`
+  - bind with: `:alice switches to the window whose address matches /#\/(settings|login)?$/`
 - frame `:default` — schema (not a step): S switches to the next window — implicit object `:window`
   - bind with: `:alice switches to the next window`
+
+#### `:type` — Append text with one key event per character (typeahead, masked inputs)
+
+- frame `:into` — schema (not a step): S types VALUE into O — args `:value` (literal or `{binding}`)
+  - bind with: `:alice types 'ada' into {:id "search"}`
 
 #### `:wait` — Pause until a condition is met or a duration elapses
 
@@ -258,6 +277,11 @@ source.
 - `:([\w./-]+) accepts the alert` → `:accept-alert`/`:default` `(type :web)`
 - `:([\w./-]+) captures ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:capture`/`:default` `(type :web)`
 - `:([\w./-]+) captures ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\}) matching (/.+/|[^\s/]\S*)` → `:capture`/`:matching` `(type :web)`
+- `:([\w./-]+) captures the decoded page address parameter ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\}) matching (/.+/|[^\s/]\S*)` → `:capture`/`:decoded-parameter` `(type :web)`
+- `:([\w./-]+) captures the page address fragment matching (/.+/|[^\s/]\S*)` → `:capture`/`:fragment` `(type :web)`
+- `:([\w./-]+) captures the page address matching (/.+/|[^\s/]\S*)` → `:capture`/`:address` `(type :web)`
+- `:([\w./-]+) captures the page address parameter ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\}) matching (/.+/|[^\s/]\S*)` → `:capture`/`:parameter` `(type :web)`
+- `:([\w./-]+) captures the page address path matching (/.+/|[^\s/]\S*)` → `:capture`/`:path` `(type :web)`
 - `:([\w./-]+) clears ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:clear`/`:default` `(type :web)`
 - `:([\w./-]+) clicks ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:click`/`:default` `(type :web)`
 - `:([\w./-]+) dismisses the alert` → `:dismiss-alert`/`:default` `(type :web)`
@@ -295,6 +319,9 @@ source.
 - `:([\w./-]+) switches to frame ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:switch-frame`/`:into` `(type :web)`
 - `:([\w./-]+) switches to the main frame` → `:switch-frame`/`:main` `(type :web)`
 - `:([\w./-]+) switches to the next window` → `:switch-window`/`:default` `(type :web)`
+- `:([\w./-]+) switches to the window whose address contains ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\})` → `:switch-window`/`:address-contains` `(type :web)`
+- `:([\w./-]+) switches to the window whose address matches (/.+/|[^\s/]\S*)` → `:switch-window`/`:address-matches` `(type :web)`
+- `:([\w./-]+) types ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\}) into ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:type`/`:into` `(type :web)`
 - `:([\w./-]+) waits (\d+(?:\.\d+)?) seconds?` → `:wait`/`:duration` `(type :web)`
 - `:([\w./-]+) waits for ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:wait`/`:for-element` `(type :web)`
 - `:([\w./-]+) waits for ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\}) to show ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\})` → `:wait`/`:for-text` `(type :web)`

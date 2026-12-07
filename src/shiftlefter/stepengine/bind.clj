@@ -48,6 +48,7 @@
   (:require [clojure.spec.alpha :as s]
             [clojure.spec.gen.alpha :as gen]
             [clojure.string :as str]
+            [shiftlefter.config :as config]
             [shiftlefter.intent.state :as intent-state]
             [shiftlefter.stepengine.annotations :as annotations]
             [shiftlefter.stepengine.costume-lint :as costume-lint]
@@ -297,16 +298,6 @@
   [interfaces declared]
   (or (get-in interfaces [declared :type]) declared))
 
-(defn- instances-of-type
-  "Sorted names of configured interface instances whose :type is `iface-type`.
-   An entry without :type reads as an instance of the type named by its own
-   key (the run path never normalizes config, so type-less entries exist)."
-  [interfaces iface-type]
-  (->> interfaces
-       (keep (fn [[nm idef]] (when (= iface-type (or (:type idef) nm)) nm)))
-       sort
-       vec))
-
 (defn- resolve-instance
   "Resolve the execution-target interface INSTANCE for a matched step
    (sl-s2oa). The instance is what capability keys, provisioning, and
@@ -327,23 +318,22 @@
   [interfaces declared iface-type]
   (if declared
     {:instance declared}
-    (let [instances (instances-of-type interfaces iface-type)]
+    ;; The rule itself lives in config/default-instance (shared with the
+    ;; derived-denials declarations since sl-snuc); only the type-as-name
+    ;; fallback and the error's wording are the binder's.
+    (let [{:keys [instance ambiguous]} (config/default-instance interfaces iface-type)]
       (cond
-        (= 1 (count instances)) {:instance (first instances)}
-        (empty? instances) {:instance iface-type}
-        ;; 2+ instances: the type-named entry is the zero-config default
-        ;; (instances-of-type already applied the name-as-type fallback,
-        ;; so membership is the guard against a shadowing renamed entry)
-        (some #(= iface-type %) instances) {:instance iface-type}
-        :else {:error {:type :bind/ambiguous-instance
-                       :interface-type iface-type
-                       :candidates instances
-                       :message (str "Step of interface type " iface-type
-                                     " could execute on " (count instances)
-                                     " configured instances " (pr-str instances)
-                                     " and none is the type-named default."
-                                     " Annotate the step with an instance,"
-                                     " e.g. [" (first instances) "].")}}))))
+        instance {:instance instance}
+        ambiguous {:error {:type :bind/ambiguous-instance
+                           :interface-type iface-type
+                           :candidates ambiguous
+                           :message (str "Step of interface type " iface-type
+                                         " could execute on " (count ambiguous)
+                                         " configured instances " (pr-str ambiguous)
+                                         " and none is the type-named default."
+                                         " Annotate the step with an instance,"
+                                         " e.g. [" (first ambiguous) "].")}}
+        :else {:instance iface-type}))))
 
 (defn bind-step
   "Bind a pickle step to stepdefs.

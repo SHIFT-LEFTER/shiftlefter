@@ -1,6 +1,6 @@
 # ShiftLefter examples — the on-ramp
 
-Nine self-contained example projects, ordered as a learning path. The arc
+Ten self-contained example projects, ordered as a learning path. The arc
 follows ShiftLefter's two layers. **01 is the parser layer**: any Gherkin file,
 no config, no step definitions. **From 02 on, every step is typed** — it binds
 to a built-in or a `defstep` and is validated against the project glossary at
@@ -11,10 +11,10 @@ steps bind to nothing is a planning result (exit 2), not a way of running.
 
 Two kinds of run command, depending on the example:
 
-- **`sl …`** — examples 01–03 and 07 use the installed CLI. The release zip puts
+- **`sl …`** — examples 01–03, 07 and 09 use the installed CLI. The release zip puts
   `sl` on your PATH; **in a checkout of this repo, substitute `bin/sl`**
   (it runs the built jar — build once with `clojure -T:build uberjar`).
-- **`clj -M:demo`** — examples 04–06 are mini-projects that pull the
+- **`clj -M:demo`** — examples 04–06 and 08 are mini-projects that pull the
   framework via `:local/root` and stand up their own fixture server. Run
   from the example's directory so its `sl/` project resolves.
 
@@ -34,12 +34,16 @@ see the root README's CLI section.
 | 05 | [`05-nested-self-rooted/`](05-nested-self-rooted/) | Nested intent addressing — a self-rooted component mounted in two regions | `clj -M:demo` | ChromeDriver |
 | 06 | [`06-nested-parent-anchored/`](06-nested-parent-anchored/) | Nested intent addressing — parent-anchored collections (the reused-card pattern) | `clj -M:demo` | ChromeDriver |
 | 07 | [`07-custom-capture-kind/`](07-custom-capture-kind/) | Extend the framework: your adapter contributes a capture kind — evidence lands in the envelope and report | `sl run sl/features/` | nothing |
+| 08 | [`08-parametric-regions/`](08-parametric-regions/) | Parametric named locations — `:name` segments and a trailing splat; `should be on Item` on a URL nobody typed, reached by affordance | `clj -M:demo` | ChromeDriver |
+| 09 | [`09-derived-denials/`](09-derived-denials/) | Derived denials — declare who is allowed where once; every denial derived and checked in a browser as each user type; a three-role site built to be broken on purpose, one edit per verdict — fully offline | `sl run` | ChromeDriver |
 
 Suggested order: top to bottom. 01–03 need no Clojure knowledge; 04 is
 where you first write orchestration code of your own (02/02b ship a small
-ready-made `setup.clj` you can read but don't need to touch); 05–06 are
-the intent-addressing deep end; 07 is the extend-the-framework capstone —
-and, browser-free, it runs with nothing installed.
+ready-made `setup.clj` you can read but don't need to touch); 05–06 and 08
+are the intent-addressing deep end; 07 is the extend-the-framework
+capstone — and, browser-free, it runs with nothing installed; 09 is the
+access-control capstone, a declaration the run turns into a matrix of
+denials and checks for you.
 
 ## Reference (not part of the path)
 

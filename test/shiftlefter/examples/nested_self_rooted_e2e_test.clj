@@ -30,7 +30,7 @@
 ;; -----------------------------------------------------------------------------
 
 (defn- flat-timeline-assertions
-  "Shared by the etaoin validator and the playwright × strategy variants
+  "Shared by the etaoin validator and the playwright × `:members` variants
    (sl-tnx) — same assertions, same live DOM, whichever backend resolves."
   [browser resolve]
   (testing "self-rooted Post indexes via :root with no parent :selector"
@@ -123,21 +123,21 @@
         (nearest-enclosing-instance-assertions browser resolve)))))
 
 ;; -----------------------------------------------------------------------------
-;; Playwright × pruning-strategy variants (sl-tnx): the same assertion bodies
-;; against the same live DOM, resolved by the Playwright backend under both
-;; strategies — :fast (fused evaluateHandle, ElementHandle snapshots) and
-;; :safe (retained per-candidate Locator filter). Neither path had ever been
-;; verified against a real DOM before this bead.
+;; Playwright × `:members` variants (sl-tnx, sl-x7rw): the same assertion
+;; bodies against the same live DOM, resolved by the Playwright backend under
+;; both modes — :found (fused evaluateHandle, ElementHandle snapshots) and
+;; :current (one Locator through the registered pruning engine, a member its
+;; n-th item).
 ;; -----------------------------------------------------------------------------
 
 (deftest ^:e2e self-rooted-resolution-playwright
   (if-not h/live-playwright?
     (is true "skipped — SHIFTLEFTER_LIVE_PLAYWRIGHT not set")
-    (doseq [pruning [:fast :safe]]
-      (testing (str "pruning strategy " pruning)
+    (doseq [members [:found :current]]
+      (testing (str ":members " members)
         (h/run-against
          {:intents-dir intents-dir :pages [:feed] :path "/feed"
-          :adapter :playwright :pruning pruning}
+          :adapter :playwright :members members}
          (fn [browser _intents resolve]
            (flat-timeline-assertions browser resolve)
            (nested-descent-assertions browser resolve)

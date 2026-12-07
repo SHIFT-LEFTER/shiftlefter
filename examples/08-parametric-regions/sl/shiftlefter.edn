@@ -1,0 +1,15 @@
+;; ShiftLefter config — parametric regions demo (sl-5va3 example 08).
+;;
+;; One interface (:web via Etaoin). The subjects + intents glossaries are
+;; discovered at the conventional paths next to this config
+;; (glossary/subjects.edn, glossary/intents/) and loaded at startup (runner
+;; Stage 1b). setup.clj stands up the fixture server.
+;;
+;; :base-url — the environmental HOST half of named locations; the semantic
+;; PATH (literal, `:name` or `*`) lives on each intent's :location. Must match
+;; setup.clj's fixed port.
+{:interfaces {:web {:type :web :adapter :etaoin
+                    :config {:base-url "http://localhost:9093"}}}
+ :enforcement {:unknown-subject :error
+               :unknown-verb    :warn
+               :unknown-interface :error}}

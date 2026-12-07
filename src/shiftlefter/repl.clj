@@ -52,7 +52,9 @@
    ### is relaunched on connect, sl-t8bj)
    - `init-costume!`    — create new costume
    - `connect-costume!` — reconnect to existing costume
-   - `relaunch-costume!` — launch-only reopen of an existing costume (human re-login)
+   - `launch-costume!`  — open an existing costume's Chrome for a person, nothing attached
+   - `hand-over-costume!` — give a costume a person opened to runs, still open and logged in
+   - `close-costume!`   — shut a costume's Chrome down cleanly (keeps its cookies)
    - `destroy-costume!` — delete costume (refuses while live; `{:force true}` kills)
    - `list-costumes`    — list all costumes with status
 
@@ -465,7 +467,9 @@
             ;; :provisioning, :max-parallel and :halt-on-observation-failure
             ;; (sl-kowi) — skipped here ON PURPOSE: repl/run stays lazy +
             ;; sequential (sl-vmc5) while sl run defaults :eager, and it
-            ;; runs one scenario (nothing to halt). A new engine-consumed
+            ;; runs one scenario (nothing to halt) — and :step-delay-ms
+            ;; (sl-pc58), demo pacing for a watched `sl run`: a person at
+            ;; the REPL steps by hand. A new engine-consumed
             ;; exec-opt added
             ;; there must be hand-mirrored here — or its omission
             ;; recorded — and vice versa.
@@ -474,6 +478,7 @@
                   results (exec/execute-suite plans
                                               {:interfaces (:interfaces config)
                                                :timing (:timing config)
+                                               :enforcement (config/get-enforcement config)
                                                :run-seed run-seed})]
               {:status :ok
                :results results
@@ -778,7 +783,7 @@
    Example:
    ```clojure
    (init-costume! :finance)
-   ;; => {:status :launched :costume :finance :port 9222 :pid 12345}
+   ;; => {:status :launched :costume :finance :port 51234 :pid 12345}
    ;; Log in, then (connect-costume! :finance) to attach.
    ```
 
@@ -806,7 +811,7 @@
    ```clojure
    ;; After JVM restart
    (connect-costume! :finance)
-   ;; => {:status :connected :costume :finance :port 9222 ...}
+   ;; => {:status :connected :costume :finance :port 51234 ...}
    ```
 
    See `shiftlefter.costume/connect-costume!` for full documentation."
@@ -816,33 +821,52 @@
       (swap! connected-subjects assoc costume-name {:browser (:browser result)}))
     result))
 
-(defn relaunch-costume!
-  "Launch-only relaunch of an existing costume — the human re-login flow.
-
-   Opens the costume's Chrome with NO WebDriver session attached, so a
-   human can re-authenticate an expired credential. The arc:
+(defn launch-costume!
+  "Open an existing costume's Chrome for a person — to log in again, or to
+   look — with nothing attached (sl-3j7c renamed it from relaunch). The arc:
 
    ```clojure
-   (relaunch-costume! :finance)   ; browser opens on the persisted profile
-   ;; ... human logs in by hand ...
-   (connect-costume! :finance)    ; attach and drive as usual
+   (launch-costume! :finance)    ; browser opens on the persisted profile
+   ;; ... log in by hand ...
+   (hand-over-costume! :finance) ; still open and logged in; runs may wear it
+   ;; a run, or (connect-costume! :finance), wears it from there
    ```
 
+   The REPL is a hand: what it opens is recorded as opened by hand, and a
+   run refuses it until it is handed over or closed, or the run is told
+   `--take-costume`.
    Already-running Chrome is an idempotent success
-   (`{:status :already-running ...}`); relaunch never kills a running
-   browser (use `destroy-costume!` + `init-costume!` for a fresh start).
-   Launch-only: nothing to register in connected-subjects until
-   `connect-costume!`.
+   (`{:status :already-running ...}`); launch never kills a running browser.
 
    Returns:
    - `{:status :launched | :already-running :costume <name> :port <int> :pid <long>}`
    - Error: `{:error {:type :costume/... ...}}`
 
-   See `shiftlefter.costume/relaunch-costume!` for full documentation."
+   See `shiftlefter.costume/launch-costume!` for full documentation."
   ([costume-name]
-   (relaunch-costume! costume-name {}))
+   (launch-costume! costume-name {}))
   ([costume-name opts]
-   (costume/relaunch-costume! costume-name opts)))
+   (costume/launch-costume! costume-name opts)))
+
+(defn close-costume!
+  "Shut a costume's Chrome down cleanly (CDP Browser.close, never a kill),
+   so its cookies are written to disk. A session cookie does not survive
+   a close. See `shiftlefter.costume/close-costume!`."
+  ([costume-name]
+   (close-costume! costume-name {}))
+  ([costume-name opts]
+   (costume/close-costume! costume-name opts)))
+
+(defn hand-over-costume!
+  "Hand a costume a person opened over to runs: the browser stays open
+   and logged in (a session cookie included), and a run wears it without
+   --take-costume. Refused while a run wears it, when it is not running,
+   or when another process holds its port. See
+   `shiftlefter.costume/hand-over-costume!`."
+  ([costume-name]
+   (hand-over-costume! costume-name {}))
+  ([costume-name opts]
+   (costume/hand-over-costume! costume-name opts)))
 
 (defn destroy-costume!
   "Destroy a costume.
@@ -883,7 +907,7 @@
    ```clojure
    [{:name \"finance\"
      :status :alive      ; or :dead, :unknown
-     :port 9222
+     :port 51234
      :pid 12345
      :meta {...}}]
    ```
@@ -891,7 +915,7 @@
    Example:
    ```clojure
    (list-costumes)
-   ;; => [{:name \"finance\" :status :alive :port 9222 ...}]
+   ;; => [{:name \"finance\" :status :alive :port 51234 ...}]
    ```
 
    See `shiftlefter.costume/list-costumes` for full documentation."

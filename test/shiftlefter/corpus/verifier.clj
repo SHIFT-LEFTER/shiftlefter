@@ -76,7 +76,10 @@
    else a mismatch map. The four corpus statuses map 1:1 onto the four
    distinct testcase shapes (allow-pending? true):
    passed -> no child; failed -> <failure type=step/invalid-return>;
-   error -> <error type=clojure.lang.ExceptionInfo>; pending -> <skipped>."
+   error (a step THROWS; the scenario is :failed, exit-1 territory) ->
+   <failure type=clojure.lang.ExceptionInfo> (sl-54jn — JUnit failures/errors
+   mirror exit 1/exit 4; a hook throw is the <error> shape, below);
+   pending -> <skipped>."
   [{:keys [expected-status pending-step] :as _entry}
    {:keys [outcome outcome-type outcome-message] :as _tc}]
   (case expected-status
@@ -86,7 +89,7 @@
     :failed (when-not (and (= :failure outcome)
                            (= "invalid-return" outcome-type))
               {:expected :failed :actual outcome :type outcome-type})
-    :error (when-not (and (= :error outcome)
+    :error (when-not (and (= :failure outcome)
                           (= "clojure.lang.ExceptionInfo" outcome-type))
              {:expected :error :actual outcome :type outcome-type})
     ;; a lifecycle hook threw (sl-esq/sl-9009): scenario-level :error with a

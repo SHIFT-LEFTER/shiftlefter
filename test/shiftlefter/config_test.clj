@@ -98,7 +98,7 @@
 
 (deftest lint-config-flags-misplaced-known-keys
   (testing "the evidence case: top-level :step-paths (example 03's silent ignore)"
-    (let [warnings (config/lint-config
+    (let [warnings (config/top-level-key-errors
                     (merge config/default-config {:step-paths ["steps/"]}))]
       (is (= 1 (count warnings)))
       (is (= :config/misplaced-key (:type (first warnings))))
@@ -114,7 +114,7 @@
                       :unknown-verb [:enforcement :unknown-verb]
                       :deadline-ms [:timing :deadline-ms]
                       :interval-ms [:timing :interval-ms]}]
-      (let [[w] (config/lint-config {k :whatever})]
+      (let [[w] (config/top-level-key-errors {k :whatever})]
         (is (= :config/misplaced-key (:type w)) (str k))
         (is (= path (:suggested-path w)) (str k))))))
 
@@ -122,7 +122,7 @@
   ;; sl-xjx0 (Warden W9): the reverse direction — the release's two newest
   ;; TOP-LEVEL keys nested under :runner used to pass silently dead.
   (testing ":timing and :costumes under :runner warn with the top-level path"
-    (let [warnings (config/lint-config
+    (let [warnings (config/top-level-key-errors
                     (merge config/default-config
                            {:runner {:timing {:deadline-ms 5000}
                                      :costumes {:finance {:interface :web}}}}))
@@ -133,31 +133,40 @@
       (is (= [:costumes] (:suggested-path (by-key :costumes))))
       (is (s/valid? ::config/lint-warnings warnings))))
   (testing "top-level :timing/:costumes stay clean"
-    (is (empty? (config/lint-config
+    (is (empty? (config/top-level-key-errors
                  (merge config/default-config
                         {:timing {:deadline-ms 5000}
                          :costumes {:finance {:interface :web}}
                          :interfaces {:web {:type :web :adapter :etaoin}}}))))))
 
-(deftest lint-config-warns-costume-on-non-etaoin-adapter
-  ;; sl-xjx0 (Warden W14, cheap warn; real adapter-awareness = sl-bbqb):
-  ;; costume attach is etaoin-only this release.
-  (testing "declared costume on a playwright-adapter interface warns"
+(deftest lint-config-warns-costume-on-an-adapter-that-cannot-wear-one
+  ;; sl-xjx0 (Warden W14), registry-aware since sl-3j7c: the warning fires
+  ;; for an adapter the default registry knows that has no :costume-attach.
+  (testing "declared costume on an interface whose adapter cannot wear one warns"
     (let [warnings (config/lint-config
                     (merge config/default-config
-                           {:interfaces {:web {:type :web :adapter :playwright}}
+                           {:interfaces {:web {:type :web :adapter :sms-mock}}
                             :costumes {:finance {:interface :web}}}))
           [w] warnings]
       (is (= 1 (count warnings)))
       (is (= :config/costume-adapter-unsupported (:type w)))
       (is (= :finance (:key w)))
-      (is (str/includes? (:message w) "etaoin-only"))
+      (is (str/includes? (:message w) "cannot wear a costume"))
       (is (s/valid? ::config/lint-warnings warnings))))
-  (testing "etaoin-adapter interface: clean"
+  (testing "both built-in browser adapters can wear one: clean"
+    (doseq [adapter [:etaoin :playwright]]
+      (is (empty? (config/lint-config
+                   (merge config/default-config
+                          {:interfaces {:web {:type :web :adapter adapter}}
+                           :costumes {:finance {:interface :web}}})))
+          (str adapter))))
+  (testing "an adapter only a project registry knows is not judged at planning"
     (is (empty? (config/lint-config
                  (merge config/default-config
-                        {:interfaces {:web {:type :web :adapter :etaoin}}
+                        {:interfaces {:web {:type :web :adapter :fakeweb}}
                          :costumes {:finance {:interface :web}}})))))
+  (testing "the set is read off the registry"
+    (is (= #{:sms-mock :sms-twilio} (config/adapters-without-costume-attach))))
   (testing "malformed :costumes shapes never throw here (validator's job)"
     (is (vector? (config/lint-config
                   (merge config/default-config
@@ -167,7 +176,7 @@
                   (merge config/default-config {:costumes [:finance]}))))))
 
 (deftest lint-config-flags-unknown-keys
-  (let [[w :as warnings] (config/lint-config
+  (let [[w :as warnings] (config/top-level-key-errors
                           (merge config/default-config {:stpe-paths ["x"]}))]
     (is (= 1 (count warnings)))
     (is (= :config/unknown-key (:type w)))
@@ -176,8 +185,8 @@
 
 (deftest lint-config-accepts-every-known-top-level-key
   (testing "default-config and the full documented shape are clean"
-    (is (= [] (config/lint-config config/default-config)))
-    (is (= [] (config/lint-config
+    (is (= [] (config/top-level-key-errors config/default-config)))
+    (is (= [] (config/top-level-key-errors
                {:parser {:dialect "en"}
                 :runner {:step-paths ["steps/"]}
                 :glossaries {:subjects "g/s.edn"}
@@ -186,7 +195,7 @@
                 :enforcement {:unknown-verb :warn}
                 :timing {:deadline-ms 30000 :interval-ms 500}}))))
   (testing "empty config is clean"
-    (is (= [] (config/lint-config {})))))
+    (is (= [] (config/top-level-key-errors {})))))
 
 (deftest ref-url-template-spec
   ;; sl-190x: [:runner :ref-url] is the @blocked link template — a string
@@ -197,7 +206,7 @@
                                       :ref-url "https://tracker.example/browse/"}))
       "a template without {ref} cannot render a link")
   (testing "a top-level :ref-url gets the did-you-mean to [:runner :ref-url]"
-    (let [[w] (config/lint-config (merge config/default-config {:ref-url "x/{ref}"}))]
+    (let [[w] (config/top-level-key-errors (merge config/default-config {:ref-url "x/{ref}"}))]
       (is (= :config/misplaced-key (:type w)))
       (is (= [:runner :ref-url] (:suggested-path w))))))
 
@@ -206,21 +215,23 @@
   ;; normalized result has no consumer, so to `sl run` they are ignored keys
   ;; like any other. No suggested path: nothing reads a canonical location.
   (doseq [k [:webdriver :webdriver-url]]
-    (let [[w :as warnings] (config/lint-config {k "http://localhost:9515"})]
+    (let [[w :as warnings] (config/top-level-key-errors {k "http://localhost:9515"})]
       (is (= 1 (count warnings)) (str k))
       (is (= :config/unknown-key (:type w)) (str k))
       (is (= k (:key w)))
       (is (nil? (:suggested-path w))))))
 
-(deftest lint-config-is-deterministic-and-never-blocks
+(deftest top-level-key-errors-are-deterministic-and-block
   (testing "multiple offenders come back sorted by key"
     (is (= [:aaa :step-paths :zzz]
-           (mapv :key (config/lint-config {:zzz 1 :aaa 2 :step-paths ["x"]})))))
-  (testing "warnings only: the config itself is untouched and loading proceeds
-            (forward compat — a newer config on an older version must run)"
-    (let [cfg (merge config/default-config {:future-key {:x 1}})]
-      (is (= cfg (do (config/lint-config cfg) cfg)))
-      (is (vector? (config/lint-config cfg))))))
+           (mapv :key (config/top-level-key-errors {:zzz 1 :aaa 2 :step-paths ["x"]})))))
+  (testing "the Chair 11-24 (sl-ev84), superseding sl-hlkz's forward-compat
+            warning: an unknown top-level key is a planning ERROR"
+    (let [cfg (merge config/default-config {:future-key {:x 1}})
+          errs (:errors (config/normalize cfg))]
+      (is (= [:future-key] (mapv :key (filter #(= :config/unknown-key (:type %)) errs))))
+      (is (str/includes? (:message (first errs)) "unknown top-level config key :future-key — the top level takes"))
+      (is (empty? (config/lint-config cfg)) "and no longer a lint warning"))))
 
 (deftest lint-config-scrub-composition
   ;; sl-lnj1 attach-time scrub (the exact expression compile-suite-stage
@@ -228,7 +239,7 @@
   ;; non-round-tripping (sl-27uh class — unreachable from an EDN config
   ;; file, but reachable from programmatic execute! callers). Scrub
   ;; stringifies it so the machine summary can never be corrupted.
-  (let [lints (reporter/scrub (config/lint-config {(keyword "a b") 1}))]
+  (let [lints (reporter/scrub (config/top-level-key-errors {(keyword "a b") 1}))]
     (is (= 1 (count lints)))
     (is (= ":a b" (:key (first lints))) "hostile keyword arrives as its pr-str string")
     (is (= :config/unknown-key (:type (first lints))))
@@ -338,7 +349,8 @@
    :unknown-interface :error
    :unknown-object :off
    :untyped-stepdef :warn
-   :raw-locator :off})
+   :raw-locator :off
+   :identity-drift :warn})
 
 (deftest test-load-config-without-block-carries-the-defaults
   (testing "User config without :enforcement → loaded config carries the
@@ -398,7 +410,9 @@
           "the umbrella is carried through for normalize")
       (is (= {:unknown-subject :error :unknown-verb :error
               :unknown-interface :error :unknown-object :error
-              :untyped-stepdef :error :raw-locator :error}
+              :untyped-stepdef :error :raw-locator :error
+              ;; sl-9qli: the umbrella reaches it — :all :error fails on drift.
+              :identity-drift :error}
              (config/get-enforcement cfg)))))
   (testing "{:all :warn} — interface still :error"
     (let [enf (config/get-enforcement (load-tmp-config "{:enforcement {:all :warn}}"))]
@@ -433,9 +447,9 @@
 (deftest test-old-svo-block-gets-the-rename-did-you-mean
   ;; sl-6wh9 ruling #5: no alias — an old :svo block is ignored and the
   ;; config lint names the rename.
-  (testing "lint-config on a loaded config with a top-level :svo"
+  (testing "a top-level :svo is refused, naming the rename (an error since sl-ev84)"
     (let [cfg (load-tmp-config "{:svo {:unknown-subject :error}}")
-          [w :as ws] (config/lint-config cfg)]
+          [w :as ws] (config/top-level-key-errors cfg)]
       (is (= 1 (count ws)))
       (is (= :config/misplaced-key (:type w)))
       (is (= :svo (:key w)))
@@ -479,7 +493,7 @@
 (deftest test-level-spec-is-one-closed-set
   (testing ":strict retired with the rename (sl-6wh9); one level set for every kind"
     (doseq [k [::config/unknown-object ::config/unknown-subject ::config/all
-               ::config/untyped-stepdef ::config/raw-locator]]
+               ::config/untyped-stepdef ::config/raw-locator ::config/identity-drift]]
       (is (s/valid? k :error) (str k))
       (is (s/valid? k :warn) (str k))
       (is (s/valid? k :off) (str k))
@@ -639,10 +653,10 @@
       (is (nil? (:errors st))))))
 
 (deftest test-normalize-passes-webdriver-keys-through
-  (testing ":webdriver/:webdriver-url are inert pass-through — no validation,
-            no derived key (sl-w9wp; lint-config owns the warning, sl-7kct)"
+  (testing ":webdriver/:webdriver-url derive nothing (sl-w9wp); since sl-ev84
+            an unread top-level key is an error (sl-7kct's warning, superseded)"
     (let [st (config/normalize {:webdriver {:host "127.0.0.1"}})]
-      (is (nil? (:errors st)))
+      (is (= [:config/unknown-key] (mapv :type (:errors st))))
       (is (nil? (:webdriver-url st))))))
 
 ;; -----------------------------------------------------------------------------
@@ -974,6 +988,9 @@
     (doseq [timing [{:deadline-ms 30000 :interval-ms 500}
                     {:deadline-ms 1000}
                     {:interval-ms 50}
+                    ;; sl-5ns1: the derived-denials settle time (S12)
+                    {:settle-ms 250}
+                    {:deadline-ms 3000 :interval-ms 100 :settle-ms 500}
                     {}]]
       (let [cfg {:timing timing
                  :interfaces {:web {:type :web :adapter :etaoin
@@ -1002,7 +1019,8 @@
             typo'd key previously passed while the timing config sat
             silently dead)"
     (doseq [[bad suggestion] [[{:interval 250} ":interval-ms"]
-                              [{:deadlinems 5000} ":deadline-ms"]]]
+                              [{:deadlinems 5000} ":deadline-ms"]
+                              [{:settle 250} ":settle-ms"]]]
       (let [result (config/normalize {:timing bad})]
         (is (seq (:errors result)) (str ":timing " (pr-str bad) " should error"))
         (is (= :config/invalid-timing (-> result :errors first :type)))
@@ -1221,3 +1239,124 @@
   (let [config {:costumes {:finance {:interface :web}}}]
     (is (= {:finance {:interface :web}} (config/get-costumes config)))
     (is (= {} (config/get-costumes {})))))
+
+;; -----------------------------------------------------------------------------
+;; Etaoin :adapter-opts :size shape (sl-avs7)
+;; -----------------------------------------------------------------------------
+
+(deftest normalize-rejects-map-shaped-etaoin-size
+  ;; sl-avs7: our own docs showed {:size {:width W :height H}} for two
+  ;; releases; etaoin destructures :size as a vector, so the map form failed
+  ;; every browser step at provisioning (exit 4). A config mistake is a
+  ;; planning error (exit 2) — the sl-a7sx glossaries-shape class.
+  (let [iface (fn [adapter size]
+                {:interfaces {:web {:type :web :adapter adapter
+                                    :config {:headless true
+                                             :adapter-opts {:size size}}}}})
+        errors (fn [cfg] (:errors (config/normalize (merge config/default-config cfg))))]
+    (testing "the documented map form: :config/invalid-adapter-opts with did-you-mean"
+      (let [[e :as errs] (errors (iface :etaoin {:width 1280 :height 720}))]
+        (is (= [:config/invalid-adapter-opts] (mapv :type errs)))
+        (is (= [1280 720] (get-in e [:data :suggestion])))
+        (is (= :web (get-in e [:data :interface])))
+        (is (str/includes? (:message e) "{:width 1280, :height 720}")
+            "the message quotes the found value")
+        (is (str/includes? (:message e) "did you mean [1280 720]?"))))
+    (testing "a map without integer :width/:height: error, no suggestion"
+      (let [[e :as errs] (errors (iface :etaoin {:w 1280 :h 720}))]
+        (is (= [:config/invalid-adapter-opts] (mapv :type errs)))
+        (is (nil? (get-in e [:data :suggestion])))
+        (is (not (str/includes? (:message e) "did you mean")))))
+    (testing "wrong arity / non-positive / non-integer vectors: error"
+      (doseq [bad [[1280] [1280 720 1] [0 720] [1280.0 720] ["1280" "720"] 1280]]
+        (is (= [:config/invalid-adapter-opts] (mapv :type (errors (iface :etaoin bad))))
+            (pr-str bad))))
+    (testing "etaoin's native [width height] vector: clean"
+      (is (nil? (errors (iface :etaoin [1280 720])))))
+    (testing "no :size at all: clean"
+      (is (nil? (errors {:interfaces {:web {:type :web :adapter :etaoin
+                                            :config {:adapter-opts {:prefs {}}}}}}))))
+    (testing "scoped to :etaoin — another adapter's :size is its own vocabulary"
+      (is (nil? (errors (iface :playwright {:width 1280 :height 720})))))
+    (testing "malformed adapter-opts never throw here (an open map by design)"
+      (is (nil? (errors {:interfaces {:web {:type :web :adapter :etaoin
+                                            :config {:adapter-opts [:size]}}}}))))))
+
+;; -----------------------------------------------------------------------------
+;; :identity-drift (sl-37b2)
+;; -----------------------------------------------------------------------------
+
+(deftest test-identity-drift-kind
+  (testing "default :warn, with or without an intents glossary"
+    (is (= :warn (config/enforcement-level (load-tmp-config "{}") :identity-drift)))
+    (is (= :warn (config/enforcement-level (load-tmp-config "{}" "glossary/intents") :identity-drift))))
+  (testing ":off is the one switch"
+    (is (= :off (config/enforcement-level
+                 (load-tmp-config "{:enforcement {:identity-drift :off}}") :identity-drift))))
+  (testing "the :all umbrella reaches it (sl-9qli): :all :error fails on drift, :all :off silences it"
+    (is (= :error (config/enforcement-level (load-tmp-config "{:enforcement {:all :error}}") :identity-drift)))
+    (is (= :off (config/enforcement-level (load-tmp-config "{:enforcement {:all :off}}") :identity-drift))))
+  (testing "a named key wins over :all, as for every kind"
+    (is (= :warn (config/enforcement-level
+                  (load-tmp-config "{:enforcement {:all :error :identity-drift :warn}}") :identity-drift)))
+    (is (= :error (config/enforcement-level
+                   (load-tmp-config "{:enforcement {:all :off :identity-drift :error}}") :identity-drift))))
+  (testing ":unknown-interface stays the one umbrella-exempt kind"
+    (is (= :error (config/enforcement-level (load-tmp-config "{:enforcement {:all :off}}") :unknown-interface))))
+  (testing "a named :error loads and resolves :error (sl-9qli: a step failure, exit 1)"
+    (is (empty? (:errors (config/normalize {:enforcement {:identity-drift :error}}))))
+    (is (= :error (config/enforcement-level
+                   (load-tmp-config "{:enforcement {:identity-drift :error}}") :identity-drift))))
+  (testing "a typo is the ordinary did-you-mean, not the :error message"
+    (let [errs (:errors (config/normalize {:enforcement {:identity-drift :warm}}))]
+      (is (re-find #"did you mean :warn" (:message (first errs)))))))
+
+;; -----------------------------------------------------------------------------
+;; The type → instance rule, shared by the binder and the declarations (sl-snuc)
+;; -----------------------------------------------------------------------------
+
+(deftest default-instance-is-the-binders-rule
+  (let [one {:web {:type :web}}
+        renamed {:main {:type :web} :sms {:type :sms}}
+        two-named {:web {:type :web} :web-tor {:type :web}}
+        two-unnamed {:web-a {:type :web} :web-b {:type :web}}]
+    (is (= [:web] (config/instances-of-type one :web)))
+    (is (= [:web-a :web-b] (config/instances-of-type two-unnamed :web)))
+    (is (= [:untyped] (config/instances-of-type {:untyped {}} :untyped)) "an entry without :type is an instance of the type named by its key")
+    (is (= {:instance :web} (config/default-instance one :web)))
+    (is (= {:instance :main} (config/default-instance renamed :web)) "one instance, whatever its name")
+    (is (= {:instance :web} (config/default-instance two-named :web)) "the type-named entry is the default")
+    (is (= {:ambiguous [:web-a :web-b]} (config/default-instance two-unnamed :web)))
+    (is (nil? (config/default-instance one :api)) "no instance of the type")
+    (testing "instance-named: an instance is itself, a type resolves, anything else is nothing"
+      (is (= {:instance :web-tor} (config/instance-named two-named :web-tor)))
+      (is (= {:instance :main} (config/instance-named renamed :web)))
+      (is (= {:ambiguous [:web-a :web-b]} (config/instance-named two-unnamed :web)))
+      (is (nil? (config/instance-named one :tor)))
+      (is (nil? (config/instance-named one "web")))
+      (is (nil? (config/instance-named nil :web))))))
+
+(deftest normalize-refuses-a-playwright-members-value-it-does-not-know
+  ;; sl-74hq (Warden 0.5.8; the Chair's ruling): a planning error, before
+  ;; any browser, on every path — :config or :adapter-opts.
+  (let [iface (fn [adapter cfg] {:interfaces {:web {:type :web :adapter adapter :config cfg}}})
+        errors (fn [cfg] (:errors (config/normalize (merge config/default-config cfg))))]
+    (testing "a retired or unknown value under :config"
+      (doseq [[v hint] [[:fast "0.5.7's :fast is now :found"] [:safe ":safe is gone"] [:turbo nil]]]
+        (let [[e :as errs] (errors (iface :playwright {:headless true :members v}))]
+          (is (= [:config/invalid-members] (mapv :type errs)) (pr-str v))
+          (is (= [:config :members] (get-in e [:data :path])))
+          (is (str/includes? (:message e) (pr-str v)))
+          (when hint (is (str/includes? (:message e) hint))))))
+    (testing ":members under :adapter-opts is refused whatever its value, naming where it goes"
+      (doseq [v [:fast :found :current]]
+        (let [[e :as errs] (errors (iface :playwright {:headless true :adapter-opts {:members v}}))]
+          (is (= [:config/invalid-members] (mapv :type errs)) (pr-str v))
+          (is (= [:config :adapter-opts :members] (get-in e [:data :path])))
+          (is (str/includes? (:message e) "goes under the interface's :config")))))
+    (testing ":current and :found under :config are the two modes"
+      (doseq [v [:current :found]]
+        (is (empty? (errors (iface :playwright {:headless true :members v}))))))
+    (testing "another adapter's option vocabulary is its own"
+      (is (not-any? #(= :config/invalid-members (:type %))
+                    (errors (iface :etaoin {:headless true :adapter-opts {:members :fast}})))))))

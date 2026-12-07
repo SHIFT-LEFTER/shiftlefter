@@ -1,0 +1,5 @@
+;; Way out 3: anchored inside a parent by that collection's :selector.
+;; :cardinality :one — inside .page there is one cart.
+{:intent "Checkout"
+ :root {:web {:css "main.page"}}
+ :collections {:cart {:intent "Cart" :selector {:web {:css ".cart"}} :cardinality :one}}}

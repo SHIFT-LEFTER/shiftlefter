@@ -98,6 +98,22 @@ matter; everything else must match); it takes a quoted literal or a captured
 `{binding}` token (a magic-link URL captured earlier in the scenario), never
 a bare intent name.
 
+**Waiting.** Every `should see …` and `waits for …` frame polls until the
+element is there and the check holds, or the step deadline passes (3 s and
+5 s by default; `:timing` in config changes it) — whether the element is a
+plain one or one inside a collection instance or under an intent root.
+`should not see` never waits: it answers at once, so put a positive marker of
+the settled page before it:
+
+```gherkin
+When :visitor clicks Feed.previews[3].readMore
+And :visitor waits for Article.title
+Then :visitor should not see Article.commentBody
+```
+
+There is no "wait until it is gone" step. On the Playwright backend the
+driver's own waits are bound to the same step deadline.
+
 ### Locators
 
 Locators are EDN maps in the step text:
@@ -143,8 +159,9 @@ suggestion. See [SVO.md](SVO.md) for the validation model and
 ## Authenticated and long-running sessions
 
 For a browser that stays logged in across runs — your real account, a session you
-set up once — use a **costume**: `sl costume init <name>`, then bind it to a
-subject with `{:wears <name>}`. See [COSTUMES.md](COSTUMES.md).
+set up once — use a **costume**: `sl costume init <name>`, log in, then
+`sl costume hand-over <name>`, and bind it to a subject with `{:wears <name>}`.
+It works on both backends. See [COSTUMES.md](COSTUMES.md).
 
 ## Troubleshooting
 

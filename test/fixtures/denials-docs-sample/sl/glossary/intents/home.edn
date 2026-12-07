@@ -1,0 +1,4 @@
+{:intent "Home"
+ :location {:web {:path "/"}}
+ :landmark :feed
+ :elements {:feed {:bindings {:web {:css "[data-testid='feed']"}}}}}

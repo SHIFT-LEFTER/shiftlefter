@@ -4,6 +4,7 @@
    The projection is a fresh immutable value built from the current working tree.
    It is not a cache, not a SIEVE session, and not a runtime provisioning path."
   (:require [babashka.fs :as fs]
+            [shiftlefter.runner.project-checks :as project-checks]
             [clojure.java.shell :as shell]
             [clojure.string :as str]
             [shiftlefter.adapters.registry :as adapters]
@@ -83,9 +84,17 @@
       (if (= :error (:status result))
         {:error (select-keys result [:type :message :path])}
         (let [resolved (resolve-config-declared-paths project-context (:config result))
-              normalized (config/normalize resolved)]
+              normalized (config/normalize
+                          resolved
+                          {:adapter-config-keys (adapters/config-keys-by-adapter)
+                           :adapter-opts (adapters/adapter-opts-by-adapter)})]
           {:ok {:config normalized
-                :diagnostics (vec (:errors normalized))
+                ;; sl-j2c3 (parity rule 1): the run's config stage reports
+                ;; normalize's errors, then adapter-not-bundled. Same fn,
+                ;; same order, here.
+                :diagnostics (into (vec (:errors normalized))
+                                   (adapters/adapter-availability-errors
+                                    (config/get-interfaces resolved)))
                 ;; sl-hlkz: lint PRE-normalize output (normalize's synthetic
                 ;; :errors key would self-trigger the unknown-key warning).
                 ;; Kept separate from :diagnostics — the caller wraps those
@@ -449,6 +458,14 @@
                                        :macros
                                        :diagnostics]))))
 
+(def not-checked
+  "What the projection does NOT check, as data on the projection value
+   (sl-j2c3, parity rule 2): the features. Whether the features plan
+   against the project is `sl run --dry-run`'s question; `:status :ok`
+   here is never a verdict on them. `sl orient` prints the same thing as a
+   sentence (orient.clj, sl-a55s)."
+  [{:what :features :gate "sl run --dry-run"}])
+
 (defn- diagnostic [stage severity issue]
   (assoc issue :stage stage :severity severity))
 
@@ -569,6 +586,7 @@
               :stepdefs stepdefs
               :macros (:macros macro-load)
               :diagnostics all-diagnostics
+              :not-checked not-checked
               :validation-commands (validation-commands project-context)}
         with-inputs (assoc base :inputs (projection-inputs project-context cfg step-load
                                                            (:setup-path setup-decls)))]
@@ -602,9 +620,16 @@
             :status :error
             :diagnostics [(diagnostic :config :error (:error config-result))]}
            (let [cfg (-> config-result :ok :config)
+                 setup-decls (load-setup-declarations project-context cfg)
                  config-diagnostics (concat
+                                     ;; sl-6q0n: an adapter a setup group
+                                     ;; declares is the project's own — the
+                                     ;; run's config stage drops the same
+                                     ;; errors (parity rule 1)
                                      (map #(diagnostic :config :error %)
-                                          (-> config-result :ok :diagnostics))
+                                          (config/drop-declared-adapter-errors
+                                           (-> config-result :ok :diagnostics)
+                                           (keep :name (:declarations setup-decls))))
                                      ;; sl-hlkz config lints: :warn severity —
                                      ;; rides like glossary-warnings, never
                                      ;; flips projection :status.
@@ -623,7 +648,6 @@
                  intents-result (load-intents-projection cfg)
                  step-load (load-stepdefs-projection! (config/get-step-paths cfg))
                  macro-load (load-macros-projection cfg)
-                 setup-decls (load-setup-declarations project-context cfg)
                  blocking (vec (concat config-diagnostics
                                        glossary-lints
                                        (when (:error glossary-result)
@@ -651,7 +675,15 @@
                                     step-load
                                     macro-load
                                     setup-decls
-                                    blocking)))))))))
+                                    ;; sl-aeyv: the dry run's group-1 project
+                                    ;; check, the same call — hooks.clj and
+                                    ;; expectations.edn — so orient is :error
+                                    ;; exactly where `sl run --dry-run` exits 2
+                                    (into blocking
+                                          (map #(diagnostic (:check %) :error (dissoc % :check)))
+                                          (:errors (project-checks/project-files
+                                                    project-context cfg
+                                                    {:intents (:ok intents-result)}))))))))))))
 
 (defn- include-section? [include section]
   (or (nil? include)

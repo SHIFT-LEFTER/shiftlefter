@@ -94,6 +94,15 @@
                            (registry/check-extracted-impl adapter-name impl registry)
                            (registry/check-extracted-impl adapter-name impl))]
             (if mismatch
+              ;; sl-bznf (b): the factory made a live browser; whoever
+              ;; creates one owns it until it is handed over, and this one
+              ;; never will be. Cleaned up (never throws past here) before
+              ;; the error.
+              (do
+                (try (if registry
+                       (registry/cleanup-capability adapter-name raw registry)
+                       (registry/cleanup-capability adapter-name raw))
+                     (catch Throwable _ nil))
               {:error {:type :svo/provisioning-failed
                        :interface interface-name
                        :adapter adapter-name
@@ -103,7 +112,7 @@
                                      (name interface-name)
                                      " produced an impl that does not satisfy "
                                      (pr-str mismatch)
-                                     " — check its :impl-key in the registry")}}
+                                     " — check its :impl-key in the registry")}})
               {:ok {:impl impl :mode :ephemeral :cleanup-handle raw}})))))))
 
 (defn- provision-costume
@@ -114,8 +123,8 @@
    `:persistent` so scenario-end cleanup never tears the session down (that
    is the whole point: the authed session survives).
 
-   One live wearer per costume per scenario: two WebDriver sessions cannot
-   share one Chrome (etaoin limitation). The runner provisions one capability
+   One live wearer per costume per scenario: nothing in Chrome refuses a
+   second wearer (measured, sl-3j7c), so ShiftLefter does. The runner provisions one capability
    per (interface, subject), so a single wearer is the norm; a second wearer is
    rejected upstream in `ensure-capability-for-svo` (see
    `costume-already-worn-error`) before this fn is reached.
@@ -124,8 +133,15 @@
    - {:ok {:impl <CostumeBrowser> :mode :persistent}} on success
    - {:error {:type :svo/provisioning-failed ...}} on failure (missing/locked
      costume → the scenario fails cleanly via the normal provisioning error path)"
-  [interface-name costume-name]
-  (let [result (costume/connect-costume! costume-name)]
+  [interface-name costume-name interface-config registry]
+  ;; sl-3j7c (answers sl-bbqb): attach through the INTERFACE's adapter, read
+  ;; off the run's live registry (a project's own registry may supply an
+  ;; adapter's :costume-attach), with the interface's own :config — so a
+  ;; pinned ChromeDriver is honoured on the attach as on a launch.
+  (let [result (costume/connect-costume! costume-name
+                                         (cond-> {:adapter (:adapter interface-config)
+                                                  :config (or (:config interface-config) {})}
+                                           registry (assoc :registry registry)))]
     (if (:error result)
       (let [costume-msg (get-in result [:error :message])]
         {:error {:type :svo/provisioning-failed
@@ -198,6 +214,28 @@
                          " each persona its own jacket with a per-instance"
                          " :wears in the subjects glossary (sl-4e91)")}})
 
+(def ^:private attached-users-key
+  "ctx key holding {interface-name user} for interfaces attached through
+   :cdp-endpoint this scenario (sl-xh38). Internal bookkeeping, like
+   `worn-costumes-key`: not under the `:cap/` namespace."
+  ::attached-users)
+
+(defn- endpoint-already-used-error
+  "One user per endpoint, per interface (sl-xh38). An interface with
+   :cdp-endpoint attaches to ONE running app; a second subject would get a
+   second connection to the same app window, and each would act on what the
+   other left. Fail cleanly instead, in the `costume-already-worn-error`
+   shape, tagged `:reason :cdp/already-attached`."
+  [interface-name endpoint subject existing-user]
+  {:error {:type :svo/provisioning-failed
+           :interface interface-name
+           :reason :cdp/already-attached
+           :message (str "subject " (pr-str subject) " uses interface "
+                         (pr-str interface-name) ", which attaches to the app at "
+                         endpoint " and is already used by " (pr-str existing-user)
+                         " this scenario; one user per endpoint — two sessions"
+                         " would share one app window")}})
+
 (defn ensure-capability-for-svo
   "Provision (interface, subject) into ctx if not already present.
 
@@ -212,7 +250,11 @@
 
    Enforces one live wearer per costume per scenario (sl-s7t): a second
    subject resolving to an already-worn costume fails cleanly via
-   `costume-already-worn-error` rather than double-attaching.
+   `costume-already-worn-error` rather than double-attaching. The same for
+   an interface attached through `:cdp-endpoint` (sl-xh38): one user per
+   scenario, a second is refused by `endpoint-already-used-error` — before
+   the shared-impl reuse, so `:shared-impl?` does not hand it the first
+   user's connection.
 
    Parameters:
    - scenario-ctx: current scenario context
@@ -258,6 +300,12 @@
             ;; a second WebDriver session to the same Chrome.
             existing-wearer  (when costume
                                (get-in scenario-ctx [worn-costumes-key costume]))
+            ;; One user per endpoint (sl-xh38): an interface that attaches
+            ;; to a running app, already used by another subject.
+            endpoint         (let [cfg (:config interface-config)]
+                               (when (map? cfg) (:cdp-endpoint cfg)))
+            existing-user    (when (and endpoint (not costume))
+                               (get-in scenario-ctx [attached-users-key interface-name]))
             existing-impl    (when (and shared? (not costume))
                                (cap/find-existing-shared-impl scenario-ctx interface-name))
             ;; A subject that :wears a costume attaches to that authed session
@@ -265,7 +313,9 @@
             result           (cond
                                existing-wearer (costume-already-worn-error
                                                 interface-name costume subject existing-wearer)
-                               costume       (provision-costume interface-name costume)
+                               costume       (provision-costume interface-name costume interface-config registry)
+                               existing-user (endpoint-already-used-error
+                                              interface-name endpoint subject existing-user)
                                existing-impl {:ok {:impl existing-impl :mode :ephemeral}}
                                :else         (provision-capability interface-name interfaces registry))]
         (if (:error result)
@@ -285,7 +335,10 @@
                            (assoc-in [cap-k :cleanup-handle] cleanup-handle))
                          ;; Record the costume as worn so a later wearer is caught.
                          (cond-> costume
-                           (assoc-in [worn-costumes-key costume] (or subject interface-name))))
+                           (assoc-in [worn-costumes-key costume] (or subject interface-name)))
+                         ;; ...and the attached interface as used (sl-xh38).
+                         (cond-> (and endpoint (not costume))
+                           (assoc-in [attached-users-key interface-name] (or subject interface-name))))
                 ;; Generic adapter `:on-provision` hook — adapters seed per-
                 ;; interface scenario state (e.g., :sms/scenario-start-ts)
                 ;; here rather than the engine special-casing each interface

@@ -1,0 +1,7 @@
+{:intent "Login"
+ :location {:web {:path "/access/login"}}
+ :landmark :heading
+ :elements {:heading  {:bindings {:web {:css "#login-heading"}}}
+            :username {:bindings {:web {:css "#username"}}}
+            :password {:bindings {:web {:css "#password"}}}
+            :submit   {:bindings {:web {:css "#login-submit"}}}}}

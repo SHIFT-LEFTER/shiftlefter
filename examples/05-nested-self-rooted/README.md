@@ -49,7 +49,11 @@ case: define `Post` once, mount it anywhere its markup is consistent.
 All scenarios pass, including the §8.1 recursion / cross-type cases —
 `Thread.post[*]` selects only the top-level post and
 `Thread.post[1].author` resolves to the post's own author via
-nearest-enclosing-instance pruning.
+nearest-enclosing-instance pruning. The rule itself — and why it is declared
+structure, not a guess, and why any locator kind works — is written up in
+`docs/LOCATORS.md` § Nested matches; the bundled locator playground's nesting
+page (`/playground/nesting`, "Quoted posts") shows it live with XPath on both
+sides.
 
 ## Run it
 

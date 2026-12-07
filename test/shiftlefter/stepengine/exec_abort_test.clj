@@ -111,6 +111,53 @@
           "zero scenarios reached a verdict")
       (is (= {:passed 0 :failed 0 :pending 0 :skipped 0 :held 1} (:counts result))))))
 
+(deftest a-stop-inside-or-before-a-macro-leaves-its-call-line-skipped
+  ;; sl-xi1qu: the call line reads passed only when every child ran and passed
+  (testing "stopped after the macro's first step: one child passed, one skipped"
+    (let [plan (et/make-plan [(et/make-bound-wrapper "snack" 2)
+                              (et/make-bound-expanded "snack" 0 "one" (fn [] (abort/request!) nil) 0)
+                              (et/make-bound-expanded "snack" 1 "two" (fn [] nil) 0)])
+          scenario (-> (exec/execute-suite [plan] {}) :scenarios first)]
+      (is (= [:skipped :passed :skipped] (mapv :status (:steps scenario))))
+      (is (= :skipped (:status scenario)))
+      (is (= {:reason :aborted :after-step 2} (:held scenario)))))
+  (testing "stopped before the macro: no child ran"
+    (abort/begin-run!)
+    (let [plan (et/make-plan [(et/make-bound-step (fn [] (abort/request!) nil) 0 [])
+                              (et/make-bound-wrapper "snack" 1)
+                              (et/make-bound-expanded "snack" 0 "one" (fn [] nil) 0)])
+          scenario (-> (exec/execute-suite [plan] {}) :scenarios first)]
+      (is (= [:passed :skipped :skipped] (mapv :status (:steps scenario))))
+      (is (= {:reason :aborted :after-step 1} (:held scenario))))))
+
+(deftest an-interrupt-inside-a-step-is-a-stop-never-a-failed-step
+  ;; sl-900i: a step body interrupted (the crash ceiling's interrupt, or any
+  ;; other) is the step-boundary stop — the scenario is held :interrupted, the
+  ;; interrupted step and the rest are :skipped, Afters run, the thread's flag
+  ;; is set again — never a FAILED step with the flag cleared
+  (doseq [[label throw!] [["a bare InterruptedException"
+                           #(throw (InterruptedException. "sleep interrupted"))]
+                          ["one wrapped by a driver (ClosedByInterruptException in an ex-info)"
+                           #(throw (ex-info "the HTTP call to the driver failed" {}
+                                            (java.nio.channels.ClosedByInterruptException.)))]]]
+    (testing label
+      (abort/begin-run!)
+      (let [log (atom [])
+            plan (step-plan [(fn [] (swap! log conj :s1) nil)
+                             (fn [] (swap! log conj :s2) (throw!))
+                             (fn [] (swap! log conj :s3) nil)]
+                            :log log :after :cleanup)
+            result (try (exec/execute-suite [plan] {})
+                        (finally (swap! log conj [:flag (Thread/interrupted)])))
+            scenario (-> result :scenarios first)]
+        (is (= [:s1 :s2 [:after :cleanup] [:flag true]] @log)
+            "the next step never ran; the After did; the flag was set again on the way out")
+        (is (= :skipped (:status scenario)) "no verdict: not FAILED")
+        (is (= {:reason :interrupted :after-step 1} (:held scenario)))
+        (is (= [:passed :skipped :skipped] (mapv :status (:steps scenario)))
+            "the interrupted step did not finish: :skipped, like the rest")
+        (is (not-any? #(= :failed (:status %)) (:steps scenario)))))))
+
 (deftest abort-leaves-an-already-red-scenario-its-verdict
   (let [plan (step-plan [(fn [] (throw (ex-info "designed failure" {})))
                          (fn [] (abort/request!) nil)])

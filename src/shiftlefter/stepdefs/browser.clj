@@ -37,6 +37,8 @@
    - `:subject maximizes the window`
    - `:subject resizes the window to <W>x<H>`
    - `:subject switches to the next window`
+   - `:subject switches to the window whose address contains '<text>'` (sl-9cjbd; Playwright only)
+   - `:subject switches to the window whose address matches /<regex>/`
    - `:subject switches to frame {<locator>}`
    - `:subject switches to the main frame`
 
@@ -61,12 +63,30 @@
    ## Capture Steps (sl-zgna)
 
    - `:subject captures {<locator>} matching /<regex>/`
+   - `:subject captures the page address matching /<regex>/` (sl-rl57)
+   - `:subject captures the page address path matching /<regex>/`
+   - `:subject captures the page address parameter '<name>' matching /<regex>/` (raw, as in the address)
+   - `:subject captures the decoded page address parameter '<name>' matching /<regex>/` (WHATWG-decoded, sl-1f1f)
+   - `:subject captures the page address fragment matching /<regex>/`
 
    Capture is assert-plus-bind: read the element's text with the should-see
    family's wait-then-assert semantics, match the pattern, and merge its
    `(?<name>...)` named groups into the scenario data plane (`:sl/bindings`).
    No match within the retry budget = step failure — it fails as though the
    subject could not see that text.
+
+   The page-address family (sl-rl57) reads the browser's current address
+   instead of an element: the whole address as the backend reports it, its
+   raw path, one named query parameter (percent-decoded; the first
+   occurrence; `?flag` and `?tab=` are present with an empty value), or
+   its raw fragment. Same poll — a single-page app that moves the address
+   after the click returns is waited for — same named-group producers,
+   inline `/…/` only (the address has no element, so no declared :shape
+   applies). A captured address or path goes straight into
+   `opens the browser to {name}` and `should be on {name}`. The step reads
+   the address the browser has NOW: a pattern that also matches the address
+   being left binds it at once, so match only the destination, or put
+   `should be on …` first.
 
    ## Await Steps (sl-jsn)
 
@@ -127,6 +147,8 @@
             [shiftlefter.stepengine.bindings :as bindings]
             [shiftlefter.capabilities.ctx :as cap]
             [shiftlefter.browser.errors :as browser-errors]
+            [shiftlefter.browser.identity :as browser-identity]
+            [shiftlefter.intent.identity :as id]
             [shiftlefter.browser.locators :as locators]
             [shiftlefter.browser.protocol :as bp]
             [shiftlefter.browser.target :as target]
@@ -203,6 +225,12 @@
 (def ^:private fill-pattern
   (re-pattern (str ":([\\w./-]+) fills (" locator-re ") with (" value-re ")")))
 
+;; :type :into (sl-cjpk) — "S types VALUE into O": APPEND with per-character
+;; key events. value-re admits a quoted literal or a {binding}; the empty
+;; literal is not admitted, as for fills (grammar-markers RAT).
+(def ^:private type-into-pattern
+  (re-pattern (str ":([\\w./-]+) types (" value-re ") into (" locator-re ")")))
+
 (def ^:private scroll-to-pattern
   (re-pattern (str ":([\\w./-]+) scrolls to (" locator-re ")")))
 
@@ -264,6 +292,44 @@
 ;; "sees ... matching" was discussion shorthand, Chair-confirmed).
 (def ^:private should-see-matching-pattern
   (re-pattern (str ":([\\w./-]+) should see (" locator-re ") matching (" matcher-re ")")))
+
+;; :capture on the page address (sl-rl57): a reading-only family of four
+;; frames — the whole address, its path, one named query parameter, its
+;; fragment. The object is implicit (the way `refreshes the page` is):
+;; the address has no element. Each noun phrase lives HERE and nowhere
+;; else in code (the glossary's schema prose repeats it; a unit test pins
+;; the two together), so a wording ruling is a one-line change. All
+;; lowercase, so locator-re (Capitalized.ref or {…}) can never take one
+;; for an element.
+(def ^:private address-noun "the page address")
+(def ^:private address-path-noun "the page address path")
+(def ^:private address-parameter-noun "the page address parameter")
+(def ^:private address-fragment-noun "the page address fragment")
+;; sl-1f1f (Chair, 2026-11-20): the parameter is RAW by default, exactly
+;; as it stands in the address (safe to replay into a later address);
+;; this frame decodes it by the WHATWG rule, for text.
+(def ^:private address-decoded-parameter-noun "the decoded page address parameter")
+
+;; sl-b6dg (Chair, 2026-11-20): the page-address frames take the shared
+;; matcher slot like every other capture — an inline `/…/`, or
+;; `Intent.element` for its declared :shape, read through an element with
+;; no locator (`{:bindings {:web {}}}`), as the SMS receive step does.
+
+(def ^:private capture-address-pattern
+  (re-pattern (str ":([\\w./-]+) captures " address-noun " matching (" matcher-re ")")))
+
+(def ^:private capture-address-path-pattern
+  (re-pattern (str ":([\\w./-]+) captures " address-path-noun " matching (" matcher-re ")")))
+
+;; The parameter's NAME is a :value slot (quoted literal or {binding}).
+(def ^:private capture-address-parameter-pattern
+  (re-pattern (str ":([\\w./-]+) captures " address-parameter-noun " (" value-re ") matching (" matcher-re ")")))
+
+(def ^:private capture-address-decoded-parameter-pattern
+  (re-pattern (str ":([\\w./-]+) captures " address-decoded-parameter-noun " (" value-re ") matching (" matcher-re ")")))
+
+(def ^:private capture-address-fragment-pattern
+  (re-pattern (str ":([\\w./-]+) captures " address-fragment-noun " matching (" matcher-re ")")))
 
 ;; --- :hover and :wait patterns (sl-jsn) ---
 
@@ -338,6 +404,31 @@
                                     locator-str ". Add :interface to step metadata.")
                       :data {:input locator-str}}]}))))))
 
+(def ^:private resolver-absence-types
+  "The resolver's ways of saying 'not on the page (yet)' — one set, kept
+   beside the resolver (`browser-intent/absence-types`, sl-b2fz) so the
+   derived-denials observer reads absence by the same words. Inside a
+   verify/await oracle each polls like the adapter's no-such-element, and
+   `should not see` reads each as the absence it asserts."
+  browser-intent/absence-types)
+
+(defn- verification-signal?
+  "The second half of `retryable-error?`: a ShiftLefter verification-step
+   signal — the oracle looked, the page answered, the answer missed
+   (`:browser/assertion-failed`, `:bindings/capture-failure`, a resolver
+   absence diagnostic — `resolver-absence-types`). Distinct from the
+   WebDriver DOM-in-flux half, which is substrate, not an answer."
+  [e]
+  (let [data (ex-data e)
+        err-types (set (map :type (:errors data)))]
+    (or (= :browser/assertion-failed (:type data))
+        (= :bindings/capture-failure (:type data))
+        (boolean (some resolver-absence-types err-types))
+        ;; sl-9qli: a declared identity that read wrong at :error — the
+        ;; pre-read polls like any other oracle (a transient label settles;
+        ;; sl-mons: an unverified read is retried the same way).
+        (id/failure-signal? e))))
+
 (defn- retryable-error?
   "Check if exception is a transient error worth retrying the step for. Two
    classes (sl-jxi):
@@ -359,12 +450,42 @@
       WebDriver errors and are intentionally local to this predicate
       (session-error? must not reconnect on them)."
   [e]
-  (let [data (ex-data e)
-        err-types (set (map :type (:errors data)))]
-    (or (browser-errors/transient-dom-error? e)
-        (= :browser/assertion-failed (:type data))
-        (= :bindings/capture-failure (:type data))
-        (contains? err-types :intent/index-out-of-range))))
+  (or (browser-errors/transient-dom-error? e)
+      ;; sl-k22l: a Playwright auto-wait that ran out of its per-op budget
+      ;; (bound to the step's remaining deadline) is a not-yet like the
+      ;; W3C no-such-element; the kernel's own deadline ends the poll.
+      (browser-errors/playwright-timeout? e)
+      (verification-signal? e)))
+
+(defn- classify-assertion
+  "Run oracle `f`; rethrow a `verification-signal?` throw that carries no
+   class of its own as the same ex-info with `:error/class :assertion`
+   (sl-ne6x) — the sl-kowi contract's 'the witness answered; the answer
+   missed the expectation', the original as cause. The poll kernel's Rider
+   C inheritance (never-answered poll → the last retry error's class) then
+   lands the class on the `:step/poll-timeout` record, so a verify step
+   that times out on its assertion reaches every report surface as a
+   VERDICT (FAILED / `<failure>`), not as a harness ERROR — before this the
+   step loop's `:exception-class` stamp made JUnit and the HTML report call
+   it ERROR while the console and the counts said FAILED. Everything else
+   passes through untouched (a stale-element throw stays unclassified).
+
+   sl-k22l: an ABSENCE answer from the driver — the W3C no-such-element on a
+   plain `{:q}`, or a Playwright auto-wait that ran out of the step's budget
+   — is stamped the same way: the element was looked for and was not there.
+   One rule on both backends, so a typed frame on an absent element lands as
+   FAILED like the visible frame does, instead of the no-class timeout the
+   sl-k22l matrix measured. Only oracles run under this fn: the action path
+   keeps its unclassified fail-fast (actions are not assertions)."
+  [f]
+  (try
+    (f)
+    (catch clojure.lang.ExceptionInfo e
+      (if (and (nil? (:error/class (ex-data e)))
+               (or (verification-signal? e)
+                   (browser-errors/absent-element-error? e)))
+        (throw (ex-info (ex-message e) (assoc (ex-data e) :error/class :assertion) e))
+        (throw e)))))
 
 (def ^:dynamic *retry-timeout-ms*
   "Rebinding override for the verification-step deadline (sl-99u2). Root
@@ -383,12 +504,75 @@
 
 (def ^:private verify-timing-defaults
   "Verify-class bottom rung of the :timing ladder: this ns's historical
-   retry budget. Any config rung overrides it."
-  {:deadline-ms 3000 :interval-ms 100})
+   retry budget, now owned by `shiftlefter.step` (sl-5ns1) so the
+   derived-denials executor reads the same number. Any config rung
+   overrides it."
+  step/verify-timing-defaults)
 
 (def ^:private await-timing-defaults
   "Await-class bottom rung of the :timing ladder (:wait frames)."
   {:deadline-ms 5000 :interval-ms 100})
+
+(def ^:dynamic *oracle-poll?*
+  "True while `retry-on-substrate` is polling an oracle (sl-9qli). The
+   resolve path reads it so an identity pre-read at `:error` polls under
+   its own deadline ONLY on the action path, where no poll exists — never a
+   second deadline nested inside a verify/await poll."
+  false)
+
+(defn- unwrap-identity-timeout
+  "Run `f`; a `:step/poll-timeout` whose `:last-error` is an identity
+   failure (sl-9qli) is rethrown as that finding — the step's error IS the
+   finding (type `:identity/drift` / `:identity/missing`, class :assertion;
+   `:identity/unverified`, class :observation — sl-mons; message the lint
+   line), with the poll's `:attempts`, `:elapsed-ms`,
+   `:deadline-ms` and `:deadline-source` carried so the report shows it
+   polled before failing. Every other timeout passes through untouched."
+  [f]
+  (try
+    (f)
+    (catch clojure.lang.ExceptionInfo e
+      (let [data (ex-data e)
+            last-type (get-in data [:last-error :type])]
+        (if (and (= :step/poll-timeout (:type data))
+                 (contains? id/failure-types last-type))
+          (let [{:keys [message] last-data :data} (:last-error data)]
+            (throw (ex-info message
+                            (merge last-data
+                                   {:type last-type
+                                    :error/class (id/failure-class {:type last-type})
+                                    :attempts (get-in data [:poll-counts :attempts])
+                                    :elapsed-ms (:elapsed-ms data)
+                                    :deadline-ms (:deadline-ms data)
+                                    :deadline-source (:deadline-source data)})
+                            e)))
+          (throw e))))))
+
+(def ^:private op-timeout-floor-ms
+  "The least a single driver call may be given inside an oracle attempt
+   (sl-k22l, Tower pin 1): the remaining budget, but never so little that a
+   Locator call cannot even answer. Small on purpose — it only matters on
+   the last attempt, where the kernel's own deadline ends the poll anyway."
+  250)
+
+(defn- op-timeout-for-attempt
+  "`bp/*op-timeout-ms*` for one oracle attempt: the poll's REMAINING budget
+   (`step/*remaining-ms*`, bound by the kernel around the attempt), floored.
+   nil outside a poll — the adapter's own default then applies."
+  []
+  (when-some [left step/*remaining-ms*]
+    (max op-timeout-floor-ms left)))
+
+(defn- action-op-timeout
+  "`bp/*op-timeout-ms*` for an action's single attempt: the step's resolved
+   verify-class deadline (the same ladder a verify frame rides). An action
+   never retries; this only bounds how long the driver's own auto-wait may
+   stall before the one attempt fails — Playwright's default was 30 s
+   regardless of our `:timing` (sl-k22l)."
+  [ctx]
+  (:deadline-ms (step/timing ctx {:defaults verify-timing-defaults
+                                  :deadline-ms *retry-timeout-ms*
+                                  :default-type :web})))
 
 (defn- retry-on-substrate
   "Shared body of `with-retry`/`with-await`: run oracle `f` through the
@@ -402,15 +586,27 @@
    `browser-errors/classify-observation` — OUTSIDE the kernel, so a
    transport throw (`:etaoin/http-ex`, which `retryable-error?` never
    matches) propagates immediately with `:error/class :observation`.
-   Poll timeouts themselves inherit no class (kernel untouched)."
+   The oracle itself runs under `classify-assertion` — INSIDE the kernel,
+   per attempt — so a verification signal carries `:error/class
+   :assertion` and a timeout that never saw an answer inherits it (sl-ne6x;
+   the kernel's Rider C rule, untouched)."
   [ctx f defaults override-ms]
   (browser-errors/classify-observation
    (fn []
-     (:value (step/poll-until ctx (fn [] {:value (f)})
-                              {:defaults defaults
-                               :deadline-ms override-ms
-                               :retry-error? retryable-error?
-                               :default-type :web})))))
+     (unwrap-identity-timeout
+      (fn []
+        (binding [*oracle-poll?* true]
+          (:value (step/poll-until ctx (fn []
+                                         ;; sl-k22l: one driver call may spend at most
+                                         ;; what the step has left (floored), so a
+                                         ;; Playwright auto-wait is the poll, never a
+                                         ;; 30 s stall past our deadline.
+                                         (binding [bp/*op-timeout-ms* (op-timeout-for-attempt)]
+                                           {:value (classify-assertion f)}))
+                                   {:defaults defaults
+                                    :deadline-ms override-ms
+                                    :retry-error? retryable-error?
+                                    :default-type :web}))))))))
 
 (defn- with-retry
   "Verification-step oracle retry on the deadline substrate: verify-class
@@ -551,27 +747,168 @@
    (sl-h84) — so a feature-writer sees e.g. \"Feed.post[99]: index 99 is out of
    range — 4 matches found\" instead of a generic string. The structured
    `:errors` stays in `ex-data` for the reporters' detail line. Callers needing a
-   single element pass the result through `target/ensure-single`."
-  [browser locator-str interface]
-  (let [result (cond
-                 (str/starts-with? locator-str "{")
-                 (parse-locator locator-str interface)
+   single element pass the result through `target/ensure-single`.
 
-                 interface
-                 (browser-intent/resolve-target browser (intent-state/get-intents)
-                                                 locator-str interface)
+   `opts` (sl-8c3l): `{:terminal-all? true}` for the count frames — a bare
+   intent address with no index resolves to EVERY match (a vector), so the
+   count counts what the address matches; EDN locators are unaffected."
+  ([browser locator-str interface]
+   (resolve-target* browser locator-str interface {}))
+  ([browser locator-str interface opts]
+   (let [result (cond
+                  (str/starts-with? locator-str "{")
+                  (parse-locator locator-str interface)
 
-                 :else
-                 (parse-locator locator-str interface))]
-    (if (and (map? result) (:errors result))
-      ;; Lift the resolver's specific message(s) into ex-message — the §5/§7.5
-      ;; "loud, specific, actionable" contract is invisible to users otherwise.
-      ;; Multiple errors (e.g. nested-resolution) join; empty falls back.
-      (let [errs (:errors result)
-            msg  (->> errs (keep :message) (str/join "; "))]
-        (throw (ex-info (if (str/blank? msg) "Invalid locator" msg)
-                        {:errors errs})))
-      result)))
+                  interface
+                  (browser-intent/resolve-target browser (intent-state/get-intents)
+                                                 locator-str interface opts)
+
+                  :else
+                  (parse-locator locator-str interface))]
+     (if (and (map? result) (:errors result))
+       ;; Lift the resolver's specific message(s) into ex-message — the §5/§7.5
+       ;; "loud, specific, actionable" contract is invisible to users otherwise.
+       ;; Multiple errors (e.g. nested-resolution) join; empty falls back.
+       (let [errs (:errors result)
+             msg  (->> errs (keep :message) (str/join "; "))]
+         (throw (ex-info (if (str/blank? msg) "Invalid locator" msg)
+                         {:errors errs})))
+       result))))
+
+(defn- resolve-element*
+  "The single-element resolve path (sl-37b2): `resolve-target*`, then the
+   identity check, then `ensure-single`. Every element-taking op that
+   expects its element PRESENT goes through here — actions (via
+   `with-subject-locator`), the verify/await/capture oracles (inside their
+   poll, so the read sits in the wait) — so no op can skip the check.
+   Two sites keep plain `resolve-target*` by rule, not exception:
+   `should not see` (absence expected: identity does not apply) and the
+   count frames (cardinality, not an element — Chair 10-23).
+
+   The check reads BEFORE the op, non-waiting: an element the glossary
+   declares a `:role`/`:name` for costs one `computed-identity` call; an
+   undeclared element costs nothing and takes exactly the pre-sl-37b2 path.
+   Outcomes are records on the step (`step/*identity-outcomes*`). At `:warn`
+   never a throw: a missing element keeps the op's own error. Level: the
+   run's effective `:identity-drift` (`:off` skips the read), default `:warn`.
+
+   At `:error` (sl-9qli) a drift/missing read THROWS before the op (see
+   `browser-identity/check!`), and the read POLLS within the step's deadline
+   so a transient label can settle: inside a verify/await oracle the frame's
+   own poll retries it (`verification-signal?`); on the action path, which
+   has no poll, the resolve+read alone runs under the verify-class deadline
+   with an identity-only retry predicate — the mutation still runs exactly
+   once, after the read confirms, and a no-such-element on an action stays
+   fail-fast as today. Gated on :error + a declared ref + not already inside
+   an oracle poll, so every other step is byte-identical (no `:poll-counts`)."
+  [ctx browser locator-str interface]
+  (let [level (or (cap/get-run-enforcement-level ctx :identity-drift) :warn)
+        intents (intent-state/get-intents)
+        once (fn []
+               (browser-identity/check! browser intents locator-str interface
+                                        (target/ensure-single
+                                         (resolve-target* browser locator-str interface)
+                                         locator-str)
+                                        level))]
+    (if (and (= :error level)
+             (not *oracle-poll?*)
+             (browser-identity/declared-identity intents locator-str))
+      (unwrap-identity-timeout
+       (fn []
+         (:value (step/poll-until ctx (fn [] {:value (once)})
+                                  {:defaults verify-timing-defaults
+                                   :deadline-ms *retry-timeout-ms*
+                                   :retry-error? id/failure-signal?
+                                   :default-type :web}))))
+      (once))))
+
+(defn ambiguous-element-error
+  "sl-jmks (ruling A): the adapters' two-matches refusal named at the step,
+   in the collection path's own shape and words (`browser.intent`
+   element-target): `:intent/ambiguous-element` with the step's reference,
+   the element's name and the count, in ex-data and in `:errors`. An
+   intent reference reaching an adapter as a query is the flat path (no
+   index, document scope), so its element is the reference's last
+   segment; a raw `{…}` locator has no element name and says so."
+  [e locator-str]
+  (let [n (:count (ex-data e))
+        raw? (str/starts-with? (str locator-str) "{")
+        element (when-not raw? (last (str/split (str locator-str) #"\.")))
+        msg (if raw?
+              (str locator-str ": the locator matched " n " elements — make it match"
+                   " one, or name an intent element and index it")
+              (str locator-str ": element '" element "' matched " n
+                   " elements but no index was given — add [n]"))
+        data (cond-> {:ref locator-str :count n :op (:op (ex-data e))}
+               element (assoc :element element))]
+    (ex-info msg (assoc data
+                        :type :intent/ambiguous-element
+                        :errors [{:type :intent/ambiguous-element :message msg :data data}])
+             e)))
+
+(defmacro naming
+  "sl-yk3l: run `body`; a boundary error leaving it (a driver failure the
+   adapter's `guard` composed, which knows only the resolved target) is
+   rethrown through `browser-errors/with-ref` so its line names the step's
+   reference string `locator-str` — the one thing the adapter cannot know.
+   sl-jmks: the adapters' two-matches refusal (`:browser/ambiguous-target`)
+   becomes `:intent/ambiguous-element` here, naming the ref and element.
+   Every other throw — the oracles' own assertion-failed, identity findings,
+   locator errors — passes through as it was (`with-ref` returns it
+   unchanged). Encloses resolve + op at every site that has `locator-str`
+   in hand, INSIDE the retry fn, so every attempt's error — and so a poll
+   timeout's `:last-error` — carries the ref. Not a dynamic var the
+   adapters read, not a protocol arity."
+  [locator-str & body]
+  `(try ~@body
+        (catch clojure.lang.ExceptionInfo e#
+          (throw (if (browser-errors/ambiguous-target? e#)
+                   (ambiguous-element-error e# ~locator-str)
+                   (browser-errors/with-ref e# ~locator-str))))))
+
+(defn- with-stale-retry
+  "Run action `attempt` (a thunk: FIND the target, then act on it). When it
+   throws a stale-member error — the member was found and its node left the
+   page before the action (`browser-errors/stale-member-error?`, either
+   backend) — note it on the step (`step/record-stale-retry!`, the step
+   record's `:stale-retry`) and run `attempt` ONCE more (sl-g42r, Chair
+   ruling 11-16: \"retrying a click or fill once when its member is stale\").
+
+   Exactly once, by construction: the second call is outside the `try`, so
+   whatever it throws — a second stale error included — leaves the step.
+   Nothing fires twice: both backends refuse a stale member BEFORE acting
+   (WebDriver by spec; the Playwright adapter asks first), so the first
+   attempt did nothing. The second FIND is by position: if the list really
+   changed, the retry acts on whatever is at that position now — accepted,
+   and the reason the retry leaves its mark. Every other error, `no such
+   element` included, passes through untouched: an action never polls."
+  [locator-str attempt]
+  (try
+    (attempt)
+    (catch clojure.lang.ExceptionInfo e
+      (if (browser-errors/stale-member-error? e)
+        (do (step/record-stale-retry! locator-str)
+            (attempt))
+        (throw e)))))
+
+(defn- looking-again-on-stale
+  "Run un-polled look `f` (find, then read). A stale-member throw — the
+   member's node left the page between the find and the read — is not an
+   answer about the page: look again, under the verify-class deadline,
+   retrying on staleness ALONE, until a look answers (sl-g42r). The first
+   look runs bare, so a step whose member is not stale is byte-identical
+   (no poll, no `:poll-counts`)."
+  [ctx f]
+  (try
+    (f)
+    (catch clojure.lang.ExceptionInfo e
+      (if (browser-errors/stale-member-error? e)
+        (:value (step/poll-until ctx (fn [] {:value (f)})
+                                 {:defaults verify-timing-defaults
+                                  :deadline-ms *retry-timeout-ms*
+                                  :retry-error? browser-errors/stale-member-error?
+                                  :default-type :web}))
+        (throw e)))))
 
 (defn- with-subject-locator
   "Subject-extracting variant of with-locator.
@@ -590,8 +927,14 @@
   ([ctx subject-str locator-str interface op-fn]
    (with-subject-browser ctx subject-str
      (fn [browser]
-       (let [resolved (resolve-target* browser locator-str interface)]
-         (op-fn browser (target/ensure-single resolved locator-str)))))))
+       (naming locator-str
+         ;; sl-k22l: the attempt's driver auto-wait (Playwright) is bound to
+         ;; the step's resolved deadline, not the driver's 30 s default. One
+         ;; attempt, and a no-such-element stays fail-fast; a STALE member
+         ;; alone is found again and acted on once more (sl-g42r).
+         (binding [bp/*op-timeout-ms* (action-op-timeout ctx)]
+           (with-stale-retry locator-str
+             #(op-fn browser (resolve-element* ctx browser locator-str interface)))))))))
 
 (defn- with-subject-query
   "Subject-extracting query helper. Returns [ctx browser] for query use.
@@ -665,8 +1008,21 @@
                (:ok result)))))
        (let [base-url (:base-url (cap/get-run-interface-config ctx instance))
              iface-type (cap/get-run-interface-type ctx instance)
-             result (intent-resolve/resolve-location (intent-state/get-intents)
-                                                     object-str iface-type base-url)]
+             intents (intent-state/get-intents)
+             ;; sl-ltlf runtime belt (the plan-time check is svo.validate's
+             ;; :svo/unfilled-location-params): NAVIGATION to a parametric
+             ;; location has nothing to fill the parameter with — same
+             ;; truth at run as at dry-run, even with the lint off. The
+             ;; region assertion never comes through this branch with
+             ;; :resolve-literals?, and region-match reads the pattern.
+             unfilled (when resolve-literals?
+                        (let [e (intent-resolve/validate-location-static
+                                 intents object-str iface-type {:navigation? true})]
+                          (when (= :parametric-path (:type e)) e)))
+             result (if unfilled
+                      {:error (assoc unfilled :type :intent/unfilled-path-params
+                                     :intent object-str :interface iface-type)}
+                      (intent-resolve/resolve-location intents object-str iface-type base-url))]
          (if (:error result)
            (throw (ex-info (get-in result [:error :message]) (:error result)))
            (:ok result)))))))
@@ -744,17 +1100,38 @@
   (let [interface (:interface step-meta)]
     (with-subject-browser ctx subject-str
       (fn [browser]
-        (let [from (target/ensure-single (resolve-target* browser from-str interface) from-str)
-              to   (target/ensure-single (resolve-target* browser to-str interface) to-str)]
-          (bp/drag-to! browser from to))))))
+        ;; Both ends are found and the drag made as ONE attempt, so a stale
+        ;; end (either) finds both again and drags once more (sl-g42r).
+        (with-stale-retry (str from-str " to " to-str)
+          #(let [from (naming from-str (resolve-element* ctx browser from-str interface))
+                 to   (naming to-str (resolve-element* ctx browser to-str interface))]
+             ;; sl-innr: two matches name the END that matched them (the
+             ;; adapters' refusal carries it as :target); every other
+             ;; failure of the op names `from`, the adapter's guard target
+             (try
+               (bp/drag-to! browser from to)
+               (catch clojure.lang.ExceptionInfo e
+                 (if (and (browser-errors/ambiguous-target? e) (= to (:target (ex-data e))))
+                   (throw (ambiguous-element-error e to-str))
+                   (naming from-str (throw e)))))))))))
 
 (defstep fill-pattern
   {:interface :web
    :svo {:subject :$1 :verb :fill :frame :with :object :$2 :args {:value :$3}}
    :doc/example ":alice fills {:id \"email\"} with 'alice@example.com'"}
   [ctx subject-str locator-str text]
+  ;; REPLACE on both backends (sl-cjpk); `types … into` appends.
   (with-subject-locator ctx subject-str locator-str (:interface step-meta)
     (fn [browser resolved] (bp/fill! browser resolved text))))
+
+(defstep type-into-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :type :frame :into :object :$3 :args {:value :$2}}
+   :doc/example ":alice types 'ada' into {:id \"search\"}"}
+  [ctx subject-str text locator-str]
+  ;; APPEND with per-character key events (sl-cjpk) — a mutation, never retried.
+  (with-subject-locator ctx subject-str locator-str (:interface step-meta)
+    (fn [browser resolved] (bp/type! browser resolved text))))
 
 ;; --- Navigation Actions (0.3.6) ---
 
@@ -876,6 +1253,47 @@
   (with-subject-browser ctx subject-str
     (fn [browser] (bp/switch-to-next-window! browser))))
 
+;; sl-9cjbd: a window named by its address. The adapter makes ONE attempt
+;; (`bp/switch-to-window-at!`); the wait is here, on the verify-class
+;; deadline: windows are opened and closed by the app as it works, so
+;; "none fits" and "several fit" are both not-yet until the deadline, where
+;; the last one is the step's failure with every open window's address.
+;; Both wordings live HERE and in the glossary's schema prose.
+
+(def ^:private window-address-contains-pattern
+  (re-pattern (str ":([\\w./-]+) switches to the window whose address contains (" value-re ")")))
+
+(def ^:private window-address-matches-pattern
+  (re-pattern (str ":([\\w./-]+) switches to the window whose address matches (" matcher-re ")")))
+
+(defn- switch-to-window-at
+  "Wait for exactly one open window whose address fits `rule`, and switch
+   to it."
+  [ctx subject-str rule]
+  (with-subject-browser ctx subject-str
+    (fn [browser]
+      (step/poll-until ctx (fn [] {:value (bp/switch-to-window-at! browser rule)})
+                       {:defaults verify-timing-defaults
+                        :deadline-ms *retry-timeout-ms*
+                        :retry-error? browser-errors/window-not-found-yet?
+                        :default-type :web}))))
+
+(defstep window-address-contains-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :switch-window :frame :address-contains :object nil
+         :args {:text :$2}}
+   :doc/example ":alice switches to the window whose address contains '/panel'"}
+  [ctx subject-str text]
+  (switch-to-window-at ctx subject-str {:contains text}))
+
+(defstep window-address-matches-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :switch-window :frame :address-matches :object nil
+         :args {:match :$2}}
+   :doc/example ":alice switches to the window whose address matches /#\\/(settings|login)?$/"}
+  [ctx subject-str match-str]
+  (switch-to-window-at ctx subject-str {:matches match-str}))
+
 ;; --- Frame Actions (0.3.6) ---
 
 (defstep switch-frame-pattern
@@ -925,6 +1343,30 @@
                                         actual)}))))))
     ctx'))
 
+(defn- count-matches
+  "How many elements `locator-str` matches, for the count frames (`should
+   see N X elements`, `waits for N X`). sl-8c3l: what the address matches —
+   a bare intent address resolves to every match; a `[*]` address is the
+   set of every match in every instance (sl-ww3a), counted flat.
+
+   sl-lyxx: a resolver absence — X's root not rendered, an index past the
+   instances, an empty parent collection, the same set `should not see`
+   reads as absence (`resolver-absence-types`) — is a count of ZERO. Before,
+   it was a not-yet that polled to the deadline, so `should see 0 X` failed
+   where `should not see X` passed on the same page. Every other resolver
+   throw (ambiguity, a zero index, an unknown reference) stays loud."
+  [browser locator-str interface]
+  (let [resolved (try
+                   (resolve-target* browser locator-str interface {:terminal-all? true})
+                   (catch clojure.lang.ExceptionInfo e
+                     (if (some #(resolver-absence-types (:type %)) (:errors (ex-data e)))
+                       ::absent
+                       (throw e))))]
+    (cond
+      (= ::absent resolved) 0
+      (target/targets? resolved) (count resolved)   ; a vector — count it
+      :else (bp/element-count browser resolved))))
+
 (defstep should-see-count-pattern
   {:interface :web
    :svo {:subject :$1 :verb :see :frame :count
@@ -935,16 +1377,17 @@
         [ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (resolve-target* browser locator-str (:interface step-meta))
-              actual (if (target/targets? resolved)
-                       (count resolved)              ; [*] collection — count the vector
-                       (bp/element-count browser resolved))]
-          (when-not (= expected actual)
-            (throw (ex-info (str "Expected " expected " elements but found " actual)
-                             {:type :browser/assertion-failed
-                              :expected expected
-                              :actual actual
-                              :locator locator-str}))))))
+        (naming locator-str
+          ;; sl-8c3l (F13): count what the address matches — a bare intent
+          ;; address resolves to every match; a `[*]` address is the set of
+          ;; every match in every instance (sl-ww3a), counted flat.
+          (let [actual (count-matches browser locator-str (:interface step-meta))]
+            (when-not (= expected actual)
+              (throw (ex-info (str "Expected " expected " elements but found " actual)
+                               {:type :browser/assertion-failed
+                                :expected expected
+                                :actual actual
+                                :locator locator-str})))))))
     ctx'))
 
 (defstep should-see-text-pattern
@@ -956,17 +1399,16 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)
-              actual (bp/get-text browser resolved)]
-          (when-not (.contains (str actual) expected-text)
-            (throw (ex-info (str "Expected element text to contain '" expected-text
-                                 "' but was '" actual "'")
-                             {:type :browser/assertion-failed
-                              :expected expected-text
-                              :actual actual
-                              :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))
+                actual (bp/get-text browser resolved)]
+            (when-not (.contains (str actual) expected-text)
+              (throw (ex-info (str "Expected element text to contain '" expected-text
+                                   "' but was '" actual "'")
+                               {:type :browser/assertion-failed
+                                :expected expected-text
+                                :actual actual
+                                :locator locator-str})))))))
     ctx'))
 
 ;; :capture (sl-zgna) — assert-plus-bind: read the element's text (same
@@ -987,18 +1429,17 @@
   [ctx' browser locator-str match-str interface]
   (with-retry ctx'
     (fn []
-      (let [resolved (target/ensure-single
-                      (resolve-target* browser locator-str interface)
-                      locator-str)
-            actual (bp/get-text browser resolved)]
-        (try
-          (bindings/capture! ctx' match-str actual)
-          (catch clojure.lang.ExceptionInfo e
-            (if (= :bindings/capture-failure (:type (ex-data e)))
-              (throw (ex-info (ex-message e)
-                              (assoc (ex-data e) :locator locator-str)
-                              e))
-              (throw e))))))))
+      (naming locator-str
+        (let [resolved (resolve-element* ctx' browser locator-str interface)
+              actual (bp/get-text browser resolved)]
+          (try
+            (bindings/capture! ctx' match-str actual)
+            (catch clojure.lang.ExceptionInfo e
+              (if (= :bindings/capture-failure (:type (ex-data e)))
+                (throw (ex-info (ex-message e)
+                                (assoc (ex-data e) :locator locator-str)
+                                e))
+                (throw e)))))))))
 
 (defstep capture-pattern
   {:interface :web
@@ -1050,18 +1491,247 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)
-              actual (bp/get-text browser resolved)]
-          (when-not (bindings/attempt-capture ctx' match-str actual)
-            (throw (ex-info (str "Expected element text to match /" match-str
-                                 "/ but it did not")
-                            {:type :browser/assertion-failed
-                             :pattern match-str
-                             :actual actual
-                             :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))
+                actual (bp/get-text browser resolved)]
+            (when-not (bindings/attempt-capture ctx' match-str actual)
+              (throw (ex-info (str "Expected element text to match /" match-str
+                                   "/ but it did not")
+                              {:type :browser/assertion-failed
+                               :pattern match-str
+                               :actual actual
+                               :locator locator-str})))))))
     ctx'))
+
+;; -----------------------------------------------------------------------------
+;; :capture on the page address (sl-rl57)
+;; -----------------------------------------------------------------------------
+
+(def ^:private address-prefix-re
+  "`scheme://authority` at the head of an address as a browser reports it.
+   Plain string work on purpose — the same split on both backends, and no
+   parser that could refuse what the browser said."
+  #"^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*")
+
+(defn- split-address
+  "Split an address into its raw parts, {:path :query :fragment}: the first
+   `#` starts the fragment; the first `?` before it starts the query; the
+   path is what follows the `scheme://authority` prefix (\"/\" when empty).
+   nil when the address has no such prefix (about:blank, data:, …) — a
+   browser that has not opened anything, which the part frames report as
+   the ordinary capture failure naming the address."
+  [address]
+  (let [s (str address)]
+    (when-let [prefix (re-find address-prefix-re s)]
+      (let [after (subs s (count prefix))
+            hash-at (str/index-of after "#")
+            [before-hash fragment] (if hash-at
+                                     [(subs after 0 hash-at) (subs after (inc hash-at))]
+                                     [after nil])
+            query-at (str/index-of before-hash "?")
+            [path query] (if query-at
+                           [(subs before-hash 0 query-at) (subs before-hash (inc query-at))]
+                           [before-hash nil])]
+        {:path (if (str/blank? path) "/" path)
+         :query query
+         :fragment fragment}))))
+
+(defn- hex-digit [b]
+  (let [c (char b)]
+    (cond (<= (int \0) (int c) (int \9)) (- (int c) (int \0))
+          (<= (int \a) (int c) (int \f)) (+ 10 (- (int c) (int \a)))
+          (<= (int \A) (int c) (int \F)) (+ 10 (- (int c) (int \A)))
+          :else nil)))
+
+(defn- utf-8-decode
+  "The Encoding Standard's UTF-8 decoder (sl-azgh (a); the one
+   `URLSearchParams` runs, https://encoding.spec.whatwg.org/#utf-8-decoder),
+   written out rather than trusting the JDK's: the JDK reads %ED%A0%80 as
+   ONE malformed run where the standard gives three U+FFFD. The rule: a
+   lead byte fixes how many continuation bytes follow and narrows the
+   range the FIRST of them may take (E0: A0-BF, ED: 80-9F, F0: 90-BF,
+   F4: 80-8F; otherwise 80-BF). A byte outside the range is one U+FFFD
+   and is read again as a fresh byte; a sequence cut short at the end is
+   one U+FFFD. No BOM is stripped."
+  ^String [^bytes bs]
+  (let [sb (StringBuilder.)
+        n (alength bs)
+        fffd 0xFFFD]
+    (loop [i 0 cp 0 needed 0 seen 0 lower 0x80 upper 0xBF]
+      (if (>= i n)
+        (do (when (pos? needed) (.appendCodePoint sb fffd))
+            (str sb))
+        (let [b (bit-and 0xFF (aget bs i))]
+          (if (zero? needed)
+            (cond
+              (<= b 0x7F) (do (.appendCodePoint sb b) (recur (inc i) 0 0 0 0x80 0xBF))
+              (<= 0xC2 b 0xDF) (recur (inc i) (bit-and b 0x1F) 1 0 0x80 0xBF)
+              (<= 0xE0 b 0xEF) (recur (inc i) (bit-and b 0x0F) 2 0
+                                      (if (= b 0xE0) 0xA0 0x80)
+                                      (if (= b 0xED) 0x9F 0xBF))
+              (<= 0xF0 b 0xF4) (recur (inc i) (bit-and b 0x07) 3 0
+                                      (if (= b 0xF0) 0x90 0x80)
+                                      (if (= b 0xF4) 0x8F 0xBF))
+              :else (do (.appendCodePoint sb fffd) (recur (inc i) 0 0 0 0x80 0xBF)))
+            (if-not (<= lower b upper)
+              ;; refused: one U+FFFD for the cut sequence, and this byte
+              ;; is read again from the start (i is not advanced)
+              (do (.appendCodePoint sb fffd) (recur i 0 0 0 0x80 0xBF))
+              (let [cp (bit-or (bit-shift-left cp 6) (bit-and b 0x3F))
+                    seen (inc seen)]
+                (if (= seen needed)
+                  (do (.appendCodePoint sb (int cp)) (recur (inc i) 0 0 0 0x80 0xBF))
+                  (recur (inc i) cp needed seen 0x80 0xBF))))))))))
+
+(defn www-form-decode
+  "Decode a query name or value by the WHATWG `application/x-www-form-
+   urlencoded` parser (sl-1f1f; the rule `URLSearchParams` uses): `+` is a
+   space; `%XX` (two hex digits) is that byte, and a `%` not followed by
+   two hex digits stays a `%`; the bytes are then UTF-8 decoded without
+   BOM, a sequence that is not UTF-8 becoming U+FFFD. Never throws."
+  [^String s]
+  (let [in (.getBytes (str/replace s "+" " ") java.nio.charset.StandardCharsets/UTF_8)
+        n (alength in)
+        out (java.io.ByteArrayOutputStream. n)]
+    (loop [i 0]
+      (when (< i n)
+        (let [b (aget in i)
+              hi (when (and (= b (byte 37)) (< (+ i 2) n)) (hex-digit (aget in (inc i))))
+              lo (when hi (hex-digit (aget in (+ i 2))))]
+          (if (and hi lo)
+            (do (.write out (int (+ (* 16 hi) lo))) (recur (+ i 3)))
+            (do (.write out (int b)) (recur (inc i)))))))
+    (utf-8-decode (.toByteArray out))))
+
+(defn- query-parameter
+  "The FIRST pair named `param-name` in a raw query string — its value RAW,
+   exactly as in the address (sl-1f1f), or WHATWG-decoded when `decode?` —
+   or nil when no pair has that name. Names compare decoded on both
+   frames: a name is looked up, not replayed. `?flag` and `?tab=` are both
+   present with an empty value; only a missing name is absent. Repeated
+   names: the first is read (the rest are out of scope — Chair ruling
+   2026-11-18)."
+  [query param-name decode?]
+  (when query
+    (some (fn [pair]
+            (let [[k v] (str/split pair #"=" 2)]
+              (when (= param-name (www-form-decode k))
+                (if decode? (www-form-decode (or v "")) (or v "")))))
+          (remove str/blank? (str/split query #"&")))))
+
+(defn- cap-first [s]
+  (str (str/upper-case (subs s 0 1)) (subs s 1)))
+
+(defn- address-part-noun
+  "The noun phrase of a part, for messages; the parameter's names its key."
+  [part param-name]
+  (case part
+    :address address-noun
+    :path address-path-noun
+    :parameter (str address-parameter-noun " '" param-name "'")
+    :decoded-parameter (str address-decoded-parameter-noun " '" param-name "'")
+    :fragment address-fragment-noun))
+
+(defn- address-part
+  "Read one part of `address` for the page-address frames: {:ok <text>} or
+   {:absent <message>}. Absence (no such parameter or fragment yet, or an
+   address with no scheme://authority to split) is a not-yet to the poll —
+   the app may set it after the click returned — and, on exhaustion, the
+   failure, naming the address."
+  [part address param-name]
+  (let [parts (split-address address)
+        was (str " — the address was " address)]
+    (case part
+      :address {:ok address}
+      :path (if parts
+              {:ok (:path parts)}
+              {:absent (str (cap-first address-noun) " has no path to read" was)})
+      (:parameter :decoded-parameter)
+      (if-some [v (query-parameter (:query parts) param-name (= :decoded-parameter part))]
+        {:ok v}
+        {:absent (str (cap-first address-noun) " has no parameter '"
+                      param-name "'" was)})
+      :fragment (if-some [f (:fragment parts)]
+                  {:ok f}
+                  {:absent (str (cap-first address-noun) " has no fragment" was)}))))
+
+(defn- capture-from-address!
+  "The exec shared by the four page-address frames: read the address
+   (`bp/get-url` — the document's current address on both backends, so a
+   single-page app's pushState shows), take `part`, match `match-str`
+   (bare regex source, find semantics, embedded {binding} tokens
+   interpolated as literals) and merge its named groups into the data
+   plane. Polls like `captures O matching`: a no-match or an absent part is
+   :bindings/capture-failure, retryable, and on exhaustion the failure
+   carries the address read, the part and the pattern."
+  [ctx' browser part param-name match-str]
+  (with-retry ctx'
+    (fn []
+      (let [address (str (bp/get-url browser))
+            {:keys [ok absent]} (address-part part address param-name)
+            fail (fn [message text]
+                   (throw (ex-info message
+                                   {:type :bindings/capture-failure
+                                    :message message
+                                    :pattern match-str
+                                    :part part
+                                    :address address
+                                    :text text})))]
+        (when absent (fail absent nil))
+        (or (:ctx (bindings/attempt-capture ctx' match-str ok))
+            (fail (str (cap-first (address-part-noun part param-name))
+                       " did not match /" match-str "/ — "
+                       (if (= :address part)
+                         (str "the address was " address)
+                         (str "it was '" ok "' (address " address ")")))
+                  ok))))))
+
+(defstep capture-address-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :capture :frame :address :object nil
+         :args {:match :$2}}
+   :doc/example ":alice captures the page address matching /(?<articleAddress>\\/article\\/.+)/"}
+  [ctx subject-str match-str]
+  (let [[ctx' browser] (with-subject-query ctx subject-str)]
+    (capture-from-address! ctx' browser :address nil match-str)))
+
+(defstep capture-address-path-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :capture :frame :path :object nil
+         :args {:match :$2}}
+   :doc/example ":alice captures the page address path matching /(?<articlePath>\\/article\\/.+)/"}
+  [ctx subject-str match-str]
+  (let [[ctx' browser] (with-subject-query ctx subject-str)]
+    (capture-from-address! ctx' browser :path nil match-str)))
+
+;; The name arrives normalized by the engine's :value kind (quotes
+;; stripped, a {binding} resolved), so the body sees the bare key.
+(defstep capture-address-parameter-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :capture :frame :parameter :object nil
+         :args {:name :$2 :match :$3}}
+   :doc/example ":alice captures the page address parameter 'tab' matching /(?<tab>.*)/"}
+  [ctx subject-str param-name match-str]
+  (let [[ctx' browser] (with-subject-query ctx subject-str)]
+    (capture-from-address! ctx' browser :parameter param-name match-str)))
+
+(defstep capture-address-decoded-parameter-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :capture :frame :decoded-parameter :object nil
+         :args {:name :$2 :match :$3}}
+   :doc/example ":alice captures the decoded page address parameter 'q' matching /(?<q>.*)/"}
+  [ctx subject-str param-name match-str]
+  (let [[ctx' browser] (with-subject-query ctx subject-str)]
+    (capture-from-address! ctx' browser :decoded-parameter param-name match-str)))
+
+(defstep capture-address-fragment-pattern
+  {:interface :web
+   :svo {:subject :$1 :verb :capture :frame :fragment :object nil
+         :args {:match :$2}}
+   :doc/example ":alice captures the page address fragment matching /(?<anchor>.*)/"}
+  [ctx subject-str match-str]
+  (let [[ctx' browser] (with-subject-query ctx subject-str)]
+    (capture-from-address! ctx' browser :fragment nil match-str)))
 
 (defstep should-see-value-pattern
   {:interface :web
@@ -1072,17 +1742,16 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)
-              actual (bp/get-value browser resolved)]
-          (when-not (= expected-value actual)
-            (throw (ex-info (str "Expected element value '" expected-value
-                                 "' but was '" actual "'")
-                             {:type :browser/assertion-failed
-                              :expected expected-value
-                              :actual actual
-                              :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))
+                actual (bp/get-value browser resolved)]
+            (when-not (= expected-value actual)
+              (throw (ex-info (str "Expected element value '" expected-value
+                                   "' but was '" actual "'")
+                               {:type :browser/assertion-failed
+                                :expected expected-value
+                                :actual actual
+                                :locator locator-str})))))))
     ctx'))
 
 (defstep should-see-attr-pattern
@@ -1094,18 +1763,17 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)
-              actual (bp/get-attribute browser resolved attr-name)]
-          (when-not (= expected-value actual)
-            (throw (ex-info (str "Expected attribute '" attr-name "' to be '" expected-value
-                                 "' but was '" actual "'")
-                             {:type :browser/assertion-failed
-                              :expected expected-value
-                              :actual actual
-                              :attribute attr-name
-                              :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))
+                actual (bp/get-attribute browser resolved attr-name)]
+            (when-not (= expected-value actual)
+              (throw (ex-info (str "Expected attribute '" attr-name "' to be '" expected-value
+                                   "' but was '" actual "'")
+                               {:type :browser/assertion-failed
+                                :expected expected-value
+                                :actual actual
+                                :attribute attr-name
+                                :locator locator-str})))))))
     ctx'))
 
 (defstep should-see-enabled-pattern
@@ -1116,13 +1784,12 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)]
-          (when-not (bp/enabled? browser resolved)
-            (throw (ex-info (str "Expected element to be enabled: " locator-str)
-                             {:type :browser/assertion-failed
-                              :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))]
+            (when-not (bp/enabled? browser resolved)
+              (throw (ex-info (str "Expected element to be enabled: " locator-str)
+                               {:type :browser/assertion-failed
+                                :locator locator-str})))))))
     ctx'))
 
 (defstep should-see-disabled-pattern
@@ -1133,13 +1800,12 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)]
-          (when (bp/enabled? browser resolved)
-            (throw (ex-info (str "Expected element to be disabled: " locator-str)
-                             {:type :browser/assertion-failed
-                              :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))]
+            (when (bp/enabled? browser resolved)
+              (throw (ex-info (str "Expected element to be disabled: " locator-str)
+                               {:type :browser/assertion-failed
+                                :locator locator-str})))))))
     ctx'))
 
 (defstep should-see-locator-pattern
@@ -1150,13 +1816,12 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)]
-          (when-not (bp/visible? browser resolved)
-            (throw (ex-info (str "Expected element to be visible: " locator-str)
-                             {:type :browser/assertion-failed
-                              :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))]
+            (when-not (bp/visible? browser resolved)
+              (throw (ex-info (str "Expected element to be visible: " locator-str)
+                               {:type :browser/assertion-failed
+                                :locator locator-str})))))))
     ctx'))
 
 (defstep should-not-see-pattern
@@ -1165,39 +1830,74 @@
    :doc/example ":alice should not see {:id \"error\"}"}
   [ctx subject-str locator-str]
   (let [[ctx' browser] (with-subject-query ctx subject-str)
-        resolved (try
-                   (target/ensure-single
-                    (resolve-target* browser locator-str (:interface step-meta))
-                    locator-str)
-                   (catch clojure.lang.ExceptionInfo e
-                     ;; An out-of-range / absent indexed match means the element
-                     ;; isn't present — exactly what "should not see" asserts.
-                     (let [errs (:errors (ex-data e))]
-                       (if (some #(#{:intent/index-out-of-range :intent/zero-index} (:type %)) errs)
-                         ::absent
-                         (throw e)))))]
-    (when (and (not= ::absent resolved) (bp/visible? browser resolved))
-      (throw (ex-info (str "Expected element to NOT be visible: " locator-str)
+        ;; `look` answers nil when nothing is visible, else what was seen:
+        ;; true for one element, [visible total] for a `[*]` set.
+        look (fn []
+               (let [resolved (try
+                                (naming locator-str
+                                  (resolve-target* browser locator-str (:interface step-meta)))
+                                (catch clojure.lang.ExceptionInfo e
+                                  ;; A resolver absence — an index past the matches, an element
+                                  ;; or root that matched nothing, an empty collection (sl-k22l)
+                                  ;; — means the element isn't present: exactly what "should
+                                  ;; not see" asserts. Ambiguity is still a throw, and so is
+                                  ;; a zero index (sl-zg4q): `[0]` names no member, so it is a
+                                  ;; reference that cannot be read, never absence — planning
+                                  ;; refuses it first; this is the backstop.
+                                  (let [errs (:errors (ex-data e))]
+                                    (if (some #(resolver-absence-types (:type %)) errs)
+                                      ::absent
+                                      (throw e)))))]
+                 (cond
+                   (= ::absent resolved) nil
+                   ;; sl-3hdd: a `[*]` address is a SET (every match in every
+                   ;; instance); none of it may be visible. Empty passes.
+                   (target/targets? resolved)
+                   (let [seen (count (filter #(naming locator-str (bp/visible? browser %))
+                                             resolved))]
+                     (when (pos? seen) [seen (count resolved)]))
+                   :else
+                   (naming locator-str (bp/visible? browser resolved)))))]
+    ;; sl-g42r: this negation is not polled, so a member that went stale
+    ;; between the find and the look has no retry loop to send it round
+    ;; again; `looking-again-on-stale` is that, and only that.
+    ;; sl-y10f: and since it is neither polled nor run through
+    ;; `with-subject-browser`, the look carries the transport's own
+    ;; classification here — a driver that never answered is unobserved
+    ;; (exit 4), as under `should see`, not a failed step.
+    (when-let [seen (browser-errors/classify-observation
+                     #(looking-again-on-stale ctx' look))]
+      (throw (ex-info (str "Expected element to NOT be visible: " locator-str
+                           (when (vector? seen)
+                             (str " (" (first seen) " of " (second seen) " matches visible)")))
+                       ;; sl-ne6x: an un-polled negation never passes through the retry
+                       ;; kernel, so the assertion class is stamped at the site.
                        {:type :browser/assertion-failed
+                        :error/class :assertion
                         :locator locator-str})))
     ctx'))
 
 ;; Region-level location assertion (sl-q81m ruling): the object is a BARE
 ;; intent ref (resolved via the intent's :location + :base-url) or a QUOTED
 ;; literal URL/path (sl-iseq: quoted = literal, always; bare = ref);
-;; match = normalized path + fragment, query stripped, host ignored. For
+;; match = normalized path + fragment, query stripped, host ignored. Only
+;; the ref reads its declared :path as a pattern (sl-ltlf); a quoted literal
+;; or a captured {binding} is compared segment by segment (sl-ryjr). For
 ;; structural full-URL equality use "should be on exactly".
 (defstep (re-pattern (str ":([\\w./-]+) should be on (" location-re ")"))
   {:interface :web
    :svo {:subject :$1 :verb :be :frame :at :object :$2}
    :doc/example ":alice should be on '/dashboard'"}
   [ctx subject-str expected]
+  ;; sl-ryjr: only a bare ref reaches a declared pattern; a quoted literal
+  ;; or a captured {binding} (quote-wrapped by the engine) is an address.
   (let [expected-url (resolve-location-object ctx expected)
+        literal? (not (intent-resolve/location-ref? expected))
         [ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
         (let [actual (str (bp/get-url browser))]
-          (when-let [mismatch (url-match/region-match expected-url actual)]
+          (when-let [mismatch (url-match/region-match expected-url actual {:literal? literal?})]
             (throw (ex-info (:message mismatch)
                             (assoc mismatch :type :browser/assertion-failed)))))))
     ctx'))
@@ -1269,6 +1969,31 @@
 
 ;; --- Alert Verification Steps (0.3.6) ---
 
+;; sl-fgh0: the two backends say "no alert" differently — WebDriver throws
+;; (no such alert), Playwright answers nil — and each alert assertion read
+;; one of them: the bare `should see an alert` passed vacuously on
+;; Playwright, and `should see an alert with …` failed fast on WebDriver
+;; instead of polling for an alert the page raises a moment later. One
+;; reading for both: nil means none, and none is a not-yet to the poll.
+(defn- no-alert-answer?
+  "The driver's own word for 'there is no alert': WebDriver's W3C code
+   `no such alert`, readable through the adapter boundary. Nothing else —
+   a dead session, a lost driver, a transport timeout are failures of the
+   READ, not an absent alert, and reach the ordinary driver-failure
+   classification (the swallow sl-agwn removed elsewhere; Tower's F1 on
+   sl-fgh0)."
+  [e]
+  (= "no such alert" (browser-errors/webdriver-error-code e)))
+
+(defn- alert-text-or-none
+  "The open alert's text, or nil when there is none — whichever way the
+   backend says so: Playwright answers nil, WebDriver answers
+   `no such alert`. Any other failure of the read is rethrown as itself."
+  [browser]
+  (try (bp/get-alert-text browser)
+       (catch clojure.lang.ExceptionInfo e
+         (if (no-alert-answer? e) nil (throw e)))))
+
 (defstep (re-pattern (str ":([\\w./-]+) should see an alert with (" value-re ")"))
   {:interface :web
    :svo {:subject :$1 :verb :see :frame :alert-with-text
@@ -1278,10 +2003,13 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (let [actual (bp/get-alert-text browser)]
+        (let [actual (alert-text-or-none browser)]
           (when-not (.contains (str actual) expected-text)
-            (throw (ex-info (str "Expected alert text to contain '" expected-text
-                                 "' but was '" actual "'")
+            (throw (ex-info (if (nil? actual)
+                              (str "Expected an alert containing '" expected-text
+                                   "' but no alert is open")
+                              (str "Expected alert text to contain '" expected-text
+                                   "' but was '" actual "'"))
                              {:type :browser/assertion-failed
                               :expected expected-text
                               :actual actual}))))))
@@ -1295,11 +2023,9 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-retry ctx'
       (fn []
-        (try
-          (bp/get-alert-text browser)
-          (catch Exception _
-            (throw (ex-info "Expected an alert to be present but none was found"
-                             {:type :browser/assertion-failed}))))))
+        (when (nil? (alert-text-or-none browser))
+          (throw (ex-info "Expected an alert to be present but none was found"
+                          {:type :browser/assertion-failed})))))
     ctx'))
 
 ;; =============================================================================
@@ -1327,13 +2053,12 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-await ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)]
-          (when-not (bp/visible? browser resolved)
-            (throw (ex-info (str "Waited but element never became visible: " locator-str)
-                            {:type    :browser/assertion-failed
-                             :locator locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))]
+            (when-not (bp/visible? browser resolved)
+              (throw (ex-info (str "Waited but element never became visible: " locator-str)
+                              {:type    :browser/assertion-failed
+                               :locator locator-str})))))))
     ctx'))
 
 ;; :wait :for-text — block until element contains the expected text
@@ -1347,17 +2072,16 @@
   (let [[ctx' browser] (with-subject-query ctx subject-str)]
     (with-await ctx'
       (fn []
-        (let [resolved (target/ensure-single
-                        (resolve-target* browser locator-str (:interface step-meta))
-                        locator-str)
-              actual (bp/get-text browser resolved)]
-          (when-not (.contains (str actual) expected-text)
-            (throw (ex-info (str "Waited but element text never contained '" expected-text
-                                 "' (last seen: '" actual "')")
-                            {:type     :browser/assertion-failed
-                             :expected expected-text
-                             :actual   actual
-                             :locator  locator-str}))))))
+        (naming locator-str
+          (let [resolved (resolve-element* ctx' browser locator-str (:interface step-meta))
+                actual (bp/get-text browser resolved)]
+            (when-not (.contains (str actual) expected-text)
+              (throw (ex-info (str "Waited but element text never contained '" expected-text
+                                   "' (last seen: '" actual "')")
+                              {:type     :browser/assertion-failed
+                               :expected expected-text
+                               :actual   actual
+                               :locator  locator-str})))))))
     ctx'))
 
 ;; :wait :for-count — block until N matching elements exist (mirror of :see :count).
@@ -1371,15 +2095,13 @@
         [ctx' browser] (with-subject-query ctx subject-str)]
     (with-await ctx'
       (fn []
-        (let [resolved (resolve-target* browser locator-str (:interface step-meta))
-              actual (if (target/targets? resolved)
-                       (count resolved)
-                       (bp/element-count browser resolved))]
-          (when-not (= expected actual)
-            (throw (ex-info (str "Waited but element count never reached " expected
-                                 " (last seen: " actual ")")
-                            {:type     :browser/assertion-failed
-                             :expected expected
-                             :actual   actual
-                             :locator  locator-str}))))))
+        (naming locator-str
+          (let [actual (count-matches browser locator-str (:interface step-meta))]
+            (when-not (= expected actual)
+              (throw (ex-info (str "Waited but element count never reached " expected
+                                   " (last seen: " actual ")")
+                              {:type     :browser/assertion-failed
+                               :expected expected
+                               :actual   actual
+                               :locator  locator-str})))))))
     ctx'))

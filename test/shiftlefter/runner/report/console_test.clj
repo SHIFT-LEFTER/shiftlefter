@@ -694,3 +694,18 @@
                    (reporter/on-run-end r {:run-id "r" :exit-code 0 :status :passed
                                            :counts {:passed 1 :failed 0 :pending 0 :skipped 0}}))]
       (is (not (str/includes? output "dropped"))))))
+
+(deftest test-print-identity-lints
+  ;; sl-37b2: one stderr line per ref per run with the occurrence count;
+  ;; silence on a clean run.
+  (let [finding {:type :identity/missing :ref "Checkout.submit" :interface :web
+                 :declared {:name "Place order"} :found {:name nil}
+                 :message "Checkout.submit: declared \"Place order\", found no accessible name"}
+        scenarios [{:status :passed :steps [{:status :passed :identity-findings [finding]}
+                                            {:status :passed :identity-findings [finding]}]}]]
+    (testing "one line, with the count"
+      (let [out (with-err-str (console/print-identity-lints! scenarios {:no-color true}))]
+        (is (str/includes? out "Identity findings (declared :role/:name vs the page):"))
+        (is (str/includes? out "  identity missing for Checkout.submit: declared \"Place order\", found no accessible name (2 occurrences)"))))
+    (testing "clean run prints nothing"
+      (is (= "" (with-err-str (console/print-identity-lints! [{:status :passed :steps [{:status :passed}]}] {:no-color true})))))))

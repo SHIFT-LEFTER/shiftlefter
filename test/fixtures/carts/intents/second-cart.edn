@@ -1,0 +1,4 @@
+;; Way out 1, last resort: an XPath root that forces the position.
+{:intent "SecondCart"
+ :root {:web {:xpath "(//div[contains(concat(' ', normalize-space(@class), ' '), ' cart ')])[2]"}}
+ :elements {:total {:bindings {:web {:css ".total"}}}}}

@@ -1,0 +1,4 @@
+;; Way out 2: Cart as a collection of a parent, indexed — Shop.cart[2].total.
+;; No :selector, so the instances are found by Cart's own :root.
+{:intent "Shop"
+ :collections {:cart {:intent "Cart" :cardinality :many}}}

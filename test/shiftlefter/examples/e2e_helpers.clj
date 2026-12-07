@@ -40,13 +40,14 @@
    server even on throw.
 
    `:adapter` selects the backend — :etaoin (default) or :playwright — and
-   `:pruning` (Playwright-only meaning) passes the sl-tnx strategy knob
-   through, so the same validator bodies exercise every backend × strategy
-   combination against the same live DOM.
+   `:members` (Playwright-only meaning) passes that knob (sl-tnx,
+   sl-x7rw) through, so the same validator bodies exercise every backend ×
+   mode combination against the same live DOM.
 
    Throws if the intents fail to load (a broken glossary is a test failure, not
-   a silent skip)."
-  [{:keys [intents-dir pages path adapter pruning] :or {adapter :etaoin}} f]
+   a silent skip), and if the browser does not start — with the adapter's
+   own error text, so the log says why (sl-eo0v)."
+  [{:keys [intents-dir pages path adapter members] :or {adapter :etaoin}} f]
   (let [load-res (loader/load-all-intents intents-dir)]
     (when (:errors load-res)
       (throw (ex-info "intents failed to load" {:errors (:errors load-res)})))
@@ -57,9 +58,17 @@
                                           eta-adapter/close-browser]
                                  :playwright [pw-adapter/create-browser
                                               pw-adapter/close-browser])
-          cap (:ok (create-fn (cond-> {:headless true}
-                                pruning (assoc :pruning pruning))))
+          created (create-fn (cond-> {:headless true}
+                               members (assoc :members members)))
+          cap (:ok created)
           browser (:browser cap)]
+      ;; sl-eo0v: a browser that would not start fails HERE, saying why —
+      ;; not as a nil handed to open-to! a line later
+      (when-not browser
+        (srv/stop-server server)
+        (throw (ex-info (str "the " (name adapter) " browser did not start: "
+                             (or (get-in created [:error :message]) (pr-str (:error created created))))
+                        {:type :e2e/browser-did-not-start :adapter adapter :error (:error created)})))
       (try
         (bp/open-to! browser (str "http://localhost:" port path))
         (f {:browser browser

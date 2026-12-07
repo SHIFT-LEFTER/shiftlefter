@@ -253,14 +253,15 @@
                  alone cannot see bravo's verdict (the all-green-beside-
                  exit-2 shape; the suite exit code is the honest signal)"))
           (testing "red-iff-nonzero: the file is red beside the nonzero
-                    suite — pinned mapping: a step EXCEPTION renders as
-                    <error> (an assert-style <failure> is not this
-                    fixture's shape), and the unobserved class rides the
-                    message marker"
-            (is (str/includes? xml "errors=\"2\"") "charlie + delta both red")
-            (is (str/includes? xml "failures=\"0\""))
-            (is (str/includes? xml "<error type=\"clojure.lang.ExceptionInfo\"")
-                "charlie's step exception renders as <error>")
+                    suite — pinned mapping (sl-54jn): JUnit failures/errors
+                    mirror exit 1/exit 4 — charlie's step EXCEPTION is a
+                    <failure> (the scenario is :failed, exit-1 territory),
+                    delta's unobserved scenario is the <error>, and the
+                    unobserved class rides the message marker"
+            (is (str/includes? xml "errors=\"1\"") "delta is the one error")
+            (is (str/includes? xml "failures=\"1\"") "charlie is the one failure")
+            (is (str/includes? xml "<failure type=\"clojure.lang.ExceptionInfo\"")
+                "charlie's step exception renders as <failure>, typed by the exception class")
             (is (str/includes? xml "[unobserved] delta connection refused")
                 "delta's :error/class :observation is visible in the message")))))))
 

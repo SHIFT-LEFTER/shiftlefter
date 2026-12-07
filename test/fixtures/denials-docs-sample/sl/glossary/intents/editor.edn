@@ -1,0 +1,4 @@
+{:intent "Editor"
+ :location {:web {:path "/editor"}}
+ :landmark :title
+ :elements {:title {:bindings {:web {:css "[name='title']"}}}}}

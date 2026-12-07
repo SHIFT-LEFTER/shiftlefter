@@ -21,6 +21,7 @@
   (:require [babashka.fs :as fs]
             [clojure.spec.alpha :as s]
             [clojure.string :as str]
+            [shiftlefter.runner.cause-chain :refer [load-error]]
             [shiftlefter.stepengine.registry :as registry]))
 
 ;; -----------------------------------------------------------------------------
@@ -74,11 +75,12 @@
        :path path-str
        :file (fs/file-name path)}
       (catch Exception e
+        ;; sl-35tc: the shared builder — the cause (`Unable to resolve
+        ;; symbol: …`) rides the message, which the console and the EDN
+        ;; planning block print; it used to stop at the compiler's wrapper
         {:status :error
          :path path-str
-         :error {:type :step-load/failed
-                 :message (ex-message e)
-                 :cause (some-> (ex-cause e) ex-message)}}))))
+         :error (load-error :step-load/failed (str (fs/file-name path)) path-str e)}))))
 
 ;; -----------------------------------------------------------------------------
 ;; Public API

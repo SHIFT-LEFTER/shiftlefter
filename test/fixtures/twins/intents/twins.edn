@@ -1,0 +1,9 @@
+;; Twins (sl-jmks): plain top-level elements — no collection, no index —
+;; each bound to a locator that matches TWO elements on the :twins fixture
+;; page (the flat path), beside one that matches exactly one.
+{:intent "Twins"
+ :elements {:button {:bindings {:web {:css "button.twin"}}}
+            :field  {:bindings {:web {:css "input.twin-field"}}}
+            :text   {:bindings {:web {:css "p.twin-text"}}}
+            :frame  {:bindings {:web {:css "iframe.twin-frame"}}}
+            :lone   {:bindings {:web {:css "#lone"}}}}}

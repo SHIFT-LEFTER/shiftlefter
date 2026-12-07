@@ -1,0 +1,7 @@
+;; An address shut to every user type (ruling S22). No :landmark: no user we
+;; have is ever shown this page, so a landmark would be the author's say-so.
+;; :notice is what the page showed before it was retired (an intent must
+;; declare an element); nothing serves it now.
+{:intent "Retired"
+ :location {:web {:path "/access/retired"}}
+ :elements {:notice {:bindings {:web {:css "#retired-notice"}}}}}

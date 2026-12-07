@@ -114,7 +114,31 @@ validation warns with "Did you mean Login (unquoted)?" (under the same
 lives at `/login`, you're naming *every URL that counts as being there* — with
 tracking parameters, with a `?next=` redirect target, with a session token in
 the query string. `should be on Login` asks one question: is the browser
-somewhere in that region? That's almost always what a scenario means.
+somewhere in that region? That's almost always what a scenario means. A
+declared path may be a pattern: `/article/:slug` names a region whose second
+segment is any one non-empty value, and a trailing `*` (`/docs/*`) takes
+whatever follows, zero or more segments, so `/docs` itself is on-region —
+nothing else is admitted (no regex, optional segments or query routing; a
+bad spelling is a load error naming the file, and another router's
+parameter spelling — `/article/<slug>`, `/a/[id]`, `/a/$id` — or a raw space
+is refused with how to write it: a parameter is a whole `:name` segment, a
+space is percent-encoded). `should be on Article` then
+matches any slug, while `opens the browser to Article` is a planning error
+naming the intent's def-site, because nothing fills the parameter — reach such
+a region by affordance (click the link that leads there), or let a fixture
+assemble the URL programmatically through `resolve-location-with-params`,
+which inserts values verbatim, with no percent-encoding. An intent may also
+name its LANDMARK — `:landmark :publish`, one of its own elements or a set
+of them — the thing that, seen, means the browser is really there; the
+derived-denials matrix recognizes a page by address AND landmark and grades
+a page without one as address-only. The landmark is looked for, so it must
+be an element with a locator (a `:shape`-only element is refused). Scenario
+steps do not consult it: `should be on Login` is the address test,
+unchanged. An intent file is one map, and every key in it is one the loader
+reads: a second form, or a key such as `:rol`, `:landmarks` or `:locaton`, is
+a load error naming the file and the likeliest key you meant; every
+element's `:web` binding must be a locator (`{:css …}`, `{:xpath …}`,
+`{:id …}`, `{:testid …}` …), so `{:csss …}` fails at load, not at the step.
 
 **`should be on exactly` compares one URL value, character by character** —
 scheme, host, path, fragment, and the full query string. That's the right tool
@@ -186,8 +210,60 @@ name that carries a single-group shape must be lowerCamel (`smsCode`, not
 `sms-code`), because binding names are; element names otherwise read in kebab
 or lowerCamel.
 
-Three steps share the matcher slot, and they divide cleanly by what happens
-to named groups:
+### Declared identity — the role and name beside the binding
+
+An element can also declare what it *is*, beside how it is *found*: the
+accessibility role and accessible name the browser computes for the control.
+
+```edn
+{:intent "Checkout"
+ :elements {:submit {:bindings {:web {:testid "checkout.submitOrder"}}
+                     :role "button"
+                     :name "Place order"}}}
+```
+
+The binding finds the element; the declared pair confirms it is still the
+control you meant. The pair is read live on every resolution of a declared
+element, on both browser backends, before the step's own action and without
+caching: a page that still has the attribute but has lost the button behind
+it is a regression the attribute alone would stay green through. Either key
+suffices — `:role` alone checks the role, `:name` alone the name, both check
+both. Names compare exactly after whitespace normalization; `:role` must be
+a WAI-ARIA role (`button`, `textbox`, `link`, `heading`, …), validated when
+the glossary loads. A declared key whose live value is absent (no role, an
+empty name) is the same finding as a mismatch: missing means different.
+
+Every declared resolution ends in one of three visible outcomes: confirmed
+(nothing printed), drift or missing (the pair differs or is absent), or
+unverified (the read could not complete — a stale element, a driver error,
+or an element the pre-read did not see that the step then found). When a
+read cannot complete the occurrence is reported as unverified, never
+assumed. Every finding is reported the same way at every level: one stderr
+line per element per run with the occurrence count, an `:identity-lints`
+entry under the EDN summary's `:diagnostics`, and the finding on the step in
+the HTML report. The `:identity-drift` enforcement kind decides what else
+happens. `:warn` (the default): the step still acts and its status never
+changes. `:error`: a drift or a missing value FAILS the step — the read
+polls within the step's own deadline first (a label mid-render may settle;
+the verify default is 3000 ms), then the step fails as an assertion with the
+finding as its error (`identity drift for Checkout.submit: declared button
+"Place order", found button "Pay now"`) and the op never runs on that
+element; the scenario is `:failed`, exit 1, later scenarios continue. An
+unverified read (stale, detached, a driver error after the reader's own
+retry) at `:error` polls the same way, then fails the step before the op
+runs, as an OBSERVATION (`:error/class :observation`, message
+`identity unverified for Checkout.submit: identity unverified — element
+stale at read time`): the read was never made, so nothing about the app
+was shown wrong — the scenario reads `:error`, the run exits 4. A read that
+becomes possible inside the deadline passes. An element that is not there
+yet keeps the op's own error at every level. At `:warn` an unverified read
+is reported and never changes the step. `:off` skips the read. `:all
+:error` and `:all :off` reach this kind; a named `:identity-drift` key wins
+over `:all`. An element that declares neither key takes exactly the path it
+took before: no read, no extra driver command, nothing reported.
+
+Four step families share the matcher slot, and they divide cleanly by what
+happens to named groups:
 
 - `captures Checkout.total` — assert **and bind** by the element's declared
   shape: the step fails unless the element's text matches, and every named
@@ -210,6 +286,20 @@ to named groups:
 - `receives an SMS … matching Reset.smsCode` (or `matching /code (\d+)/`) —
   the polling assertions accept either shape; all-unnamed inline just earns
   a notice, since `/(\d+)/` plausibly meant `/(?<code>\d+)/`.
+- `captures the page address matching /(?<articleAddress>\/article\/.+)/` —
+  **bind from the browser's address**, not an element: the whole address as
+  the browser reports it, or with `the page address path`, `the page address
+  parameter 'tab'` (RAW, as in the address, so it replays unchanged; `?flag`
+  and `?tab=` are present and empty), `the decoded page address parameter
+  'tab'` (WHATWG-decoded: `+` a space, `%XX` UTF-8, for text) and `the page
+  address fragment`, one part of it. The pattern is inline `/…/` or
+  `Intent.element` for its `:shape` (an element with an empty `:web`
+  binding, as on the SMS step), the same poll as `captures` on an
+  element (a single-page app moves the address after the click returns),
+  the same all-unnamed error. The step reads the address the browser has
+  now — match only the destination, or put `should be on …` first. A
+  captured address or path goes straight into `opens the browser to {name}`
+  and `should be on {name}`.
 
 A shape is read through the element's binding on the interface that runs the
 step: `captures` on the web wants a `:web` binding, an SMS receive wants

@@ -8,10 +8,12 @@
    style) for shell/process reads, and injected registries for the runner
    (adapter-registry precedent)."
   (:require [babashka.fs :as fs]
+            [shiftlefter.readiness :as ready]
             [clojure.edn :as edn]
             [clojure.spec.alpha :as s]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [org.httpkit.server :as http]
             [shiftlefter.adapters.registry :as adapters]
             [shiftlefter.core :as core]
             [shiftlefter.doctor :as doctor]
@@ -294,6 +296,99 @@
           (is (str/includes? message "no configured adapter")))))))
 
 ;; -----------------------------------------------------------------------------
+;; Probe: :base-url-families (sl-xiur, Conduit F8)
+;; -----------------------------------------------------------------------------
+
+(defn- with-one-family-server
+  "http-kit bound to `ip` ONLY on an ephemeral port; (f port). ::no-family
+   when the machine cannot bind that family."
+  [ip f]
+  (let [server (try (http/run-server (fn [_] {:status 200 :body "ok"})
+                                     {:ip ip :port 0 :legacy-return-value? false})
+                    (catch Exception _ nil))]
+    (if-not server
+      ::no-family
+      (try (f (http/server-port server))
+           (finally (http/server-stop! server))))))
+
+(defn- web-project-with-base-url! [dir base-url]
+  (make-project! dir {:interfaces {:web {:type :web :adapter :etaoin
+                                         :config {:base-url base-url}}}}))
+
+(defn- unlistened-port []
+  (with-open [s (java.net.ServerSocket. 0 1 (java.net.InetAddress/getByName "127.0.0.1"))]
+    (.getLocalPort s)))
+
+(deftest probe-base-url-families-test
+  (testing "no project config skips"
+    (with-temp-dir
+      (fn [dir]
+        (is (= :skip (:status (probe-result-for :base-url-families
+                                                {:project-context (context dir)})))))))
+
+  (testing "interfaces without a :base-url skip"
+    (with-temp-dir
+      (fn [dir]
+        (make-project! dir {:interfaces {:web {:type :web :adapter :etaoin :config {}}}})
+        (let [{:keys [status message]} (probe-result-for :base-url-families
+                                                         {:project-context (context dir)})]
+          (is (= :skip status))
+          (is (str/includes? message "no interface configures"))))))
+
+  (testing "nothing listening at pre-flight time is ok, and says so"
+    (with-temp-dir
+      (fn [dir]
+        (web-project-with-base-url! dir (str "http://127.0.0.1:" (unlistened-port)))
+        (let [{:keys [status message]} (probe-result-for :base-url-families
+                                                         {:project-context (context dir)})]
+          (is (= :ok status))
+          (is (str/includes? message "nothing listening now on 127.0.0.1"))))))
+
+  (testing "a literal that answers is ok"
+    (with-temp-dir
+      (fn [dir]
+        (with-one-family-server "127.0.0.1"
+          (fn [port]
+            (web-project-with-base-url! dir (str "http://127.0.0.1:" port))
+            (let [{:keys [status message]} (probe-result-for :base-url-families
+                                                             {:project-context (context dir)})]
+              (is (= :ok status))
+              (is (str/includes? message "answers on 127.0.0.1"))))))))
+
+  (testing "sl-bfmd (c): a remote host is not dialed — loopback hosts only"
+    (with-temp-dir
+      (fn [dir]
+        (web-project-with-base-url! dir "https://staging.example.com/app")
+        (let [dialed (atom [])
+              {:keys [status message]}
+              (with-redefs [ready/probe (fn [url & _] (swap! dialed conj url) {:addresses []})]
+                (probe-result-for :base-url-families {:project-context (context dir)}))]
+          (is (= [] @dialed) "no outbound connection")
+          (is (= :ok status))
+          (is (str/includes? message "not probed: staging.example.com is not a loopback host"))))))
+
+  (testing "the F8 shape — localhost, server on ::1 only — warns and names the family"
+    (let [both? (let [fams (set (map class (java.net.InetAddress/getAllByName "localhost")))]
+                  (and (contains? fams java.net.Inet4Address) (contains? fams java.net.Inet6Address)))]
+      (if-not both?
+        (is true "skipped: localhost does not resolve to both families here")
+        (with-temp-dir
+          (fn [dir]
+            (let [r (with-one-family-server "::1"
+                      (fn [port]
+                        (web-project-with-base-url! dir (str "http://localhost:" port))
+                        (probe-result-for :base-url-families {:project-context (context dir)})))]
+              (if (= ::no-family r)
+                (is true "skipped: no IPv6 loopback to bind")
+                (let [{:keys [status message details]} r]
+                  (is (= :warn status))
+                  (is (str/includes? message "answers on [::1] only (127.0.0.1 refused)"))
+                  (is (str/includes? message "shiftlefter.readiness/wait-for"))
+                  (is (= [:web] (mapv :interface (:targets details))))
+                  (is (every? #(not (contains? % :address)) (mapcat :addresses (:targets details)))
+                      "details are data — no InetAddress objects"))))))))))
+
+;; -----------------------------------------------------------------------------
 ;; Probe: :daemon-health
 ;; -----------------------------------------------------------------------------
 
@@ -324,6 +419,31 @@
                                                          {:project-context (context dir)})]
           (is (= :ok status))
           (is (str/includes? message "daemon alive"))))))
+
+  (testing "live pid with no env-sig reports it unrecorded and points at status (sl-cqtk, presence-only)"
+    (with-temp-dir
+      (fn [dir]
+        (make-project! dir)
+        (write-text! (fs/path dir ".shiftlefter" "daemon.edn")
+                     (pr-str {:port 59999 :pid own-pid}))
+        (let [{:keys [status message details]} (probe-result-for :daemon-health
+                                                                 {:project-context (context dir)})]
+          (is (= :ok status))
+          (is (str/includes? message "env-sig-unrecorded"))
+          (is (str/includes? message "sl daemon status"))
+          (is (some #{:env-sig-unrecorded} (:stale details)))))))
+
+  (testing "live pid with an env-sig recorded says nothing about the environment"
+    (with-temp-dir
+      (fn [dir]
+        (make-project! dir)
+        (write-text! (fs/path dir ".shiftlefter" "daemon.edn")
+                     (pr-str {:port 59999 :pid own-pid}))
+        (write-text! (fs/path dir ".shiftlefter" "env-sig") "abc123\n")
+        (let [{:keys [status message]} (probe-result-for :daemon-health
+                                                         {:project-context (context dir)})]
+          (is (= :ok status))
+          (is (not (str/includes? message "env-sig")))))))
 
   (testing "dead pid fails as stale daemon.edn"
     (with-temp-dir
@@ -491,3 +611,113 @@
               (is (s/valid? :shiftlefter.doctor/report report)
                   (s/explain-str :shiftlefter.doctor/report report))
               (is (= (if (= :healthy (:status report)) 0 1) @exit)))))))))
+
+;; -----------------------------------------------------------------------------
+;; Probes: :playwright-chrome-drift, :leftover-browser-files,
+;; :orphan-browser-processes (sl-3j7c slice 2; closes sl-hvi0 with part 1)
+;; -----------------------------------------------------------------------------
+
+(deftest drift-verdict-window-is-what-has-been-measured
+  (is (= :inside (doctor/drift-verdict 158 158)))
+  (is (= :inside (doctor/drift-verdict 147 158)) "the oldest measured")
+  (is (= :older (doctor/drift-verdict 146 158)))
+  (is (= :newer (doctor/drift-verdict 159 158)) "anything newer than bundled is unmeasured (Tower Q1)"))
+
+(deftest probe-playwright-chrome-drift-test
+  (testing "skipped unless a costume is declared on a Playwright interface"
+    (with-temp-dir
+      (fn [dir]
+        (make-project! dir {:interfaces {:web {:type :web :adapter :etaoin :config {}}}
+                            :costumes {:alice {:interface :web}}})
+        (is (= :skip (:status (probe-result-for :playwright-chrome-drift {:project-context (context dir)})))))))
+  (with-temp-dir
+    (fn [dir]
+      (make-project! dir {:interfaces {:web {:type :web :adapter :playwright :config {}}}
+                          :costumes {:alice {:interface :web}}})
+      (let [ctx {:project-context (context dir)}]
+        (testing "inside the window: ok, naming the window"
+          (with-redefs [doctor/bundled-chromium (constantly {:version "158.0.8127.18" :major 158})
+                        doctor/version-line (constantly "Google Chrome 157.0.8103.79")]
+            (let [{:keys [status message]} (probe-result-for :playwright-chrome-drift ctx)]
+              (is (= :ok status))
+              (is (str/includes? message "measured: Playwright driving Chrome 147 to 158")))))
+        (testing "newer than bundled: warn, never fail"
+          (with-redefs [doctor/bundled-chromium (constantly {:version "158.0.8127.18" :major 158})
+                        doctor/version-line (constantly "Google Chrome 160.0.1.2")]
+            (let [{:keys [status message]} (probe-result-for :playwright-chrome-drift ctx)]
+              (is (= :warn status))
+              (is (str/includes? message "NEWER than Playwright's bundled Chromium")))))
+        (testing "Playwright absent: skip"
+          (with-redefs [doctor/bundled-chromium (constantly nil)]
+            (is (= :skip (:status (probe-result-for :playwright-chrome-drift ctx))))))))))
+
+(deftest probe-lsof-test
+  ;; sl-v4vr: custody's identity check needs lsof; doctor says so when a
+  ;; costume is declared, warns (never fails) when it is missing
+  (testing "skipped when no costume is declared"
+    (with-temp-dir
+      (fn [dir]
+        (make-project! dir {:interfaces {:web {:type :web :adapter :etaoin :config {}}}})
+        (with-redefs-fn {#'doctor/lsof-available? (fn [] (throw (ex-info "must not look" {})))}
+          #(is (= :skip (:status (probe-result-for :lsof {:project-context (context dir)}))))))))
+  (with-temp-dir
+    (fn [dir]
+      (make-project! dir {:interfaces {:web {:type :web :adapter :etaoin :config {}}}
+                          :costumes {:alice {:interface :web}}})
+      (let [ctx {:project-context (context dir)}]
+        (testing "present: ok"
+          (with-redefs-fn {#'doctor/lsof-available? (constantly true)}
+            #(is (= :ok (:status (probe-result-for :lsof ctx))))))
+        (testing "missing: warn, naming what custody then cannot check and how to install it"
+          (with-redefs-fn {#'doctor/lsof-available? (constantly false)}
+            #(let [{:keys [status message details]} (probe-result-for :lsof ctx)]
+               (is (= :warn status))
+               (is (str/includes? message "lsof is not installed"))
+               (is (str/includes? message "no open-by-hand or other-program check"))
+               (is (str/includes? message "apk add lsof"))
+               (is (= {:costumes [:alice]} details)))))))))
+
+(deftest bundled-chromium-is-read-from-the-driver-jar
+  (let [b (#'doctor/bundled-chromium)]
+    (is (string? (:version b)))
+    (is (pos-int? (:major b)))))
+
+(deftest probe-leftover-browser-files-test
+  (with-temp-dir
+    (fn [dir]
+      (testing "an empty temp directory: ok"
+        (with-redefs [doctor/temp-dir (constantly (str dir))]
+          (is (= :ok (:status (probe-result-for :leftover-browser-files {}))))))
+      (testing "leftovers counted by kind with their size; nothing removed"
+        (write-text! (fs/path dir "org.chromium.Chromium.scoped_dir.AAA" "Default" "x") (apply str (repeat 2048 "x")))
+        (fs/create-dirs (fs/path dir "org.chromium.Chromium.scoped_dir.BBB"))
+        (fs/create-dirs (fs/path dir "playwright-java-123"))
+        (fs/create-dirs (fs/path dir "unrelated-thing"))
+        (with-redefs [doctor/temp-dir (constantly (str dir))]
+          (let [{:keys [status message details]} (probe-result-for :leftover-browser-files {})]
+            (is (= :warn status))
+            (is (str/includes? message "2 ChromeDriver session profiles"))
+            (is (str/includes? message "1 unpacked Playwright drivers"))
+            (is (str/includes? message "sl-lnqf"))
+            (is (= 2048 (:bytes (first (:found details)))))))
+        (is (fs/exists? (fs/path dir "org.chromium.Chromium.scoped_dir.AAA")) "doctor removes nothing")))))
+
+(deftest classify-orphan-counts-test-browsers-and-drivers-only
+  (is (= :browser (doctor/classify-orphan "/Applications/Google Chrome --user-data-dir=/var/folders/T/org.chromium.Chromium.scoped_dir.Ab12 --no-first-run")))
+  (is (= :browser (doctor/classify-orphan "chrome --user-data-dir=/T/playwright_chromiumdev_profile-x1")))
+  (is (nil? (doctor/classify-orphan "chrome --type=renderer --user-data-dir=/T/org.chromium.Chromium.scoped_dir.Ab12"))
+      "a helper process is not counted, its browser is")
+  (is (= :playwright-driver (doctor/classify-orphan "/var/folders/T/playwright-java-8812/node /var/folders/T/playwright-java-8812/package/cli.js run-driver")))
+  (is (nil? (doctor/classify-orphan "chrome --user-data-dir=/p/.shiftlefter/wardrobe/alice/chrome-profile"))
+      "a costume's Chrome orphaned to PID 1 is normal")
+  (is (nil? (doctor/classify-orphan nil))))
+
+(deftest probe-orphan-browser-processes-test
+  (with-redefs [doctor/list-orphan-browser-processes (constantly [])]
+    (is (= :ok (:status (probe-result-for :orphan-browser-processes {})))))
+  (with-redefs [doctor/list-orphan-browser-processes (constantly [{:pid 10 :kind :browser} {:pid 11 :kind :playwright-driver}])]
+    (let [{:keys [status message]} (probe-result-for :orphan-browser-processes {})]
+      (is (= :warn status))
+      (is (str/includes? message "1 orphaned test Chrome(s) (pids 10)"))
+      (is (str/includes? message "1 orphaned Playwright driver(s) (pids 11)"))
+      (is (str/includes? message "does not stop them")))))

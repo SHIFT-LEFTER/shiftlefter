@@ -22,6 +22,12 @@
             [clojure.test :refer [deftest is testing]]
             [shiftlefter.runner.core :as rc]))
 
+(defn- island-crash
+  "The HTML island's :crash record, read as EDN (by key, not by text)."
+  [html]
+  (let [[_ island] (re-find #"(?s)<script type=\"application/edn\" id=\"run-data\">\n(.*?)\n</script>" html)]
+    (some-> island edn/read-string :summary :crash)))
+
 (defn- with-temp-project [f]
   (let [dir (str (fs/create-temp-dir {:prefix "sl-scenario-escape-test-"}))]
     (try (f dir) (finally (fs/delete-tree dir)))))
@@ -144,16 +150,25 @@
             (is (str/includes? (str xml)
                                "scenario: KABOOM marker scenario (features/escape.feature:5)")
                 "the JUnit sl-crash body's scenario line, project-relative file:line")
-            (is (re-find #":crash \{[^}]*:scenario \{:name \"KABOOM marker scenario\", :source-file \"[^\"]*escape\.feature\", :line 5\}"
-                         (str html))
-                "the HTML island's :crash record carries :scenario — what appendCrashLine renders")))))))
+            ;; Read by key, never by the record's print order (Tower, sl-jgnx).
+            (let [crash-scenario (:scenario (island-crash (str html)))]
+              (is (= "KABOOM marker scenario" (:name crash-scenario))
+                  "the HTML island's :crash record carries :scenario — what appendCrashLine renders")
+              (is (str/ends-with? (str (:source-file crash-scenario)) "escape.feature"))
+              (is (= 5 (:line crash-scenario))))))))))
 
 (deftest scenario-escape-reads-the-same-on-every-route
   (testing "class, message and the crashed scenario are route-independent"
+    ;; sl-vkrq: the crash error also carries :in-flight / :not-started /
+    ;; :cleanup, which legitimately depend on the schedule (a pool route
+    ;; may have a sibling in flight; the inline route cannot). The
+    ;; route-independence claim is about the sl-io05 fields.
     (let [reports (mapv (fn [r]
                           (let [{:keys [hung? result]} (run-route r {})]
                             (when-not hung?
-                              (update (:error result) :scenario portable-scenario))))
+                              (-> (:error result)
+                                  (select-keys [:type :message :exception-class :scenario])
+                                  (update :scenario portable-scenario)))))
                         routes)]
       (is (every? some? reports) "every route returned")
       (is (apply = reports)

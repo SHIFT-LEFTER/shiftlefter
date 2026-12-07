@@ -54,8 +54,11 @@
             [clojure.spec.alpha :as s]
             [clojure.spec.gen.alpha :as gen]
             [clojure.string :as str]
+            [shiftlefter.adapters.registry :as registry]
+            [shiftlefter.costume.names :as names]
             [shiftlefter.gherkin.io :as io]
             [shiftlefter.project-context :as project-context]
+            [shiftlefter.spec-keys :as spec-keys]
             [shiftlefter.text :as text]))
 
 ;; -----------------------------------------------------------------------------
@@ -112,6 +115,13 @@
 ;; invocation. Positive 64-bit long, decimal-printed; recorded in the run
 ;; record (:run/seed) and handed down to hooks/steps/:start.
 (s/def ::seed pos-int?)
+;; sl-pc58: demo pacing. [:runner :step-delay-ms] is the config mirror for
+;; the --step-delay flag (the flag wins as a whole value, 0 included — a
+;; `--step-delay 0ms` turns a configured pace off for one run). Absent/0 =
+;; off. Every leaf step whose body ran ends with this pause, after its clock
+;; stopped and after capture (stepengine/exec/step_loop pause!), so step
+;; :duration-ms never holds it; the run record is stamped instead.
+(s/def ::step-delay-ms nat-int?)
 ;; sl-kowi (Ruling 4): the halt policy. [:runner :halt-on-observation-failure]
 ;; is run-level and config-only (no CLI flag); absent/false = grind on (the
 ;; honest default — skipping is a form of not-running what was asked, and
@@ -138,7 +148,7 @@
                (gen/not-empty (gen/string-alphanumeric)))))
 (s/def ::runner (s/keys :req-un [::step-paths ::allow-pending?]
                         :opt-un [::features ::macros ::provisioning ::report
-                                 ::max-parallel ::capture ::seed
+                                 ::max-parallel ::capture ::seed ::step-delay-ms
                                  ::halt-on-observation-failure ::ref-url]))
 
 ;; Timing sub-config (sl-99u2) — the deadline substrate. Appears at the top
@@ -148,7 +158,10 @@
 ;; :global source in a timeout record always means the user configured it.
 (s/def ::deadline-ms pos-int?)
 (s/def ::interval-ms pos-int?)
-(s/def ::timing (s/keys :opt-un [::deadline-ms ::interval-ms]))
+;; sl-5ns1 (S12): the settle time — how long the same answer must hold
+;; before a derived-denials visit is NAMED. Same ladder as the other two.
+(s/def ::settle-ms pos-int?)
+(s/def ::timing (s/keys :opt-un [::deadline-ms ::interval-ms ::settle-ms]))
 
 ;; Interface sub-config. ::interfaces is the LOADED (post-expansion) shape:
 ;; in the user's file an entry value may also be the :default sentinel
@@ -163,8 +176,10 @@
 ;; impl (browser pattern). Used for interfaces where one resource per
 ;; scenario suffices, e.g. SMS Twilio account, future shared queues.
 (s/def ::shared-impl? boolean?)
-;; Per-interface :config is an OPEN map — adapter keys (:headless,
-;; :adapter-opts, :webdriver-url, ...) pass through untyped. :base-url is the
+;; Per-interface :config is an open map TO THE SPEC — adapter keys (:headless,
+;; :adapter-opts, ...) are not typed here. Its KEYS are closed per adapter
+;; by `interface-key-errors` below (sl-djlc), against the set each adapter
+;; declares in its registry entry. :base-url is the
 ;; environmental home of a named location's HOST half (sl-3jr4); the semantic
 ;; PATH half lives on the intent's :location.
 (s/def :interface/base-url string?)
@@ -197,9 +212,15 @@
 ;; key and its conditional default ship here; the issue itself grooms at
 ;; sl-u2r0 (today the check keys on :unknown-object :error).
 (s/def ::raw-locator ::level)
+;; sl-37b2: the declared-identity read on the browser step path (:role /
+;; :name on an intent element vs the computed role and accessible name).
+;; :warn (default) records a lint; :error (sl-9qli) fails the step after the
+;; read has polled within its deadline; :off skips the read.
+(s/def ::identity-drift ::level)
 (s/def ::enforcement (s/keys :opt-un [::all ::unknown-subject ::unknown-verb
                                       ::unknown-interface ::unknown-object
-                                      ::untyped-stepdef ::raw-locator]))
+                                      ::untyped-stepdef ::raw-locator
+                                      ::identity-drift]))
 
 ;; Glossaries sub-config
 (s/def ::subjects (s/nilable string?))
@@ -212,10 +233,16 @@
 (s/def ::intents (s/nilable string?))
 (s/def ::glossaries (s/nilable (s/keys :opt-un [::subjects ::verbs ::intents])))
 
+;; :circumstance (sl-lqhv, derived denials R9): the declared feature-flag /
+;; cohort pins a derived-denials plan is made under — a flat map of scalar
+;; values, validated and canonicalized by `shiftlefter.denials.circumstance`
+;; when the plan is built. Data only; nothing else reads it.
+(s/def ::circumstance (s/nilable map?))
+
 ;; Top-level config
 (s/def ::config
   (s/keys :opt-un [::parser ::runner ::glossaries ::interfaces ::costumes
-                   ::enforcement ::timing]))
+                   ::enforcement ::timing ::circumstance]))
 
 ;; load-config-safe result
 (s/def ::status #{:ok :error})
@@ -244,11 +271,51 @@
   "Set of known interface types that have verb glossaries."
   #{:web :api :sms :email})
 
+(defn instances-of-type
+  "Sorted names of the configured interface instances whose :type is
+   `iface-type`. An entry without :type reads as an instance of the type
+   named by its own key (the run path never normalizes config, so type-less
+   entries exist). Lifted from stepengine.bind (sl-snuc) so the binder and
+   the derived-denials planner resolve a type to an instance by ONE rule."
+  [interfaces iface-type]
+  (->> interfaces
+       (keep (fn [[nm idef]] (when (= iface-type (or (:type idef) nm)) nm)))
+       sort
+       vec))
+
+(defn default-instance
+  "The instance an interface TYPE names when nothing names an instance
+   (sl-s2oa's rule, shared since sl-snuc): exactly one configured instance
+   of the type → it; several → the entry named like the type, when one
+   exists; otherwise `{:ambiguous [candidates]}`. nil when no instance of
+   the type is configured (the caller decides what an unconfigured type
+   means — the binder keeps the type-as-name fallback, a declaration
+   rejects it)."
+  [interfaces iface-type]
+  (let [instances (instances-of-type interfaces iface-type)]
+    (cond
+      (= 1 (count instances)) {:instance (first instances)}
+      (empty? instances) nil
+      (some #(= iface-type %) instances) {:instance iface-type}
+      :else {:ambiguous instances})))
+
+(defn instance-named
+  "The interface instance a bare keyword names in a declaration: itself
+   when it is a configured instance, else its type's default instance
+   (`default-instance`). Returns `{:instance k}`, `{:ambiguous [...]}` or
+   nil (names nothing configured). The subjects glossary's `:session` keys
+   resolve through this (sl-snuc, S10)."
+  [interfaces k]
+  (cond
+    (contains? (or interfaces {}) k) {:instance k}
+    (keyword? k) (default-instance interfaces k)
+    :else nil))
+
 (def enforcement-kinds
   "The enforcement kinds, in display order. `:all` is the umbrella, not a
    kind (sl-6wh9)."
   [:unknown-subject :unknown-verb :unknown-interface :unknown-object
-   :untyped-stepdef :raw-locator])
+   :untyped-stepdef :raw-locator :identity-drift])
 
 (def default-config
   "Built-in default configuration.
@@ -280,7 +347,10 @@
                  :unknown-interface :error
                  :unknown-object :off
                  :untyped-stepdef :warn
-                 :raw-locator :off}})
+                 :raw-locator :off
+                 ;; sl-37b2: always-on where an identity is declared; :off is
+                 ;; the project escape hatch. Not umbrella-reachable.
+                 :identity-drift :warn}})
 
 ;; -----------------------------------------------------------------------------
 ;; Config Loading
@@ -387,10 +457,12 @@
   #{:unknown-object :raw-locator})
 
 (def ^:private umbrella-exempt-kinds
-  "Kinds the :all umbrella never touches (sl-6wh9 ruling #1/#6):
-   :unknown-interface is infrastructure — nothing can be provisioned for an
-   unknown instance — so it stays :error under any umbrella. A NAMED key
-   still sets it (the spec is unchanged)."
+  "Kinds the :all umbrella never touches (sl-6wh9 ruling #1/#6): exactly
+   one. :unknown-interface is infrastructure — nothing can be provisioned
+   for an unknown instance — so it stays :error under any umbrella. A NAMED
+   key still sets it (the spec is unchanged). Every other kind, :identity-
+   drift included (sl-9qli: `:all :error` fails on drift, `:all :off`
+   silences it, a named key wins as for every kind), takes the umbrella."
   #{:unknown-interface})
 
 (defn- level? [v] (s/valid? ::level v))
@@ -621,6 +693,26 @@
   [config]
   (get-in config [:runner :max-parallel] 1))
 
+(defn step-delay-ms
+  "Return the config-declared pause after each step in ms, default 0 (off).
+   Config mirror for --step-delay (sl-pc58); the flag wins when both are set
+   (runner/core resolve-step-delay)."
+  [config]
+  (get-in config [:runner :step-delay-ms] 0))
+
+(defn parse-step-delay
+  "Parse a --step-delay flag value to whole milliseconds (sl-pc58): a
+   non-negative whole number WITH its unit, `ms` or `s` — \"800ms\" -> 800,
+   \"2s\" -> 2000, \"0ms\" -> 0. nil for anything else (a bare \"800\",
+   \"-5ms\", \"1.5s\", \"fast\"), so the tools.cli :validate pair refuses
+   the flag (usage error, exit 2). The unit is required: unlike
+   --timeout-ms, the flag's name carries none, so a bare number reads as
+   either."
+  [s]
+  (when-let [[_ n unit] (re-matches #"(\d{1,9})(ms|s)" (str/trim (str s)))]
+    (cond-> (Long/parseLong n)
+      (= "s" unit) (* 1000))))
+
 (defn halt-policy
   "The config-declared halt policy as a tri-state (sl-78u4, Warden W3):
    `false` (default — grind on), `:group` (halt the group whose scenario
@@ -698,7 +790,8 @@
    with the default). :webdriver/:webdriver-url are deliberately NOT here
    (sl-7kct): `normalize` validates them on the projection path but nothing
    consumes the result, so to `sl run` they are ignored keys like any other."
-  #{:parser :runner :glossaries :interfaces :costumes :enforcement :timing})
+  #{:parser :runner :glossaries :interfaces :costumes :enforcement :timing
+    :circumstance})
 
 (def ^:private misplaced-key-paths
   ;; Known NESTED keys users plausibly write at the top level, mapped to the
@@ -713,6 +806,7 @@
    :max-parallel      [:runner :max-parallel]
    :halt-on-observation-failure [:runner :halt-on-observation-failure]
    :seed              [:runner :seed]
+   :step-delay-ms     [:runner :step-delay-ms]
    :capture           [:runner :capture]
    :ref-url           [:runner :ref-url]
    :junit-xml         [:runner :report :junit-xml]
@@ -723,31 +817,40 @@
    :intents           [:glossaries :intents]
    :deadline-ms       [:timing :deadline-ms]
    :interval-ms       [:timing :interval-ms]
+   :settle-ms         [:timing :settle-ms]
    :unknown-subject   [:enforcement :unknown-subject]
    :unknown-verb      [:enforcement :unknown-verb]
    :unknown-interface [:enforcement :unknown-interface]
    :unknown-object    [:enforcement :unknown-object]
    :untyped-stepdef   [:enforcement :untyped-stepdef]
    :raw-locator       [:enforcement :raw-locator]
+   :identity-drift    [:enforcement :identity-drift]
    ;; sl-6wh9: the retired block name. No alias — an old :svo block is
    ;; ignored and this did-you-mean names the rename.
    :svo               [:enforcement]})
 
-(defn lint-config
-  "Lint a loaded (merged) config map for silently-ignored TOP-LEVEL keys
-   (sl-hlkz). Returns a sorted vector of `::lint-warning` maps — empty when
-   clean.
+(defn adapters-without-costume-attach
+  "The browser adapters the DEFAULT registry knows that cannot wear a
+   costume — read off the registry, not hard-coded (sl-3j7c flipped the
+   hard-coded `#{:playwright}` of sl-bbqb / sl-tf6n: both built-in browser
+   adapters now carry `:costume-attach`). The config lint below and the
+   derived-denials planner's guard refuse a costume on one of these at
+   planning. An adapter only a project's own registry supplies is not in
+   the set (that registry arrives after planning); provisioning refuses
+   one with no attach at run time."
+  []
+  (registry/adapters-without-costume-attach))
 
-   Works on the MERGED map because `deep-merge` only contributes known keys
-   from `default-config`: any unknown/misplaced top-level key in the result
-   came from the user's file. WARNINGS ONLY, never errors — a newer config
-   running on an older version must still work (forward compat, bead
-   ruling). Top-level only by scope: nested maps (:interfaces entries,
-   adapter :config blocks) are open by design — EXCEPT :timing, whose
-   inner keys are closed and validated as ERRORS at both rungs (sl-d3cz:
-   an unknown key there means the timing config is silently dead — see
-   `timing-problem`). Lint BEFORE `normalize`,
-   whose synthetic :errors key would otherwise self-trigger."
+(defn top-level-key-errors
+  "Every TOP-LEVEL key config consumers do not read, as an ERROR (the
+   Chair 11-24, sl-ev84 — superseding sl-hlkz's forward-compat warning:
+   a typo'd :enforcment is the same silent failure as a typo'd kind inside
+   it). A known nested key written at the top (`:step-paths`) is
+   :config/misplaced-key with the path the runner reads; anything else is
+   :config/unknown-key. Also the reverse (sl-xjx0, Warden W9): :timing or
+   :costumes nested under :runner, where they silently did nothing. Each
+   map fits `::lint-warning` (the shape the lint used). Run on the map
+   BEFORE `normalize` adds its own :errors key."
   [config]
   (-> (->> (keys config)
            (remove known-top-level-keys)
@@ -758,12 +861,15 @@
                       :key k
                       :suggested-path path
                       :message (str "config key " k " is not read at the top level"
-                                    " and was ignored — did you mean "
-                                    (pr-str path) "?")}
-                     {:type :config/unknown-key
-                      :key k
-                      :message (str "unknown top-level config key " k
-                                    " was ignored")}))))
+                                    " — did you mean " (pr-str path) "?")}
+                     (let [sug (text/suggest-similar k (vec (sort known-top-level-keys)) 2)]
+                       (cond-> {:type :config/unknown-key
+                                :key k
+                                :message (str "unknown top-level config key " k
+                                              " — the top level takes "
+                                              (spec-keys/known-list known-top-level-keys)
+                                              (when sug (str "; did you mean " (pr-str sug) "?")))}
+                         sug (assoc :suggested-path [sug])))))))
       ;; sl-xjx0 (Warden W9): the REVERSE direction of misplaced-key-paths —
       ;; the release's two newest TOP-LEVEL keys, plausibly nested under
       ;; :runner where they silently do nothing. Only these two: the rest of
@@ -775,7 +881,21 @@
                :found-path [:runner k]
                :suggested-path [k]
                :message (str "config key " k " is read at the TOP level, not"
-                             " under :runner — [:runner " k "] was ignored")}))
+                             " under :runner — move [:runner " k "] to the top level")}))))
+
+(defn lint-config
+  "Lint a loaded (merged) config map (sl-hlkz). Returns a vector of
+   `::lint-warning` maps — empty when clean. Since the Chair's 11-24 ruling
+   (sl-ev84) an unknown or misplaced KEY is an error
+   (`top-level-key-errors`, run by `normalize`); what stays a warning here
+   is the :default-as-a-key note and the costume an adapter cannot wear.
+
+   Works on the MERGED map because `deep-merge` only contributes known keys
+   from `default-config`: any unknown/misplaced top-level key in the result
+   came from the user's file. Lint BEFORE `normalize`, whose synthetic
+   :errors key is not the user's."
+  [config]
+  (-> []
       ;; sl-q4cb (Warden W36): the :default SENTINEL is an entry VALUE
       ;; ({:web :default}); as a KEY inside a full interface map it reads
       ;; like the merge form the g2lj design deliberately excluded, and
@@ -790,24 +910,23 @@
                              " ({:interfaces {" iface-name " :default}} re-includes the"
                              " builtin verbatim); a full map is used as-is and is never"
                              " merged with the builtin")}))
-      ;; sl-xjx0 (Warden W14, cheap warn — the real adapter-awareness is
-      ;; sl-bbqb): costume attach is hardwired etaoin this release; a costume
-      ;; declared for an interface whose adapter is anything else passes
-      ;; every lint and then hands an etaoin CostumeBrowser to that adapter
-      ;; at runtime. Warn at declaration time, run+projection channels alike.
-      (into (for [[cname cdef] (when (map? (:costumes config)) (:costumes config))
-                  :when (map? cdef)   ; malformed entries are the validator's job
-                  :let [iface (:interface cdef)
-                        adapter (get-in config [:interfaces iface :adapter])]
-                  :when (and adapter (not= :etaoin adapter))]
-              {:type :config/costume-adapter-unsupported
-               :key cname
-               :message (str "costume " (pr-str cname) " is declared for"
-                             " interface " (pr-str iface) " whose adapter is "
-                             (pr-str adapter) " — costume attach is"
-                             " etaoin-only this release: wearing it would hand"
-                             " an etaoin Chrome session to that adapter at"
-                             " runtime (adapter-aware costumes are sl-bbqb)")}))))
+      ;; sl-xjx0 (Warden W14) made registry-aware by sl-3j7c: a costume
+      ;; declared for an interface whose adapter the default registry knows
+      ;; and which cannot wear one (no :costume-attach) would fail at its
+      ;; first wear. Warn at declaration time, run+projection channels
+      ;; alike. Both built-in browser adapters can wear one.
+      (into (let [no-attach (adapters-without-costume-attach)]
+              (for [[cname cdef] (when (map? (:costumes config)) (:costumes config))
+                    :when (map? cdef)   ; malformed entries are the validator's job
+                    :let [iface (:interface cdef)
+                          adapter (get-in config [:interfaces iface :adapter])]
+                    :when (contains? no-attach adapter)]
+                {:type :config/costume-adapter-unsupported
+                 :key cname
+                 :message (str "costume " (pr-str cname) " is declared for"
+                               " interface " (pr-str iface) " whose adapter "
+                               (pr-str adapter) " cannot wear a costume (its"
+                               " registry entry has no :costume-attach)")})))))
 
 (s/fdef lint-config
   :args (s/cat :config map?)
@@ -833,8 +952,10 @@
   "The whole :timing inner vocabulary (sl-99u2). Closed set, validated as
    an ERROR at both rungs (sl-d3cz): ::timing is open s/keys, so a typo'd
    inner key would otherwise pass while the timing config sat silently
-   dead — {:timing {:interval 250}} ran on the framework default."
-  #{:deadline-ms :interval-ms})
+   dead — {:timing {:interval 250}} ran on the framework default.
+   :settle-ms joined at sl-5ns1 (the derived-denials settle time, S12).
+   Read off ::timing itself (sl-ev84), so the spec is the one list."
+  (set (keys (spec-keys/keys-of ::timing))))
 
 (defn- timing-problem
   "Why a :timing map is invalid, or nil when it's fine. Checks the shape
@@ -843,7 +964,7 @@
   (cond
     (not (s/valid? ::timing timing))
     (str "must be a map with positive-integer"
-         " :deadline-ms / :interval-ms, got: " (pr-str timing))
+         " :deadline-ms / :interval-ms / :settle-ms, got: " (pr-str timing))
 
     (seq (remove known-timing-keys (keys timing)))
     (let [unknown (vec (remove known-timing-keys (keys timing)))
@@ -949,6 +1070,27 @@
      :data {:interface interface-name
             :definition interface-def}}
 
+    ;; sl-6q0n: the adapter is handed the entry's :config map — anything
+    ;; else reaches it as nothing, so every setting in it is silently not
+    ;; applied (`:config "headless"`)
+    (and (contains? interface-def :config) (not (map? (:config interface-def))))
+    {:type :config/invalid-interface
+     :message (str "Interface :" (name interface-name)
+                   " :config must be a map of the adapter's settings, got: "
+                   (pr-str (:config interface-def)))
+     :data {:interface interface-name
+            :definition interface-def}}
+
+    ;; sl-6q0n: a string "false" is truthy — the impl would be shared
+    (and (contains? interface-def :shared-impl?)
+         (not (boolean? (:shared-impl? interface-def))))
+    {:type :config/invalid-interface
+     :message (str "Interface :" (name interface-name)
+                   " :shared-impl? must be true or false, got: "
+                   (pr-str (:shared-impl? interface-def)))
+     :data {:interface interface-name
+            :definition interface-def}}
+
     ;; :base-url, when present, must be a non-blank string (sl-3jr4)
     (let [base-url (get-in interface-def [:config :base-url])]
       (and (some? base-url)
@@ -962,6 +1104,320 @@
 
     :else nil))
 
+(def known-interface-entry-keys
+  "Every key the framework reads off an interface ENTRY (sl-djlc). Closed:
+   an adapter setting written here instead of under :config reaches
+   nobody (the adapter is handed the entry's :config map only)."
+  #{:type :adapter :config :shared-impl? :timing})
+
+(def framework-interface-config-keys
+  "Keys of an interface's :config the FRAMEWORK reads, whatever the adapter
+   (sl-djlc): :base-url, the host half of a named location (sl-3jr4)."
+  #{:base-url})
+
+(defn- kw-list [ks] (str/join " " (map pr-str (sort ks))))
+
+(defn- interface-key-error [interface-name adapter key where message]
+  {:type :config/unknown-interface-key
+   :message message
+   :data (cond-> {:interface interface-name
+                  :adapter adapter
+                  :key key
+                  :where where}
+           ;; the :config set is the ADAPTER's (by name); the entry set is
+           ;; every interface's
+           (= :config where) (assoc :adapter-checked adapter))})
+
+(defn- interface-key-errors
+  "Unknown keys on one interface entry and in its :config (sl-djlc), one
+   error per key, in key order. An unknown key is a setting that is
+   silently not applied — `:pruning :found` was read by nobody and the
+   interface ran on the default — so it is refused at planning, like an
+   unknown :timing key.
+
+   `adapter-config-keys` is `{adapter-name {config-key spec}}`
+   (`adapters.registry/config-keys-by-adapter`, read off each adapter's
+   `:config-spec` — sl-6q0n). The ENTRY set is closed for every interface.
+   The :config set is closed only for an adapter in that table; an adapter
+   that declares no spec is not checked. A known key whose value fails its
+   spec is :config/invalid-interface-config (sl-6q0n: `:headless \"false\"`
+   is truthy, so the browser ran headless). The contents of :adapter-opts
+   are checked separately, against what each adapter reads
+   (`adapter-opts-errors`, sl-0jjj); playwright's :members has its own
+   check (`validate-playwright-members`)."
+  [interface-name interface-def adapter-config-keys]
+  (when (map? interface-def)
+    (let [adapter   (:adapter interface-def)
+          specs     (get adapter-config-keys adapter)
+          declared  (some-> specs keys set)
+          cfg-known (when declared (into framework-interface-config-keys declared))
+          readers   (fn [k] (sort (for [[a ks] adapter-config-keys
+                                        :when (contains? ks k)] a)))
+          iface     (str "Interface " (pr-str interface-name))
+          entry-errors
+          (for [k (sort-by pr-str (remove known-interface-entry-keys (keys interface-def)))]
+            (interface-key-error
+             interface-name adapter k :entry
+             (str iface " has unknown key " (pr-str k) " — an interface entry takes "
+                  (kw-list known-interface-entry-keys)
+                  (cond
+                    (or (contains? framework-interface-config-keys k)
+                        (contains? declared k))
+                    (str "; " (pr-str k) " belongs under :config — write :config {"
+                         (pr-str k) " …}")
+
+                    (seq (readers k))
+                    (str "; " (pr-str k) " is a :config key of the "
+                         (kw-list (readers k)) " adapter, and this interface's adapter ("
+                         (pr-str adapter) ") does not read it")
+
+                    :else
+                    (when-let [s (text/suggest-similar
+                                  k (vec (sort known-interface-entry-keys)) 2)]
+                      (str "; did you mean " (pr-str s) "?"))))))
+          cfg (:config interface-def)
+          config-errors
+          (when (and cfg-known (map? cfg))
+            (for [k (sort-by pr-str (remove cfg-known (keys cfg)))
+                  ;; sl-xh38: its own message (validate-cdp-endpoint-on-webdriver)
+                  :when (not (and (= :etaoin adapter) (= :cdp-endpoint k)))]
+              (interface-key-error
+               interface-name adapter k :config
+               (str iface " :config has unknown key " (pr-str k) " — the "
+                    (pr-str adapter) " adapter reads " (kw-list declared)
+                    " (and the framework reads "
+                    (kw-list framework-interface-config-keys) ")"
+                    (if (seq (readers k))
+                      (str "; " (pr-str k) " is read by the " (kw-list (readers k))
+                           " adapter, not by " (pr-str adapter))
+                      (when-let [s (text/suggest-similar k (vec (sort cfg-known)) 2)]
+                        (str "; did you mean " (pr-str s) "?")))))))
+          value-errors
+          (when (and specs (map? cfg))
+            (for [[k spec] (sort-by (comp pr-str key) specs)
+                  :when (and (contains? cfg k)
+                             (not (and (= :playwright adapter)
+                                       (contains? #{:members :cdp-endpoint} k)))
+                             (not (s/valid? spec (get cfg k))))
+                  :let [v (get cfg k)]]
+              {:type :config/invalid-interface-config
+               :message (str "[:interfaces " (pr-str interface-name) " :config " (pr-str k)
+                             "] must be " (spec-keys/expected spec) " for the " (pr-str adapter)
+                             " adapter, got: " (pr-str v))
+               :data {:interface interface-name :adapter adapter :key k
+                      :definition v :path [:config k] :adapter-checked adapter}}))]
+      (concat entry-errors config-errors value-errors))))
+
+(def ^:private hand-checked-adapter-opts
+  "Keys under :adapter-opts whose own check gives the better message, so
+   the generic pass below leaves them alone (one error per key): etaoin's
+   :size (validate-etaoin-size-opt, the map-form did-you-mean) and
+   playwright's :members (validate-playwright-members: refused there on
+   purpose)."
+  {:etaoin #{:size} :playwright #{:members}})
+
+(defn- adapter-opts-errors
+  "sl-0jjj: the keys of an interface's `[:config :adapter-opts]` checked
+   against what its adapter READS — `adapter-opts-table` is
+   `{adapter {:spec … :keys {key spec}}}` from
+   `adapters.registry/adapter-opts-by-adapter`, one spec per adapter whose
+   `s/keys` form is both the key set and each value's shape. A key the
+   adapter does not read is :config/unknown-adapter-opt (a setting silently
+   not applied — how :channel hid for releases); a value that fails its
+   key's spec is :config/invalid-adapter-opts. An adapter without a spec
+   is not checked. One error per key, in key order."
+  [interface-name interface-def adapter-opts-table]
+  (when (map? interface-def)
+    (let [adapter (:adapter interface-def)
+          readable (:keys (get adapter-opts-table adapter))
+          cfg (:config interface-def)
+          opts (when (map? cfg) (:adapter-opts cfg))
+          skip (get hand-checked-adapter-opts adapter #{})
+          readers (fn [k] (sort (for [[a {ks :keys}] adapter-opts-table
+                                      :when (contains? ks k)] a)))
+          where (str "[:interfaces " (pr-str interface-name) " :config :adapter-opts")]
+      (when (and readable (map? opts))
+        (for [k (sort-by pr-str (keys opts))
+              :when (not (contains? skip k))
+              :let [spec (get readable k) v (get opts k)]
+              :when (or (nil? spec) (not (s/valid? spec v)))]
+          (if (nil? spec)
+            {:type :config/unknown-adapter-opt
+             :message (str where " " (pr-str k) "] is not read by the " (pr-str adapter)
+                           " adapter, which reads " (kw-list (keys readable))
+                           " from :adapter-opts"
+                           (if (seq (readers k))
+                             (str "; " (pr-str k) " is read by the " (kw-list (readers k))
+                                  " adapter, not by " (pr-str adapter))
+                             (when-let [sug (text/suggest-similar k (vec (sort (keys readable))) 2)]
+                               (str "; did you mean " (pr-str sug) "?"))))
+             :data {:interface interface-name :adapter adapter :key k
+                    :path [:config :adapter-opts k] :adapter-checked adapter}}
+            {:type :config/invalid-adapter-opts
+             :message (str where " " (pr-str k) "] does not fit the " (pr-str adapter)
+                           " adapter: got " (pr-str v) " — " (str/trim (s/explain-str spec v)))
+             :data {:interface interface-name :adapter adapter :key k
+                    :definition v :path [:config :adapter-opts k] :adapter-checked adapter}}))))))
+
+(defn- etaoin-size-shape? [size]
+  (and (sequential? size) (= 2 (count size)) (every? pos-int? size)))
+
+(defn- validate-etaoin-size-opt
+  "Validate `[:config :adapter-opts :size]` on an :etaoin interface
+   (sl-avs7). :adapter-opts pass to the backend UNTRANSLATED, and etaoin's
+   `:size` is a `[width height]` vector — the `{:width W :height H}` map
+   our own docs showed for two releases destructures as `nth` on a map
+   inside etaoin, so every browser step failed at provisioning and the
+   run exited 4 (an unobserved run) for what is a config mistake. Now a
+   hard planning error (exit 2) with a did-you-mean when the map carries
+   integer :width/:height. Scoped to :etaoin — other adapters' option
+   vocabularies are their own. Returns an error map or nil."
+  [interface-name interface-def]
+  (when (and (map? interface-def) (= :etaoin (:adapter interface-def)))
+    (let [opts (get-in interface-def [:config :adapter-opts])]
+      (when (and (map? opts) (contains? opts :size))
+        (let [size (:size opts)]
+          (when-not (etaoin-size-shape? size)
+            (let [{:keys [width height]} (when (map? size) size)
+                  suggestion (when (and (pos-int? width) (pos-int? height))
+                               [width height])]
+              {:type :config/invalid-adapter-opts
+               :message (str "[:interfaces " (pr-str interface-name)
+                             " :config :adapter-opts :size] must be a"
+                             " [width height] vector of two positive integers"
+                             " — :adapter-opts reach etaoin untranslated and"
+                             " etaoin's :size is a vector, got: " (pr-str size)
+                             (when suggestion
+                               (str " — did you mean " (pr-str suggestion) "?")))
+               :data (cond-> {:interface interface-name
+                              :key :size
+                              :definition size
+                              :adapter-checked :etaoin}
+                       suggestion (assoc :suggestion suggestion))})))))))
+
+(def ^:private members-values
+  "The Playwright `:members` modes (sl-x7rw)."
+  #{:current :found})
+
+(defn- validate-playwright-members
+  "Validate `:members` on a :playwright interface at LOAD (sl-74hq, Warden
+   0.5.8; the Chair's ruling 2026-11-20): the key goes under the
+   interface's `:config` and takes `:current` or `:found`. Anything else —
+   0.5.7's retired `:fast` and `:safe` included — is a hard planning error
+   naming the value, so the dry run and every later stage refuse it before
+   a browser, and no path (create, costume attach, an `:adapter-opts`
+   merge) can carry it to the first nested lookup. `:members` under
+   `:adapter-opts` is refused whatever its value: it is not read from
+   there on purpose, and allowing it is what let it override the checked
+   value. Returns an error map or nil."
+  [interface-name interface-def]
+  (when (and (map? interface-def) (= :playwright (:adapter interface-def)))
+    (let [cfg (:config interface-def)
+          opts (when (map? cfg) (:adapter-opts cfg))]
+      (cond
+        (and (map? opts) (contains? opts :members))
+        {:type :config/invalid-members
+         :message (str "[:interfaces " (pr-str interface-name)
+                       " :config :adapter-opts :members] is not read there — :members goes"
+                       " under the interface's :config: {:config {:members "
+                       (pr-str (if (contains? members-values (:members opts)) (:members opts) :found))
+                       "}}")
+         :data {:interface interface-name :path [:config :adapter-opts :members]
+                :value (:members opts) :adapter-checked :playwright}}
+
+        (and (map? cfg) (contains? cfg :members)
+             (not (contains? members-values (:members cfg))))
+        (let [v (:members cfg)]
+          {:type :config/invalid-members
+           :message (str "[:interfaces " (pr-str interface-name) " :config :members] must be"
+                         " :current or :found, got: " (pr-str v)
+                         (case v
+                           :fast " — 0.5.7's :fast is now :found"
+                           :safe " — 0.5.7's :safe is gone; :current (the default) is never stale"
+                           ""))
+           :data {:interface interface-name :path [:config :members] :value v
+                  :allowed (vec (sort members-values)) :adapter-checked :playwright}})))))
+
+(defn- validate-playwright-channel
+  "sl-6q0n: `[:config :adapter-opts :channel]` names a Chromium build
+   (\"chrome\", \"msedge\"), and Playwright reads it for the :chromium
+   browser type only — with :firefox or :webkit the factory refuses it per
+   scenario, at provisioning; this refuses it at planning (exit 2), in the
+   factory's words (sl-3lq4), like :size (sl-avs7). The factory's check
+   stays as the backstop. Returns an error map or nil."
+  [interface-name interface-def]
+  (when (and (map? interface-def) (= :playwright (:adapter interface-def)))
+    (let [cfg (:config interface-def)
+          opts (when (map? cfg) (:adapter-opts cfg))
+          browser-type (when (map? opts) (get opts :browser-type :chromium))]
+      (when (and (map? opts) (contains? opts :channel) (string? (:channel opts))
+                 (not= :chromium browser-type))
+        {:type :config/invalid-adapter-opts
+         :message (str "[:interfaces " (pr-str interface-name) " :config :adapter-opts :channel] "
+                       (pr-str (:channel opts)) " needs the :chromium browser type (got "
+                       (pr-str browser-type) ") — a channel is a Chromium build; drop :channel"
+                       " to run " (pr-str browser-type))
+         :data {:interface interface-name :adapter :playwright :key :channel
+                :definition (:channel opts) :browser-type browser-type
+                :path [:config :adapter-opts :channel] :adapter-checked :playwright}}))))
+
+(defn- validate-playwright-cdp-endpoint
+  "sl-xh38: `[:config :cdp-endpoint]` on a :playwright interface attaches
+   to a running Chromium or Electron app instead of launching a browser.
+   Its value is a CDP address (http://, https://, ws:// or wss://). The
+   settings that describe a launch mean nothing beside it and are refused,
+   one error each: `:config :headless` and `:adapter-opts` :browser-type,
+   :channel and :headless — a suite that sets :headless false and attaches
+   would otherwise read as if the setting did something. The factory keeps
+   the same rule as the backstop (`adapters.playwright/attach-conflicts`).
+   Returns a seq of error maps (empty when clean)."
+  [interface-name interface-def]
+  (when (and (map? interface-def) (= :playwright (:adapter interface-def))
+             (map? (:config interface-def))
+             (contains? (:config interface-def) :cdp-endpoint))
+    (let [cfg (:config interface-def)
+          endpoint (:cdp-endpoint cfg)
+          opts (when (map? (:adapter-opts cfg)) (:adapter-opts cfg))
+          where (str "[:interfaces " (pr-str interface-name) " :config")
+          conflict (fn [path]
+                     {:type :config/invalid-interface-config
+                      :message (str where " " (str/join " " (map pr-str path))
+                                    "] means nothing next to :cdp-endpoint — the interface"
+                                    " attaches to an app that is already running; remove it")
+                      :data {:interface interface-name :adapter :playwright
+                             :key (last path) :path (into [:config] path)
+                             :adapter-checked :playwright}})]
+      (concat
+       (when-not (registry/cdp-endpoint? endpoint)
+         [{:type :config/invalid-interface-config
+           :message (str where " :cdp-endpoint] must be the address of a running"
+                         " app's debugging port, a string starting http://, https://,"
+                         " ws:// or wss:// (e.g. \"http://127.0.0.1:9222\"), got: "
+                         (pr-str endpoint))
+           :data {:interface interface-name :adapter :playwright :key :cdp-endpoint
+                  :definition endpoint :path [:config :cdp-endpoint]
+                  :adapter-checked :playwright}}])
+       (when (contains? cfg :headless) [(conflict [:headless])])
+       (for [k [:browser-type :channel :headless]
+             :when (contains? opts k)]
+         (conflict [:adapter-opts k]))))))
+
+(defn- validate-cdp-endpoint-on-webdriver
+  "sl-xh38 (the Chair, 12-04): `:cdp-endpoint` on an :etaoin interface. The
+   closed key set already refuses it (sl-djlc), in the generic unknown-key
+   words; this is the same error with the sentence that says what to do.
+   `interface-key-errors` leaves this one key to it. Returns an error map
+   or nil."
+  [interface-name interface-def]
+  (when (and (map? interface-def) (= :etaoin (:adapter interface-def))
+             (map? (:config interface-def))
+             (contains? (:config interface-def) :cdp-endpoint))
+    {:type :config/unknown-interface-key
+     :message (str "Interface " (pr-str interface-name) " :config has :cdp-endpoint"
+                   " — :cdp-endpoint is Playwright-only; set :adapter :playwright")
+     :data {:interface interface-name :adapter :etaoin :key :cdp-endpoint
+            :where :config :adapter-checked :etaoin}}))
+
 (defn- validate-interfaces-config
   "Validate all interface definitions.
    Returns a seq of errors (may be empty/nil).
@@ -971,7 +1427,7 @@
    except nil, the explicit zero-interfaces value. load-config normalizes
    that nil to {} (sl-a7sx), so the nil arm here only serves direct
    `normalize` callers handing in a raw map."
-  [config]
+  [config adapter-config-keys adapter-opts-table]
   (let [interfaces (:interfaces config)]
     (cond
       (nil? interfaces) nil
@@ -984,14 +1440,46 @@
         :data {:definition interfaces}}]
 
       :else
-      (keep (fn [[name def]]
-              (validate-single-interface name def))
-            interfaces))))
+      (mapcat (fn [[name def]]
+                (concat (keep identity [(validate-single-interface name def)
+                                        (validate-etaoin-size-opt name def)
+                                        (validate-playwright-members name def)
+                                        (validate-playwright-channel name def)
+                                        (validate-cdp-endpoint-on-webdriver name def)])
+                        (validate-playwright-cdp-endpoint name def)
+                        (interface-key-errors name def adapter-config-keys)
+                        (adapter-opts-errors name def adapter-opts-table)))
+              interfaces))))
+
+(defn adapter-checked
+  "The adapter NAME an error's check was keyed by (sl-6q0n), or nil: the
+   bundled adapter's :config / :adapter-opts vocabulary, and the size,
+   members and channel checks. A project that replaces that adapter
+   through setup.clj reads its own keys."
+  [error]
+  (get-in error [:data :adapter-checked]))
+
+(defn drop-declared-adapter-errors
+  "sl-6q0n (Warden R12): `errors` without those keyed by an adapter name
+   in `declared` — the names setup.clj groups declare in :adapters, the
+   project's own adapters (a built-in it names is replaced, sl-j2c3), so
+   the bundled adapter's keys say nothing about them (INSTALL-TIERS
+   § The interface map). The run's config stage holds these back until
+   setup.clj is loaded; the projection filters the same way."
+  [errors declared]
+  (vec (remove #(contains? (set declared) (adapter-checked %)) errors)))
 
 (defn- validate-single-costume
   "Validate one :costumes entry (sl-1206). Returns error map or nil."
   [interfaces costume-name costume-def]
   (cond
+    ;; sl-a8j1: the key is the costume's folder in the wardrobe.
+    (not (names/valid-costume-name? costume-name))
+    {:type :config/invalid-costume-name
+     :message (str ":costumes key " (pr-str costume-name) " — "
+                   (names/invalid-name-message costume-name))
+     :data {:costume costume-name}}
+
     (not (s/valid? ::costume-def costume-def))
     {:type :config/invalid-costume
      :message (str "Costume :" (name costume-name)
@@ -1015,6 +1503,20 @@
                       :declared-interface declared
                       :known-interfaces (vec (sort (keys interfaces)))}
                suggestion (assoc :suggestion suggestion))})
+
+    ;; sl-xh38: a wearer attaches to the COSTUME's Chrome, so the
+    ;; interface's own endpoint would be silently unused.
+    (and (map? interfaces)
+         (let [cfg (get-in interfaces [(:interface costume-def) :config])]
+           (and (map? cfg) (contains? cfg :cdp-endpoint))))
+    {:type :config/costume-on-attached-interface
+     :message (str "Costume :" (name costume-name) " declares :interface "
+                   (pr-str (:interface costume-def)) ", which attaches to a running"
+                   " app through :cdp-endpoint — a costume brings its own Chrome,"
+                   " so the endpoint would not be used; declare the costume on an"
+                   " interface that launches a browser")
+     :data {:costume costume-name
+            :declared-interface (:interface costume-def)}}
 
     :else nil))
 
@@ -1078,7 +1580,8 @@
       :else
       (keep (fn [k]
               (let [level (get enf k)]
-                (when (and (contains? enf k) (not (contains? enforcement-levels level)))
+                (cond
+                  (and (contains? enf k) (not (contains? enforcement-levels level)))
                   (let [suggestion (text/suggest-similar level allowed 2)]
                     {:type :config/invalid-enforcement-level
                      :message (str "[:enforcement " k "] must be one of "
@@ -1132,6 +1635,52 @@
                  (invalid-glossaries-error
                   ":glossaries :intents must be a single file path" intents))])))))
 
+(def ^:private walk-open
+  "Specs the closed-key walk does not enter: their keys have a check of
+   their own with a better message — :interfaces (`interface-key-errors`,
+   per adapter, sl-djlc) and :timing (`timing-problem`, both rungs)."
+  #{::interfaces ::timing})
+
+(defn- unknown-key-errors
+  "sl-ev84: every key below the top level that its block does not read
+   (`[:runner :max-paralel]`, `[:runner :report :junit]`,
+   `[:enforcement :unknown-objekt]`, `[:parser …]`, a costume entry's),
+   read off ::config by `spec-keys/unknown-keys`: a planning error, one per
+   key, saying where and what the block takes. The TOP level is
+   `top-level-key-errors`'."
+  [config]
+  (for [{:keys [path key known suggestion] :as p}
+        (spec-keys/unknown-keys ::config config {:open walk-open})
+        ;; the top level, and :timing / :costumes under :runner, are
+        ;; `top-level-key-errors`' (their did-you-mean names the path)
+        :when (and (seq path)
+                   (not (and (= [:runner] path) (#{:timing :costumes} key))))]
+    {:type :config/unknown-key
+     :message (spec-keys/describe (pr-str path) p)
+     :data (cond-> {:path (conj path key) :key key :known (vec (sort-by pr-str known))}
+             suggestion (assoc :suggestion suggestion))}))
+
+(def ^:private value-checked
+  "The blocks whose VALUES are checked against their own spec here
+   (sl-ev84): no other validator reads them. [:runner :seed] and
+   [:runner :capture] included since sl-ct0v (the Chair 11-24, superseding
+   sl-08f7's and sl-3q9r's warn-and-ignore)."
+  {:runner ::runner :parser ::parser})
+
+(defn- invalid-value-errors
+  "sl-ev84: a value its key's spec refuses — `[:runner
+   :halt-on-observation-failure] :runn` read as false — is a planning
+   error naming the path, what it takes and what it got."
+  [config]
+  (for [[k spec] (sort-by key value-checked)
+        :let [v (get config k)]
+        :when (some? v)
+        {:keys [in val expected]} (spec-keys/value-problems spec v)
+        :let [path (into [k] in)]]
+    {:type :config/invalid-value
+     :message (str (pr-str path) " must be " expected ", got: " (pr-str val))
+     :data {:path path :value val :expected expected}}))
+
 (defn normalize
   "Normalize and validate configuration.
 
@@ -1154,6 +1703,9 @@
      (sl-g2lj rider)
    - Each interface must have :type and :adapter
    - Interface :type must be known (:web, :api, :sms, :email)
+   - An :etaoin interface's [:config :adapter-opts :size], when present,
+     must be a [width height] vector of two positive integers
+     (:config/invalid-adapter-opts with did-you-mean, sl-avs7)
    - :timing (top-level or per-interface), when present, must conform to
      ::timing (sl-99u2)
    - :glossaries, when present and non-nil, must be a map whose :verbs is
@@ -1162,25 +1714,49 @@
    - :enforcement levels (every kind and :all) must be from the closed set
      `enforcement-levels` (:config/invalid-enforcement-level with
      did-you-mean, sl-3bqv)
+   - Every key on an interface ENTRY must be one of
+     `known-interface-entry-keys`, and — when `opts` carries
+     `:adapter-config-keys` (`{adapter #{keys}}`, from
+     `adapters.registry/config-keys-by-adapter`) — every key in an
+     interface's :config must be one its adapter declares or one the
+     framework reads (:config/unknown-interface-key, sl-djlc). Both run-path
+     callers pass the table; the one-argument arity checks the entry set
+     only.
+   - `:adapter-opts` (`{adapter {:spec :keys}}`, from
+     `adapters.registry/adapter-opts-by-adapter`) — every key in an
+     interface's [:config :adapter-opts] must be one its adapter reads, and
+     its value must fit that key's spec (:config/unknown-adapter-opt,
+     :config/invalid-adapter-opts; sl-0jjj). Passed by the same callers.
+   - Every top-level key consumers do not read (:config/unknown-key, or
+     :config/misplaced-key with the path it belongs at — the Chair 11-24,
+     superseding sl-hlkz's warning; `top-level-key-errors`)
+   - Below the top level, every key a block does not read
+     (:config/unknown-key) and, in :runner and :parser, every value its
+     spec refuses (:config/invalid-value) is an error (sl-ev84) — read
+     off ::config by `spec-keys`
    - Empty config is valid
 
    Top-level :webdriver/:webdriver-url are NOT validated or normalized here —
    `sl run` ignores them and lint-config warns on them (sl-7kct); the
    vestigial normalization was removed in sl-w9wp."
-  [config]
-  (let [interface-errors (validate-interfaces-config config)
-        costume-errors (validate-costumes-config config)
-        glossary-errors (validate-glossaries-config config)
-        enforcement-errors (validate-enforcement-config config)
-        errors (concat (keep identity [(validate-macro-config config)
-                                       (validate-timing-config config)])
-                       interface-errors
-                       costume-errors
-                       glossary-errors
-                       enforcement-errors)]
-    (if (seq errors)
-      (assoc config :errors (vec errors))
-      config)))
+  ([config] (normalize config nil))
+  ([config {:keys [adapter-config-keys adapter-opts]}]
+   (let [interface-errors (validate-interfaces-config config adapter-config-keys adapter-opts)
+         costume-errors (validate-costumes-config config)
+         glossary-errors (validate-glossaries-config config)
+         enforcement-errors (validate-enforcement-config config)
+         errors (concat (keep identity [(validate-macro-config config)
+                                        (validate-timing-config config)])
+                        interface-errors
+                        costume-errors
+                        glossary-errors
+                        enforcement-errors
+                        (top-level-key-errors config)
+                        (unknown-key-errors config)
+                        (invalid-value-errors config))]
+     (if (seq errors)
+       (assoc config :errors (vec errors))
+       config))))
 
 ;; -----------------------------------------------------------------------------
 ;; Glossary Config Accessors

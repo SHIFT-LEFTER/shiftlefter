@@ -1,0 +1,6 @@
+;; No :location — the nav bar is not a place you arrive at. Its admin-link is
+;; a CONTROL line in expectations.edn's :allowed (shown to the logged-in
+;; types); dashboard-link is the hand-written element row (sl-ilq3).
+{:intent "Nav"
+ :elements {:admin-link     {:bindings {:web {:css "nav a[href='/admin']"}}}
+            :dashboard-link {:bindings {:web {:css "nav a[href='/dashboard']"}}}}}

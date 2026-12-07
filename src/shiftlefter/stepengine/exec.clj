@@ -66,9 +66,21 @@
 ;; the step fn ran at least one `poll-until`, pass or timeout.
 (s/def ::poll-counts ::step/poll-counts)
 
+;; :identity-findings (sl-37b2) — the step's lifted identity records
+;; (drift / missing / unverified); present only when a declared resolution
+;; left a finding.
+(s/def ::identity-findings (s/coll-of map? :kind vector? :min-count 1))
+
+;; :stale-retry (sl-g42r) — the reference strings whose ACTION found a stale
+;; member (its node had left the page since it was found), looked the member
+;; up again and acted once more; present only when that happened. The second
+;; find is by position, so this is the record that a step acted on what was
+;; at that position THEN.
+(s/def ::stale-retry (s/coll-of string? :kind vector? :min-count 1))
+
 (s/def ::invoke-result
   (s/keys :req-un [::status ::scenario]
-          :opt-un [::error ::poll-counts]))
+          :opt-un [::error ::poll-counts ::identity-findings ::stale-retry]))
 
 ;; execute-scenario result — keys are :status, :plan, :steps, :scenario-ctx
 (s/def ::steps (s/coll-of map?))
@@ -88,8 +100,11 @@
 ;; `{:reason :blocked :tag "@blocked=REF" :ref "REF" :outcome {:status
 ;; :failed|:unobserved :at-step k :message ..}}` on one that failed as its
 ;; tag claims. Open map: the runner adds :ref-url. Absent on every
-;; scenario that ran to an unexcused verdict.
-(s/def :shiftlefter.held/reason #{:aborted :blocked})
+;; scenario that ran to an unexcused verdict. `:interrupted` (sl-vkrq): a
+;; scenario a runner crash stopped at its step boundary — the result exists
+;; so its hook and cleanup records can be drained into the crash record; no
+;; surface renders it as a verdict row.
+(s/def :shiftlefter.held/reason #{:aborted :blocked :interrupted})
 (s/def ::held (s/keys :req-un [:shiftlefter.held/reason]))
 ;; The XPASS record (sl-190x): a @blocked scenario that passed — the
 ;; scenario is :failed and this carries the tag, the ref and the imperative.

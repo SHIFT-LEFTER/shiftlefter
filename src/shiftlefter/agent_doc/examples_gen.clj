@@ -64,7 +64,12 @@
                   "[...]}}`. The match is fixed text today (no subject/"
                   "argument parameterization — named-argument macros are "
                   "roadmapped); never declare a domain action as a glossary "
-                  "verb, which types a word nothing can run.")
+                  "verb, which types a word nothing can run. A macro call "
+                  "works in a Scenario Outline and in a Background before "
+                  "one; a row value may be part of the call (`When "
+                  ":user/alice tops up by <n> +` needs one macro for each "
+                  "value of `n`), but it does not reach the macro's own "
+                  "steps.")
     :snippets [{:path "examples/svo-demo/sl/macros/login.ini"
                 :lang "ini"}]}
    {:title "Intent with elements"
@@ -97,7 +102,13 @@
    {:title "Feature: intent refs and nested addresses"
     :framing (str "Built-in steps driving the parent-anchored intents above. "
                   "Note the single-quoted literals (double quotes are "
-                  "reserved) and that no selector ever appears in step text.")
+                  "reserved) and that no selector ever appears in step text. "
+                  "Two collection levels — an indexed instance that is itself a "
+                  "collection root, then an index and an element inside it, as in "
+                  "example 05's `Thread.post[1].comment[2].author` — are the "
+                  "promised depth on both browser backends; deeper addresses "
+                  "resolve by the same walk but are incidental: unpromised, "
+                  "unasserted.")
     :snippets [{:path "examples/06-nested-parent-anchored/sl/features/catalog.feature"
                 :lang "gherkin"}]}
    {:title "Feature: raw-locator fallback"
@@ -107,6 +118,17 @@
                   "brittleness policy.")
     :snippets [{:path "examples/02-browser-zero-code/sl/features/login.feature"
                 :lang "gherkin"}]}
+   {:title "Expectations: derived denials"
+    :framing (str "Who is allowed where, declared once in `sl/expectations.edn` "
+                  "beside the config: the refusal classes and their signatures, "
+                  "the `:allowed` map keyed by page and `Page.control`, the "
+                  "pages declared `:not-checked` with a reason, and the `:cells` "
+                  "that override a default. The run derives every denial from "
+                  "it and checks each one in a browser as each user type "
+                  "(`sl agent-doc denials`; the record, `sl agent-doc "
+                  "denials-record`).")
+    :snippets [{:path "examples/09-derived-denials/sl/expectations.edn"
+                :lang "edn"}]}
    {:title "Run-level orchestration: setup.clj"
     :framing (str "The setup.clj convention: run-level fixture orchestration "
                   "(start/stop a server around chosen features), not a step "

@@ -95,7 +95,7 @@
 ;; -----------------------------------------------------------------------------
 
 (def full-meta
-  {:debug-port 9222
+  {:debug-port 51234
    :chrome-pid 12345
    :user-data-dir "/some/path"})
 
@@ -103,7 +103,7 @@
   (testing "save and load roundtrip"
     (wardrobe/save-costume-meta! :meta-test full-meta)
     (let [loaded (wardrobe/load-costume-meta :meta-test)]
-      (is (= 9222 (:debug-port loaded)))
+      (is (= 51234 (:debug-port loaded)))
       (is (= 12345 (:chrome-pid loaded)))
       (is (string? (:created-at loaded)))
       (is (string? (:last-connected-at loaded)))))
@@ -151,12 +151,12 @@
     (is (s/valid? ::wardrobe/costume-meta (assoc full-meta :stealth true))))
 
   (testing "a meta missing required keys does not conform"
-    (is (not (s/valid? ::wardrobe/costume-meta {:debug-port 9222})))))
+    (is (not (s/valid? ::wardrobe/costume-meta {:debug-port 51234})))))
 
 (deftest save-costume-meta-validates-test
   (testing "save-costume-meta! throws a structured error on invalid meta"
     (let [ex (try
-               (wardrobe/save-costume-meta! :bad {:debug-port 9222})
+               (wardrobe/save-costume-meta! :bad {:debug-port 51234})
                nil
                (catch clojure.lang.ExceptionInfo e e))]
       (is (some? ex))
@@ -168,7 +168,7 @@
     (wardrobe/save-costume-meta! :legacy (assoc full-meta :stealth true))
     (let [loaded (wardrobe/load-costume-meta :legacy)]
       (is (some? loaded))
-      (is (= 9222 (:debug-port loaded)))
+      (is (= 51234 (:debug-port loaded)))
       (is (true? (:stealth loaded)) "extra key is preserved"))))
 
 ;; -----------------------------------------------------------------------------

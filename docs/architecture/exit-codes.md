@@ -16,7 +16,8 @@ If you are holding a nonzero exit right now: **1** means the app answered
 and at least one answer was wrong — start from the report's failure
 evidence. **2** means nothing ran — fix the invocation, the config, or the
 spec's symbols. **3** means ShiftLefter itself crashed — trust nothing in
-the run and file a bug. **4** means at least one scenario never got an
+the run and file a bug; the record is written before the clean-up, and if
+the environment looks wrong afterwards, reset it. **4** means at least one scenario never got an
 answer — don't touch product code until triage says why. The rest of this
 page is the reasoning behind those imperatives.
 
@@ -25,7 +26,7 @@ page is the reasoning behind those imperatives.
 | Code | Status | Meaning |
 |---|---|---|
 | 0 | `:passed` | Existential pass: ≥1 scenario selected, every selected scenario ran to a tolerated outcome, none failed or errored (pending tolerated only under `:allow-pending?` — the counts still confess). |
-| 1 | `:failed` | ≥1 scenario `:failed` — the app answered and the answer missed the expectation (including [`:sut`-classed](#the-three-error-classes-and-the-witness-relation) errors: the app answered *with* an error). Or pending under strict mode. Or a stale `@blocked` claim (XPASS: a `@blocked=REF` scenario passed — the test's claim about the app is what is wrong; still a failing corpus). |
+| 1 | `:failed` | ≥1 scenario `:failed` — the app answered and the answer missed the expectation (including [`:sut`-classed](#the-three-error-classes-and-the-witness-relation) errors: the app answered *with* an error; and a declared identity that read wrong under `:identity-drift :error` — the control found is not the control declared, class `:assertion`, sl-9qli). Or pending under strict mode. Or a stale `@blocked` claim (XPASS: a `@blocked=REF` scenario passed — the test's claim about the app is what is wrong; still a failing corpus). |
 | 2 | `:planning-failed` | Invalid before execution: config/parse/discovery/binding errors, an un-runnable invocation, an empty selection. Pre-execution exclusive — nothing ran. |
 | 3 | `:crashed` | Runner crash — an uncaught throwable in ShiftLefter's own code, including one that escapes a scenario's execution machinery (never a scenario verdict; the same exit at every `--max-parallel`, and the crash names the scenario). Anywhere; wins over everything. In a multi-group run the report artifacts say so too (sl-8orx): the invocation JUnit gains an `sl-crash` suite with one `<error type="crash">` (exception class, message, run-id), and the stable `--html` path becomes a CRASHED TOC over the groups that ran — the crashing group `crashed`, every later group `skipped`. |
 | 4 | `:degraded` | ≥1 scenario `:error` — either the harness's own machinery broke (hook throw, capability provisioning, capture; counted `error`) or a step's adapter classified its failure `:observation` — no answer existed (counted `unobserved`). The verdict about the app is unavailable for those scenarios. |
@@ -50,9 +51,17 @@ error suite appended — before that it was a current, all-green, partial
 file beside exit 3 — and the stable `--html` TOC is rewritten as CRASHED,
 where before a previous run's stale page survived. The exit code is still
 the gate; the marker means the artifact no longer contradicts it. A crash
-under `--max-parallel` also arms the halt gate and drops the pool's queue
-(`shutdownNow`, best effort): no queued scenario starts after the
-coordinator is gone. Single-scope runs (no `setup.clj`, or one filtered
+also owes the scenarios it was running (sl-vkrq, Chair rulings V1 + V2):
+the record — exception, stack, the crashed scenario, every in-flight
+scenario with its step — is written BEFORE any clean-up; the crash then
+arms the same request the abort uses, so each running scenario stops at
+its next step boundary and runs its After hooks and capability clean-up
+(the crashed scenario's own too, from the wrapper's catch); the runner
+waits up to 30 s (one default step deadline, a ceiling that ends when they
+finish) and only then interrupts what still runs (`shutdownNow`, as
+before), naming it in the record. Clean-up outcomes are appended to the
+record; interrupted scenarios carry `:held {:reason :interrupted}` and
+never a verdict row. The daemon answers exit 3 only after that wait. Single-scope runs (no `setup.clj`, or one filtered
 group) carry the same markers since sl-o26v: one crash seam in the
 runner's outer handler writes them for whichever pipeline ran — the
 JUnit reporter's own state re-materialized with the `sl-crash` suite, and

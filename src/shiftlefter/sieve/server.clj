@@ -22,7 +22,8 @@
             [shiftlefter.sieve.contract :as contract]
             [shiftlefter.sieve.shell :as shell]
             [shiftlefter.sieve.store :as store]
-            [shiftlefter.sieve.web :as web])
+            [shiftlefter.sieve.web :as web]
+            [shiftlefter.webdriver.etaoin.session :as session])
   (:import [java.util Base64]))
 
 ;; =============================================================================
@@ -316,7 +317,9 @@
     (println "[sieve] Server stopped."))
   (when driver
     (try
-      (eta/quit driver)
+      ;; sl-hvi0: `session/quit!`, so ChromeDriver removes the profile
+      ;; directory before it is stopped.
+      (session/quit! driver)
       (println "[sieve] Browser closed.")
       (catch Exception _ nil))))
 

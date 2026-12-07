@@ -346,6 +346,16 @@
       (is (empty? (:errors long-parsed)))
       (is (= "shiftlefter.edn" (get-in long-parsed [:options :config])))))
 
+  (testing "-n and --dry-run are the same flag (sl-mgmw: the do-nothing letter; -d stays free — it would read as daemon)"
+    (let [short-parsed (parse-opts ["-n" "file.feature"] core/cli-options)
+          long-parsed (parse-opts ["--dry-run" "file.feature"] core/cli-options)]
+      (is (empty? (:errors short-parsed)))
+      (is (true? (get-in short-parsed [:options :dry-run])))
+      (is (empty? (:errors long-parsed)))
+      (is (true? (get-in long-parsed [:options :dry-run])))
+      (is (seq (:errors (parse-opts ["-d" "file.feature"] core/cli-options)))
+          "-d is not a flag")))
+
   (testing "--config-path is not a public flag"
     (let [parsed (parse-opts ["--config-path" "shiftlefter.edn" "file.feature"] core/cli-options)]
       (is (seq (:errors parsed)))))
@@ -431,6 +441,35 @@
         (core/run-cmd ["file.feature"] {})
         (is (nil? (:tag-filter @captured))
             "no flags => no :tag-filter key at all")))))
+
+(deftest test-skip-denials-flag
+  (testing "--skip-denials parses as a boolean flag (sl-beaw, F1)"
+    (let [parsed (parse-opts ["--skip-denials" "file.feature"] core/cli-options)]
+      (is (empty? (:errors parsed)))
+      (is (true? (:skip-denials (:options parsed))))))
+  (testing "run-cmd hands it to execute! as :skip-denials"
+    (let [captured (atom nil)]
+      (with-redefs [runner/execute!
+                    (fn [opts] (reset! captured opts) {:exit-code 0})]
+        (core/run-cmd ["file.feature"] {:skip-denials true})
+        (is (true? (:skip-denials @captured)))
+        (core/run-cmd ["file.feature"] {})
+        (is (nil? (:skip-denials @captured)))))))
+
+(deftest test-take-costume-flag
+  (testing "--take-costume parses as a repeatable set of costume names (sl-3j7c)"
+    (let [parsed (parse-opts ["--take-costume" "alice" "--take-costume" "bob" "f.feature"] core/cli-options)]
+      (is (empty? (:errors parsed)))
+      (is (= #{:alice :bob} (:take-costume (:options parsed))))))
+  (testing "a value that is not a costume name is refused"
+    (is (seq (:errors (parse-opts ["--take-costume" "a b"] core/cli-options)))))
+  (testing "run-cmd hands it to execute! as :take-costumes"
+    (let [captured (atom nil)]
+      (with-redefs [runner/execute! (fn [opts] (reset! captured opts) {:exit-code 0})]
+        (core/run-cmd ["file.feature"] {:take-costume #{:alice}})
+        (is (= #{:alice} (:take-costumes @captured)))
+        (core/run-cmd ["file.feature"] {})
+        (is (nil? (:take-costumes @captured)))))))
 
 (deftest test-run-cmd-dry-run
   (testing "--dry-run reaches runner and returns without executing"
@@ -794,6 +833,24 @@
             *err* (java.io.StringWriter.)]
     (core/costume-cmd arguments options)))
 
+(deftest costume-cmd-launch-and-close-test
+  ;; sl-3j7c: relaunch is renamed launch (no alias); close is new.
+  (testing "launch dispatches to launch-costume! naming the door"
+    (let [called (atom nil)]
+      (with-redefs [costume/launch-costume! (fn [n opts] (reset! called [n opts])
+                                              {:status :launched :costume n :port 51234 :pid 1})]
+        (is (= 0 (silent-costume-cmd ["costume" "launch" "x"] {})))
+        (is (= [:x {:opened-via "sl costume launch"}] @called)))))
+  (testing "relaunch is gone: usage, exit 2"
+    (is (= 2 (silent-costume-cmd ["costume" "relaunch" "x"] {}))))
+  (testing "close dispatches to close-costume!; an error is exit 1"
+    (with-redefs [costume/close-costume! (fn [n] {:status :closed :costume n :pid 9})]
+      (is (= 0 (silent-costume-cmd ["costume" "close" "x"] {}))))
+    (with-redefs [costume/close-costume! (fn [_] {:error {:type :costume/not-ours :message "no"}})]
+      (is (= 1 (silent-costume-cmd ["costume" "close" "x"] {})))))
+  (testing "close without a name is usage"
+    (is (= 2 (silent-costume-cmd ["costume" "close"] {})))))
+
 (deftest costume-cmd-init-test
   (testing "init dispatches to init-costume! and returns 0 on success"
     (let [called (atom nil)]
@@ -801,14 +858,14 @@
                                             (reset! called [n opts])
                                             {:status :launched :costume n :port 9300 :pid 1})]
         (is (= 0 (silent-costume-cmd ["costume" "init" "x"] {})))
-        (is (= [:x {}] @called) "name coerced to keyword, no chrome-path"))))
+        (is (= [:x {:opened-via "sl costume init"}] @called) "name coerced to keyword, no chrome-path; custody names the door (sl-3j7c)"))))
   (testing "--chrome-path is threaded into init-costume! opts"
     (let [called (atom nil)]
       (with-redefs [costume/init-costume! (fn [n opts]
                                             (reset! called [n opts])
                                             {:status :launched :costume n :port 9300 :pid 1})]
         (is (= 0 (silent-costume-cmd ["costume" "init" "x"] {:chrome-path "/opt/chrome"})))
-        (is (= [:x {:chrome-path "/opt/chrome"}] @called)))))
+        (is (= [:x {:chrome-path "/opt/chrome" :opened-via "sl costume init"}] @called)))))
   (testing "init without a name returns 2 (usage, sl-7c7i) and does not provision"
     (let [called (atom false)]
       (with-redefs [costume/init-costume! (fn [_ _] (reset! called true) {:status :launched})]
@@ -867,3 +924,31 @@
   (testing "missing or unknown subcommand returns 2 (usage, sl-7c7i)"
     (is (= 2 (silent-costume-cmd ["costume"] {})))
     (is (= 2 (silent-costume-cmd ["costume" "bogus"] {})))))
+
+(deftest dry-run-is-refused-on-every-command-but-run
+  ;; sl-kp3v (Warden B06): -n was parsed globally and honoured by run only,
+  ;; so `sl fmt --write -n` rewrote the file.
+  (let [f (str (jio/file *temp-dir* "messy.feature"))
+        messy "Feature:   Messy\n   Scenario:    s\n  Given   x\n"]
+    (spit f messy)
+    (doseq [args [["fmt" "--write" "-n" f]
+                  ["fmt" "--check" "--dry-run" f]
+                  ["orient" "-n"]
+                  ["costume" "list" "-n"]
+                  ["doctor" "-n"]
+                  ["nonsense" "-n"]]]
+      (let [err (java.io.StringWriter.)
+            code (binding [*out* (java.io.StringWriter.) *err* err] (core/dispatch args))]
+        (is (= 2 code) (pr-str args))
+        (is (str/includes? (str err) "dry run") (pr-str args))))
+    (is (= messy (slurp f)) "the file was not rewritten"))
+  (testing "--help and --version still answer"
+    (binding [*out* (java.io.StringWriter.)]
+      (is (= 0 (core/dispatch ["--help" "-n"])))
+      (is (= 0 (core/dispatch ["--version" "-n"])))))
+  (testing "run -n still dry-runs"
+    (let [code (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
+                 (core/dispatch ["run" "-n" "-c" "test/fixtures/config/minimal.edn"
+                                 "--step-paths" "test/fixtures/steps"
+                                 "test/fixtures/features/simple.feature"]))]
+      (is (= 0 code)))))

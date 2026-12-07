@@ -1,0 +1,10 @@
+;; Thread — the "Quoted posts" section of /playground/nesting (sl-8c3l).
+;; Rootless, owns one collection with NO :selector (falls back to Post's :root,
+;; §7.5 — which is an absolute XPath, so the boundary is XPath). The heading is
+;; an absolute `//h2[…]` XPath element on a collection-owning intent: before
+;; sl-8c3l that was a run-time :intent/element-binding-not-css; now pruning
+;; applies to it like to any element and it resolves (it is outside every
+;; boundary).
+{:intent "Thread"
+ :elements {:heading {:bindings {:web {:xpath "//h2[normalize-space(.)='Quoted posts']"}}}}
+ :collections {:posts {:intent "Post" :cardinality :many}}}

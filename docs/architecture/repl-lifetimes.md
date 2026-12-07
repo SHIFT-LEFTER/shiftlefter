@@ -117,14 +117,15 @@ Placement notes:
   `:dead`; `connect-costume!` relaunched from the persisted profiles.
   The user-visible durability promise holds — its mechanism is the disk
   layer, not the process.
-- **The chromedriver custody answer (sl-34fu):** each costume owns at
-  most one live driver, held in the `live-drivers` registry
-  (`costume.clj:157`). `adopt-driver!` (`:160`) replaces-and-reaps on
-  every `connect-costume!` (`:384`, `:410`) and every auto-reconnect
-  (`:223`, `:241`); `destroy-costume!` reaps and forgets (`:522/:528`).
-  The measured leak (+1 chromedriver per connect, 11 live at peak) is
-  closed by construction. `relaunch-costume!` spawns no driver and
-  never touches the registry (`:447-449`).
+- **The chromedriver custody answer (sl-34fu), generalized by sl-3j7c:**
+  each costume owns at most one live WEARER — a WebDriver session with its
+  chromedriver, or a Playwright CDP connection — held in the
+  `live-wearers` registry (`costume.clj`). `adopt-wearer!` replaces-and-
+  releases on every `connect-costume!` and every auto-reconnect (both go
+  through one `wear!`); `destroy-costume!` and `close-costume!` release
+  and forget. The measured leak (+1 chromedriver per connect, 11 live at
+  peak) is closed by construction. `launch-costume!` (relaunch until
+  sl-3j7c) spawns no driver and never touches the registry.
 - **The sieve dev server's driver** is the map's one deliberately odd
   citizen: a raw `eta/chrome` (`sieve/server.clj:293-300`) held by a
   top-level `def` in `dev/user.clj:57` that auto-starts at REPL boot
@@ -199,8 +200,8 @@ stateDiagram-v2
     Attached --> Attached: drive via repl/as<br/>auto-reconnect on session error<br/>(browser.clj:92/110) — reconnect<br/>adopts-and-reaps (costume.clj:248/241)
     Attached --> Dead: JVM exit or Chrome death<br/>(Chrome is a JVM child — sl-t8bj)
     Dead --> Attached: connect-costume!<br/>relaunches from the profile
-    Launched --> Relaunched: relaunch-costume! (costume.clj:452, sl-2de7)<br/>— launch-only reopen for<br/>human RE-login; idempotent when alive;<br/>spawns no driver
-    Dead --> Relaunched: relaunch-costume!
+    Launched --> Relaunched: launch-costume! (sl-2de7's relaunch,<br/>renamed by sl-3j7c) — launch-only reopen for<br/>human RE-login; idempotent when alive;<br/>spawns no driver; recorded as opened by hand
+    Dead --> Relaunched: launch-costume!
     Relaunched --> Attached: connect-costume!
     Attached --> [*]: destroy-costume! (costume.clj:589)<br/>port-truth kill + reap + delete profile
     Launched --> [*]: destroy-costume!

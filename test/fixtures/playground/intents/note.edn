@@ -1,0 +1,3 @@
+;; Note — one notification.
+{:intent "Note"
+ :elements {:text {:bindings {:web {:css ".text"}}}}}

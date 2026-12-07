@@ -833,6 +833,63 @@
         (intent-state/clear-intents!)
         (fs/delete-tree dir)))))
 
+(defn- with-parametric-intents
+  "sl-ltlf: load a located Article at /article/:slug into intent-state, run `f`, clear."
+  [f]
+  (let [dir (fs/create-temp-dir {:prefix "svo-parametric-"})]
+    (try
+      (spit (fs/file dir "article.edn")
+            (pr-str {:intent "Article"
+                     :location {:web {:path "/article/:slug"}}
+                     :elements {:title {:bindings {:web {:css "h1"}}}}}))
+      (intent-state/reload-intents! (str dir))
+      (f)
+      (finally
+        (intent-state/clear-intents!)
+        (fs/delete-tree dir)))))
+
+(deftest parametric-location-ref-in-navigate-slot-is-a-planning-error
+  (with-parametric-intents
+    (fn []
+      (testing "sl-ltlf: navigating to a parametric region has nothing to fill the parameter —
+                an :error carrying the intent's def-site, under any :unknown-object level"
+        (let [result (validate/validate-svo
+                      location-glossary test-interfaces
+                      {:subject :alice :verb :navigate :frame :to
+                       :object "Article" :interface :web}
+                      {:unknown-object :warn})
+              issue (first (:issues result))]
+          (is (false? (:valid? result)))
+          (is (= 1 (count (:issues result))))
+          (is (= :svo/unfilled-location-params (:type issue)))
+          (is (= :error (:severity issue)) "no leniency knob: tomorrow's glossary cannot fill a parameter")
+          (is (= [:slug] (:params issue)))
+          (is (= "/article/:slug" (:location-path issue)))
+          (is (str/includes? (:message issue) "has parameter :slug that nothing fills"))
+          (is (str/includes? (:message issue) "by affordance"))
+          (is (str/includes? (:message issue) "'should be on Article'"))
+          (is (str/ends-with? (str (get-in issue [:def-site :file])) "article.edn") "def-site: the intent's file")
+          (is (nil? (:suggestion issue)) "no did-you-mean — the intent is right, the frame is not")
+          (let [line (validate/format-svo-issue issue)]
+            (is (str/starts-with? line (:message issue)) "the console line is the message…")
+            (is (str/includes? line "Declared at:") "…with the intent's def-site, never the raw map")
+            (is (not (str/includes? line "SVO issue: {"))))))
+      (testing "the region assertion (:be :at) on the same ref is clean — region-match reads the pattern"
+        (let [result (validate/validate-svo
+                      location-glossary test-interfaces
+                      {:subject :alice :verb :be :frame :at
+                       :object "Article" :interface :web}
+                      {:unknown-object :strict})]
+          (is (true? (:valid? result)))
+          (is (empty? (:issues result)))))
+      (testing "sl-v3ef (Chair 11-20, a deliberate change of this pin): :unknown-object :off
+                declines every OTHER ref service, but not this one — no leniency knob"
+        (is (false? (:valid? (validate/validate-svo
+                              location-glossary test-interfaces
+                              {:subject :alice :verb :navigate :frame :to
+                               :object "Article" :interface :web}
+                              {:unknown-object :off}))))))))
+
 (deftest location-ref-valid-in-navigate-slot
   (with-location-intents
     (fn []
@@ -1134,3 +1191,89 @@
                   "       at /proj/sl/features/a.feature:9\n"
                   "       Name a group ((?<name>...)) to produce a {name} binding.")
              out)))))
+
+(deftest an-overflowing-index-is-a-planning-error-not-a-bare-reference
+  ;; sl-nemg (b): the ref is malformed, so validation refuses it at :error,
+  ;; even at the default :unknown-object :warn (a ref-shaped object that
+  ;; cannot resolve carries :severity :error) — the dry run exits 2.
+  (let [result (validate/validate-svo test-glossary test-interfaces
+                                      {:subject :alice :verb :click
+                                       :object "Login.submit[99999999999999999999]" :interface :web}
+                                      {:unknown-object :warn})
+        issue (first (filter #(= :svo/unknown-object (:type %)) (:issues result)))]
+    (is (false? (:valid? result)))
+    (is (= :error (:severity issue)))
+    (is (re-find #"an index must fit" (str (:message issue))))))
+
+(deftest a-shape-only-element-cannot-be-clicked-and-the-plan-says-why
+  ;; sl-b6dg (Tower's check): an element with an EMPTY :web binding and a
+  ;; :shape is read by capture steps only; using it as something to find
+  ;; is a planning error that says so, not "Map locator has no valid
+  ;; selector key" at the step.
+  (let [dir (fs/create-temp-dir {:prefix "shape-only-"})]
+    (try
+      (spit (fs/file dir "url.edn")
+            (pr-str {:intent "Url"
+                     :elements {:token {:bindings {:web {}} :shape "t=(?<token>\\w+)"}}}))
+      (intent-state/reload-intents! (str dir))
+      (let [result (validate/validate-svo test-glossary test-interfaces
+                                          {:subject :alice :verb :click :object "Url.token" :interface :web}
+                                          {:unknown-object :warn})
+            issue (first (filter #(= :svo/unknown-object (:type %)) (:issues result)))]
+        (is (false? (:valid? result)))
+        (is (= :error (:severity issue)))
+        (is (str/includes? (str (:message issue)) "Url.token has no web locator"))
+        (is (str/includes? (str (:message issue)) "matching Url.token"))
+        (is (str/ends-with? (str (get-in issue [:def-site :file])) "url.edn")))
+      (finally
+        (intent-state/clear-intents!)
+        (fs/delete-tree dir)))))
+
+(deftest the-unfilled-location-params-error-ignores-the-leniency-knob
+  ;; sl-v3ef (b): no :unknown-object / :all :off silences it — the run
+  ;; would only fail at the step
+  (with-parametric-intents
+    (fn []
+      (doseq [enf [{:unknown-object :off} {:all :off}]]
+        (testing (pr-str enf)
+          (let [result (validate/validate-svo
+                        location-glossary test-interfaces
+                        {:subject :alice :verb :navigate :frame :to
+                         :object "Article" :interface :web}
+                        enf)
+                issue (first (:issues result))]
+            (is (= :svo/unfilled-location-params (:type issue)) (pr-str result))
+            (is (= :error (:severity issue))))))
+      (testing "the knob still silences an UNKNOWN location (every other location issue stays behind it)"
+        (let [result (validate/validate-svo
+                      location-glossary test-interfaces
+                      {:subject :alice :verb :navigate :frame :to
+                       :object "Nowhere" :interface :web}
+                      {:unknown-object :off})]
+          (is (empty? (:issues result)) (pr-str result)))))))
+
+(deftest a-zero-index-is-a-planning-error-the-knob-cannot-silence
+  ;; sl-zg4q (Chair, section G): `should not see Feed.post[0]` passed —
+  ;; the look read the invalid index as absence. The ref is malformed, so
+  ;; validation refuses it at :error under every :unknown-object level,
+  ;; :off included (like sl-v3ef's unfilled parameter).
+  (doseq [enf [nil {:unknown-object :off} {:all :off} {:unknown-object :warn}]
+          [label svo] [["the object" {:subject :alice :verb :click :frame :default
+                                      :object "Login.submit[0]" :interface :web}]
+                       ["the object, [-0]" {:subject :alice :verb :click :frame :default
+                                            :object "Login.submit[-0]" :interface :web}]
+                       ["the drag TARGET" {:subject :alice :verb :drag :frame :to
+                                           :object "Login.submit" :args {:target "Login.submit[0]"}
+                                           :interface :web}]]]
+    (testing (str label " " (pr-str enf))
+      (let [glossary (assoc-in test-glossary [:verbs :web :drag]
+                               {:desc "Drag" :frames {:to {:args [:target] :pattern "S drags O to TARGET"}}})
+            result (validate/validate-svo glossary test-interfaces svo enf)
+            zero (filter #(re-find #"1-based" (str (:message %))) (:issues result))
+            issue (first zero)]
+        (is (= 1 (count zero)) (pr-str result))
+        (is (= :error (:severity issue)))
+        (is (false? (:valid? result)) (pr-str result))
+        (is (= :svo/unknown-object (:type issue)))
+        (is (re-find #"intent indices are 1-based" (str (:message issue))))
+        (when (:args svo) (is (= :target (:arg issue))))))))

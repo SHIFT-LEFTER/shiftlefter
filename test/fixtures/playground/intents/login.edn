@@ -1,0 +1,6 @@
+;; Login — one row under an account. Owns `devices`, a THIRD collection level
+;; that nobody promises (the playground's incidental case).
+{:intent "Login"
+ :elements {:when {:bindings {:web {:css ".when"}}}
+            :ip   {:bindings {:web {:css ".ip"}}}}
+ :collections {:devices {:intent "Device" :selector {:web {:css ".device"}} :cardinality :many :optional true}}}

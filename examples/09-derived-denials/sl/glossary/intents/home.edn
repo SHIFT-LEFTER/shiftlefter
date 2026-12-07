@@ -1,0 +1,4 @@
+{:intent "Home"
+ :location {:web {:path "/access"}}
+ :landmark :heading
+ :elements {:heading {:bindings {:web {:css "#home-heading"}}}}}

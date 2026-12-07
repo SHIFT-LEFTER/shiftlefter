@@ -129,7 +129,23 @@
       (fn [dir]
         (let [setup-path (spit-file dir "setup.clj" "(ns setup)\n(def setups [{:start")
               {:keys [error]} (setup/load-setup setup-path {})]
-          (is (= :setup/load-failed (:type error))))))))
+          (is (= :setup/load-failed (:type error)))
+          (testing "sl-csqs: the reader's own complaint rides the message, one `caused by:` line per cause"
+            (is (str/includes? (:message error) "Failed to load setup.clj: Syntax error reading source at"))
+            (is (str/includes? (:message error) "\n  caused by: java.lang.RuntimeException: EOF while reading"))
+            (is (= 2 (count (:causes error))) "compiler wrapper + the reader error")
+            (is (= "clojure.lang.Compiler$CompilerException" (:class (first (:causes error)))))
+            (is (pos-int? (:line (first (:causes error)))) "the compiler's own location keys are carried")))))))
+
+(deftest load-setup-unresolved-symbol-names-the-symbol
+  (testing "sl-csqs: an eval error (unresolved symbol) names the symbol in the cause chain"
+    (with-temp-dir
+      (fn [dir]
+        (let [setup-path (spit-file dir "setup.clj" "(ns setup)\n(def setups (no-such-fn 1))")
+              {:keys [error]} (setup/load-setup setup-path {})]
+          (is (= :setup/load-failed (:type error)))
+          (is (str/includes? (:message error) "caused by:"))
+          (is (str/includes? (:message error) "Unable to resolve symbol: no-such-fn")))))))
 
 ;; -----------------------------------------------------------------------------
 ;; expand-group-features + declared-feature-set
@@ -527,24 +543,51 @@
       (is (empty? (setup/lossy-override-warnings
                    [{:name :sms-mock :provides [isms]}]
                    (update adapters/default-registry :sms-mock merge (override {}))))))
-    (testing "SILENT: a removed default is not this fn's concern (the W21
-              removal arm was deleted caller-less at sl-k1pv — registry
-              membership is bound-adapter-errors' alone)"
+    (testing "SILENT: a registry without a default entry has nothing to say
+              here (the run never hands one in: sl-j2c3, `live-registry`)"
       (is (empty? (setup/lossy-override-warnings [] {}))))))
+
+;; sl-j2c3: the registry a group's :start returns is laid over the defaults.
+
+(deftest live-registry-lays-the-returned-registry-over-the-defaults
+  (testing "nil in, nil out: no returned registry means the defaults"
+    (is (nil? (setup/live-registry nil))))
+  (testing "a default the returned registry leaves out is still there"
+    (let [live (setup/live-registry {:my-mail {:factory identity}})]
+      (is (= (conj (set (keys adapters/default-registry)) :my-mail)
+             (set (keys live))))
+      (is (identical? (:etaoin adapters/default-registry) (:etaoin live)))))
+  (testing "an EMPTY returned registry is the defaults, not nothing"
+    (is (= adapters/default-registry (setup/live-registry {}))))
+  (testing "a default it names is replaced: by name, WHOLE entry, no deep
+            merge — none of the default entry's keys survive"
+    (let [mine {:factory identity :provides []}
+          live (setup/live-registry {:sms-mock mine})]
+      (is (identical? mine (:sms-mock live)))
+      (is (contains? (:sms-mock adapters/default-registry) :impl-key)
+          "control: the default entry has a key the replacement lacks")
+      (is (not (contains? (:sms-mock live) :impl-key)))))
+  (testing "the whole-registry-updated shape the examples use is unchanged"
+    (let [returned (update adapters/default-registry :sms-mock assoc :marker 1)]
+      (is (= returned (setup/live-registry returned))))))
 
 ;; sl-kkoh: the plan-aware EXACT check — registry membership's single owner
 ;; on both compiling pipelines (run-group! and, since sl-k1pv, single-suite).
 
 (deftest bound-adapter-errors-cases
-  (testing "ERROR: a bound default adapter removed — with the teaching tail"
+  (testing "ERROR: a bound adapter the registry handed in does not carry.
+            The fn judges the registry it is given; since sl-j2c3 the run
+            never hands it one without the built-ins (`live-registry`), so
+            the message no longer speaks of a removed default"
     (let [[e :as es] (setup/bound-adapter-errors {:etaoin #{:web}} {})]
       (is (= 1 (count es)))
       (is (= :setup/bound-adapter-missing (:type e)))
       (is (= :etaoin (:adapter e)))
       (is (= [:web] (:interfaces e)))
       (is (str/includes? (:message e) ":adapter/unknown"))
-      (is (str/includes? (:message e) "build on the defaults"))))
-  (testing "ERROR: a bound NOVEL adapter missing — same death, no defaults tail"
+      (is (str/includes? (:message e) "check the adapter name"))
+      (is (not (str/includes? (:message e) "removal")))))
+  (testing "ERROR: a bound NOVEL adapter missing — same death, same message"
     (let [[e :as es] (setup/bound-adapter-errors
                       {:my-mail #{:mail :mail-admin}}
                       {:etaoin {}})]
@@ -552,7 +595,7 @@
       (is (= :my-mail (:adapter e)))
       (is (= [:mail :mail-admin] (:interfaces e)) "instances sorted")
       (is (str/includes? (:message e) "interfaces :mail, :mail-admin"))
-      (is (not (str/includes? (:message e) "build on the defaults")))))
+      (is (str/includes? (:message e) "return the adapter from the group's :start"))))
   (testing "SILENT: every bound adapter present (minimal registry is fine)"
     (is (empty? (setup/bound-adapter-errors
                  {:mock-web #{:web}} {:mock-web {:factory identity}}))))

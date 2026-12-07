@@ -102,7 +102,7 @@ ref's `:attachment/duration-ms` (`step_loop.clj:262-266`).
 | 1 | `:start` invoked with `(assoc config :seed run-seed)`; a throw is captured, never propagated | core.clj:1493-1500 |
 | 2 | start-result shape check (`::setup/start-result` — a map, `:adapter-registry`/`:stop` optional) | core.clj:1512, setup.clj:158-159 |
 | 3 | registry **entry-shape** validation — deliberately before step 4, so the legible error wins the race | core.clj:1501-1514 |
-| 4 | returned registry verified against the group's `:adapters` declarations | core.clj:1518-1527, setup.clj:299-390 |
+| 4 | returned registry laid over the default registry by adapter name, whole entry (`setup/live-registry`, sl-j2c3: a built-in can be replaced, never removed), then verified against the group's `:adapters` declarations | core.clj:1518-1527, setup.clj:299-390 |
 | 5 | undeclared-returned-registry deprecation warn | core.clj:1609-1610 |
 | 6-7 | parse this group's features; tag filter | core.clj:1631-1635 |
 | 8 | compile-suite binds against the group's registry | core.clj:1639-1640 |

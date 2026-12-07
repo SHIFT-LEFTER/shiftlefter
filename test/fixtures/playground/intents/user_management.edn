@@ -1,0 +1,8 @@
+;; UserManagement — document-scoped (no :root); parent-anchored accounts.
+;; The sl-w4eq addresses: UserManagement.accounts[3].username (one level,
+;; post-index element) and UserManagement.accounts[-1].logins[-1].ip (two
+;; levels). The `.banner` between accounts is not matched by `.um .account`.
+{:intent "UserManagement"
+ :location {:web {:path "/playground/nesting"}}
+ :elements {}
+ :collections {:accounts {:intent "Account" :selector {:web {:css ".um .account"}} :cardinality :many}}}

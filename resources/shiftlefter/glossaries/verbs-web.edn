@@ -61,11 +61,11 @@
    :frames {:default {:args [] :pattern "S hovers over O"}}}
 
   :clear
-  {:desc "Clear input field contents"
+  {:desc "Empty an input field so the page hears about it (an input event fires, as when a person deletes the text)"
    :frames {:default {:args [] :pattern "S clears O"}}}
 
   :press
-  {:desc "Press a single keyboard key; the key is the object"
+  {:desc "Press a single keyboard key — to the focused element, or the page when nothing is focused; the key is the object"
    ;; :object-kind :key (sl-2sj6): O is a structure slot — an unquoted
    ;; W3C KeyboardEvent.key name validated at plan time against the
    ;; closed set (svo.keys), or a quoted single character ('g').
@@ -78,10 +78,19 @@
   ;; carries a preposition or qualifier that names the frame)
   ;; ---------------------------------------------------------------------------
   :fill
-  {:desc "Enter text into an input field"
+  {:desc "Replace the field's text with the given value"
+   ;; sl-b6dg (b): the sl-cjpk entry says the builtins state the fidelity
+   ;; difference; this note is where they do.
    :frames {:with {:args [:value]
                    :arg-kinds {:value :value}
-                   :pattern "S fills O with VALUE"}}}
+                   :pattern "S fills O with VALUE"
+                   :note "the two browser backends type differently: WebDriver empties the field with real key presses and then sends a key event per character; Playwright sets the value with one input event and no key events (use `types … into` for per-character key events on both)"}}}
+
+  :type
+  {:desc "Append text with one key event per character (typeahead, masked inputs)"
+   :frames {:into {:args [:value]
+                   :arg-kinds {:value :value}
+                   :pattern "S types VALUE into O"}}}
 
   :select
   {:desc "Select an option from a dropdown"
@@ -96,10 +105,17 @@
 
   :navigate
   {:desc "Navigate to a URL; the URL is the object"
+   ;; :arrival? (sl-lqhv): this frame MOVES the subject to its object.
+   ;; Arriving at a region's location is never evidence the subject is
+   ;; allowed there. Nothing in this release reads the marker — who is
+   ;; allowed is DECLARED in expectations.edn (sl-xl0c, S3); the later
+   ;; suggest-rows draft, which proposes :allowed lines from the suite,
+   ;; will. A project verb that navigates should set it too.
    :frames {:to {:args []
                  :pattern "S navigates to O"
                  :object-kind :location
-                 :location-refs? true}}}
+                 :location-refs? true
+                 :arrival? true}}}
 
   ;; ---------------------------------------------------------------------------
   ;; Action verbs with implicit objects (the object is elided from step text)
@@ -130,9 +146,20 @@
 
   :switch-window
   {:desc "Switch to another browser window or tab"
+   ;; sl-9cjbd: a window named by its address (Playwright only). TEXT is a
+   ;; :value slot, MATCH the shared :matcher slot (its named groups bind
+   ;; nothing here). The step waits for exactly one open window to fit.
    :frames {:default {:args []
                       :pattern "S switches to the next window"
-                      :implicit-object :window}}}
+                      :implicit-object :window}
+            :address-contains {:args [:text]
+                               :arg-kinds {:text :value}
+                               :pattern "S switches to the window whose address contains TEXT"
+                               :implicit-object :window}
+            :address-matches {:args [:match]
+                              :arg-kinds {:match :matcher}
+                              :pattern "S switches to the window whose address matches MATCH"
+                              :implicit-object :window}}}
 
   :accept-alert
   {:desc "Accept (OK) an alert dialog"
@@ -197,9 +224,11 @@
                                :arg-kinds {:attribute :value :value :value}
                                :pattern "S sees O with attribute ATTRIBUTE equal to VALUE"}
             :enabled          {:args []
-                               :pattern "S sees O enabled"}
+                               :pattern "S sees O enabled"
+                               :note "the two browser backends differ on an aria-disabled control (WebDriver: the native HTML state; Playwright: also aria-disabled) — docs/INSTALL-TIERS.md § Errata, sl-d5c4"}
             :disabled         {:args []
-                               :pattern "S sees O disabled"}
+                               :pattern "S sees O disabled"
+                               :note "the two browser backends differ on an aria-disabled control (WebDriver: the native HTML state; Playwright: also aria-disabled) — docs/INSTALL-TIERS.md § Errata, sl-d5c4"}
             :count            {:args [:count]
                                :pattern "S sees COUNT O"}
             ;; :matching (sl-gwru): assert-only regex observation — the
@@ -243,13 +272,46 @@
   ;; step on an element that declares a :shape is a plan error (two
   ;; declarations of one shape); a :default step on an element without
   ;; one is a plan error pointing at the def-site.
+  ;; sl-rl57: the page-address family — reading-only frames whose object
+  ;; is implicit (the address has no element): the whole address as the
+  ;; backend reports it, its raw path, one named query parameter (RAW,
+  ;; exactly as in the address — safe to replay; the first occurrence;
+  ;; `?flag` and `?tab=` are present with an empty value), the same
+  ;; parameter DECODED by the WHATWG rule (`+` a space, %XX as UTF-8, a
+  ;; bad sequence U+FFFD — for text; sl-1f1f), its raw fragment. Same poll
+  ;; as the element frames, same named-group producers. MATCH is the
+  ;; shared matcher slot: inline `/…/`, or `Intent.element` for its
+  ;; declared :shape — an element with no locator, `{:bindings {:web {}}}`,
+  ;; as the SMS receive step reads one (sl-b6dg). The noun phrases here are
+  ;; schema prose; the code's one home for them is stepdefs/browser.clj,
+  ;; and a unit test pins the two together.
   :capture
-  {:desc "Observe an element's text and bind its declared shape's named groups"
-   :frames {:default  {:args []
-                       :pattern "S captures O"}
-            :matching {:args [:match]
-                       :arg-kinds {:match :matcher}
-                       :pattern "S captures O matching MATCH"}}}
+  {:desc "Observe an element's text or the page address and bind the pattern's named groups"
+   :frames {:default   {:args []
+                        :pattern "S captures O"}
+            :matching  {:args [:match]
+                        :arg-kinds {:match :matcher}
+                        :pattern "S captures O matching MATCH"}
+            :address   {:args [:match]
+                        :arg-kinds {:match :matcher}
+                        :pattern "S captures the page address matching MATCH"
+                        :implicit-object :page-address}
+            :path      {:args [:match]
+                        :arg-kinds {:match :matcher}
+                        :pattern "S captures the page address path matching MATCH"
+                        :implicit-object :page-address-path}
+            :parameter {:args [:name :match]
+                        :arg-kinds {:name :value :match :matcher}
+                        :pattern "S captures the page address parameter NAME matching MATCH"
+                        :implicit-object :page-address-parameter}
+            :decoded-parameter {:args [:name :match]
+                                :arg-kinds {:name :value :match :matcher}
+                                :pattern "S captures the decoded page address parameter NAME matching MATCH"
+                                :implicit-object :page-address-parameter-decoded}
+            :fragment  {:args [:match]
+                        :arg-kinds {:match :matcher}
+                        :pattern "S captures the page address fragment matching MATCH"
+                        :implicit-object :page-address-fragment}}}
 
   ;; ---------------------------------------------------------------------------
   ;; State-assertion verbs — assert properties of the subject or page that

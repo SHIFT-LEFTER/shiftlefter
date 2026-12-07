@@ -39,7 +39,7 @@
         (is (str/includes?
              md
              (str "(not bundled — add com.microsoft.playwright/playwright "
-                  "{:mvn/version \"1.50.0\"} to your deps.edn, or drop the "
+                  "{:mvn/version \"1.65.0\"} to your deps.edn, or drop the "
                   "resolved jars in sl/lib/; see docs/INSTALL-TIERS.md)")))
         (is (not (str/includes? md "`:etaoin` — provides `:shiftlefter.browser.protocol/IBrowser` (not bundled"))
             "bundled adapters gain no pointer"))
@@ -137,3 +137,14 @@
                                                   :pattern "S fills O with VALUE"}}})]
       (is (str/includes? (gen/render with-kind) "`:value` (literal or `{binding}`)"))
       (is (not= (gen/render with-kind) (gen/render without-kind))))))
+
+(deftest the-fill-entry-states-how-the-backends-type
+  ;; sl-b6dg (b): the sl-cjpk CHANGELOG entry says the builtins state the
+  ;; key-event fidelity difference; this pins that they do.
+  (let [builtins (slurp "resources/shiftlefter/agent_docs/builtins.md")
+        fill-line (some #(when (str/includes? % "S fills O with VALUE") %)
+                        (str/split-lines builtins))]
+    (is (some? fill-line))
+    (is (str/includes? fill-line "note: the two browser backends type differently"))
+    (is (str/includes? fill-line "a key event per character"))
+    (is (str/includes? fill-line "one input event and no key events"))))

@@ -1,0 +1,13 @@
+;; Post — a post card on /playground/nesting's "Quoted posts" section
+;; (sl-8c3l). SELF-ROOTED by an ABSOLUTE XPath: evaluated inside an instance,
+;; `//article[…]` matches every post in the document — the `//` trap — and the
+;; pruning script keeps only the in-scope results, never the scope itself
+;; (Tower pin 1: the scope never prunes itself). Post quotes Post (same-type
+;; recursion): `quoted` has no :selector, so the boundary is this very root.
+;; `author` is a relative XPath element under that boundary; `body` is CSS —
+;; mixed kinds in one intent.
+{:intent "Post"
+ :root {:web {:xpath "//article[contains(concat(' ', normalize-space(@class), ' '), ' post ')]"}}
+ :elements {:author {:bindings {:web {:xpath ".//span[@class='author']"}}}
+            :body   {:bindings {:web {:css "p.body"}}}}
+ :collections {:quoted {:intent "Post" :optional true}}}

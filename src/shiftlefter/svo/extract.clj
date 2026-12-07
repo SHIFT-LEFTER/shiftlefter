@@ -41,9 +41,11 @@
 (s/def ::object any?)
 (s/def ::interface keyword?)
 
+(s/def ::args (s/map-of keyword? any?))
+
 (s/def ::svo
   (s/keys :req-un [::subject ::verb ::object ::interface]
-          :opt-un [::frame]))
+          :opt-un [::frame ::args]))
 
 (s/def ::placeholder keyword?)
 (s/def ::index pos-int?)
@@ -176,7 +178,8 @@
    The :object value is left as-is (string from capture or literal).
    The :verb, :frame, and :interface are literal keywords from metadata;
    :frame is carried through so validation can look up the frame's
-   per-slot value kinds (sl-rlxa).
+   per-slot value kinds (sl-rlxa); :args (when the metadata declares any)
+   carries each frame arg's captured text (sl-zg4q).
 
    Examples:
      (extract-svo {:interface :web
@@ -206,4 +209,13 @@
                    :verb (:verb substituted)
                    :object (:object substituted)
                    :interface interface}
-            (:frame substituted) (assoc :frame (:frame substituted))))))))
+            (:frame substituted) (assoc :frame (:frame substituted))
+            ;; sl-zg4q: the frame args' captured text, so planning can read
+            ;; a ref in a kindless arg (the drag TARGET). An arg whose
+            ;; placeholder has no capture is dropped, never an error here.
+            (seq (:args svo))
+            (assoc :args (into {}
+                               (keep (fn [[k v]]
+                                       (let [sv (substitute-value v captures)]
+                                         (when-not (:type sv) [k sv]))))
+                               (:args svo)))))))))

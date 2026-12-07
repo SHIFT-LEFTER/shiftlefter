@@ -1,0 +1,26 @@
+;; ShiftLefter config — the derived-denials example: a three-role site on
+;; the bundled fixture server and the project that declares who is allowed
+;; where. See ../README.md, which has a one-line edit for every answer the
+;; matrix can give.
+;;
+;; setup.clj starts the bundled fixture server on the port of :base-url
+;; below, so this line is the one place the port lives.
+;;
+;; :timing — the fixture's page timings assume these: Preview moves after
+;; 250 ms (inside one settle time), Restless flips every 400 ms (longer than
+;; a look interval, shorter than a settle time), Late's content arrives at
+;; 1.0 s and its export button at 3.0 s (inside the deadline).
+{:interfaces {:web {:type :web
+                    :adapter :etaoin
+                    :config {:base-url "http://127.0.0.1:9096"
+                             :headless true}}}
+
+ :runner {:macros {:enabled? true
+                   :registry-paths ["macros/login.ini"]}}
+
+ :timing {:deadline-ms 4000 :interval-ms 100 :settle-ms 500}
+
+ :enforcement {:unknown-subject   :error
+               :unknown-verb      :error
+               :unknown-object    :error
+               :unknown-interface :error}}

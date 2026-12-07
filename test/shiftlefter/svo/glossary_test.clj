@@ -1070,3 +1070,15 @@
                 "the data is identical with or without the index"))))
       (finally
         (babashka.fs/delete-tree dir)))))
+
+(deftest a-string-instances-value-is-quoted-not-spelled-out
+  ;; sl-p6g1 (Tower's nit): `:instances "oops"` read as [\o \o \p \s]
+  (let [result (glossary/build-instance-index
+                (glossary/normalize-subjects {:guest {:desc "v" :instances "oops"}}))]
+    (is (= :glossary/invalid-instances (get-in result [:error :type])))
+    (is (re-find #"has invalid instances: \"oops\"" (get-in result [:error :message]))
+        (get-in result [:error :message]))
+    (is (not (re-find #"\\\\o" (get-in result [:error :message]))) "never its characters"))
+  (testing "a vector with a bad member reads as before"
+    (let [result (glossary/build-instance-index (glossary/normalize-subjects {:user {:instances [:alice "bob"]}}))]
+      (is (re-find #"invalid instances: \[\"bob\"\]" (get-in result [:error :message]))))))

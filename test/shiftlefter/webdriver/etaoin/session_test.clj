@@ -141,8 +141,8 @@
 
 (deftest build-debugger-capabilities-test
   (testing "builds capabilities with the debuggerAddress for the given port"
-    (let [caps (sess/build-debugger-capabilities {:port 9222})]
-      (is (= "127.0.0.1:9222" (get-in caps [:goog:chromeOptions :debuggerAddress]))))))
+    (let [caps (sess/build-debugger-capabilities {:port 51234})]
+      (is (= "127.0.0.1:51234" (get-in caps [:goog:chromeOptions :debuggerAddress]))))))
 
 ;; Integration test for connect-to-existing! requires Chrome already running
 ;; with --remote-debugging-port. This is harder to test automatically because
@@ -163,13 +163,13 @@
   (testing "threads :path-driver through to eta/chrome when supplied"
     (let [captured (atom nil)]
       (with-redefs [eta/chrome (fn [opts] (reset! captured opts) {:session "fake-sid"})]
-        (sess/connect-to-existing! {:port 9222 :path-driver "/cfg/chromedriver"}))
+        (sess/connect-to-existing! {:port 51234 :path-driver "/cfg/chromedriver"}))
       (is (= "/cfg/chromedriver" (:path-driver @captured)))
-      (is (= "127.0.0.1:9222"
+      (is (= "127.0.0.1:51234"
              (get-in @captured [:capabilities :goog:chromeOptions :debuggerAddress])))))
 
   (testing "omits :path-driver when not supplied (PATH fallback)"
     (let [captured (atom nil)]
       (with-redefs [eta/chrome (fn [opts] (reset! captured opts) {:session "fake-sid"})]
-        (sess/connect-to-existing! {:port 9222}))
+        (sess/connect-to-existing! {:port 51234}))
       (is (not (contains? @captured :path-driver))))))

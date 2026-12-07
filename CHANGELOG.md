@@ -1,3 +1,1908 @@
+# Changelog: 0.5.8
+
+**Release Date:** 2026-12-07
+
+Declare who may reach each page and control you want to test. ShiftLefter
+derives every denial and checks each one in a real browser, as each kind
+of user. A denial counts only when the same browser was shown to be logged
+in. Page and control level. It shows what the page offers each user, not
+what the server would do if asked. It does not yet test whether one user
+can reach another user's data, and it does not test the API.
+
+The rest of the release makes the two browser backends answer alike. A
+step that needs one element and finds two fails on both. `fills` replaces
+on both. Playwright switches windows and frames. Where the backends still
+differ by design, the errata in docs/INSTALL-TIERS.md says so. A costume
+can be worn on Playwright, and a run refuses a browser a person opened by
+hand until it is handed over. A look that could not be made is never a
+pass and never a failure of your application: it is unobserved, exit 4.
+
+Upgrading: some projects that ran will refuse to plan. A config or intent
+key that nothing reads is a planning error, a root that matches two
+elements is an error, `:pruning` is now `:members`, and
+`sl costume relaunch` is now `launch`.
+
+## Stats
+
+```
+3538 tests, 18886 assertions, 0 failures (./bin/kaocha unit — the fast suite)
+37 tests, 283 assertions, 0 failures (./bin/kaocha daemon — warm-path shell E2E through the built jar)
+112 tests, 3130 assertions, 0 failures (SHIFTLEFTER_LIVE_WEBDRIVER=1 SHIFTLEFTER_LIVE_PLAYWRIGHT=1 ./bin/kaocha e2e — live browsers, both backends)
+Cucumber compliance: 50/50 good, 12/12 bad (100%) at cucumber/gherkin@33693f4b
+Verified against Chrome 158.0.8127.108 / ChromeDriver 158.0.8127.36
+The counts assume the Cucumber corpus fetched and the jar built; a cold clone reports 3 pending.
+```
+
+## Features
+
+<!-- entry: sl-3j7c, sl-bbqb -->
+- **Costumes on the Playwright backend, and costume custody.** A subject
+  that `:wears` a costume on a Playwright interface is now worn through
+  Playwright: it connects to the costume's running Chrome over the DevTools
+  Protocol and works in the browser's own default context, the profile you
+  logged into. Ending the wear disconnects; Chrome keeps running. One
+  costume worn by WebDriver, then Playwright, then WebDriver again stays
+  logged in throughout. The costume runs on your installed Chrome, not
+  Playwright's own Chromium; no version gap is refused, and
+  `sl doctor` warns outside the measured range. Settings a Playwright wear
+  makes (viewport, emulated media, headers, offline, init scripts, a fixed
+  clock) were measured not to carry into the next wear, after a clean end
+  and after a killed run; a live test repeats that measurement. The
+  WebDriver attach now uses the interface's own pinned ChromeDriver, as a
+  launch does. The config lint and the derived-denials planner's refusal
+  now fire only for an adapter that cannot wear a costume (sl-bbqb).
+  Custody, for a browser that outlives the command that opened it:
+  - `sl costume launch` replaces `relaunch` (no alias), and the new
+    `sl costume close` shuts a costume's Chrome down with Chrome's own
+    `Browser.close`, never a kill, so its cookies are written to disk.
+  - `sl costume launch` on a costume whose browser is already running
+    takes it back for the person: recorded as opened by hand again,
+    whoever opened it (a run or a hand-over), so the next run asks.
+  - The costume's meta records who opened its Chrome: by hand (`init`,
+    `launch`, the REPL) or a run.
+  - `sl costume hand-over NAME` (and `hand-over-costume!` in the REPL):
+    a person says they are done and runs may wear the costume. The
+    browser stays open and logged in; only the record changes, to handed
+    over. It checks the browser is the costume's own, and is refused when
+    the costume is not running or while a live run wears it.
+  - A run refuses a costume open by hand, naming who opened it and when
+    and the three ways out: `sl costume hand-over NAME`,
+    `sl costume close NAME`, or `--take-costume NAME` (repeatable, this
+    run only).
+  - The flow is now init, log in, hand-over, run. It keeps a login held
+    in a session cookie, which a close does not.
+  - Nothing on a costume's port is worn, closed, handed over or killed
+    by destroy unless it runs on the costume's own profile folder. Your
+    own Chrome on that port is never touched; the costume launches on a
+    fresh port.
+  - One wearer at a time across processes: a run holds a `worn-by.edn`
+    lock, taken over from a dead run with a notice line, released at the
+    run's end. The REPL checks it but takes none.
+  - The two checks above need `lsof` to read who owns the costume's port.
+    Without it (most slim CI images) the owner cannot be read: a run wears
+    what answers on the port, with no open-by-hand refusal and no
+    other-program check, and says so on stderr; `close` and `hand-over`
+    refuse. `sl doctor` warns when a costume is declared and `lsof` is
+    missing.
+  Docs: COSTUMES.md (§ Wearing a costume on Playwright, § Custody),
+  INSTALL-TIERS.md § Backend differences.
+
+<!-- entry: sl-mg0j -->
+- **A costume's debug port is the operating system's choice, never 9222.**
+  `sl costume init` asked for ports from 9222 up, Chrome's well-known
+  debugging port, which your own Chrome takes. It now asks the OS for a free
+  port, checks nothing answers there as a browser, and records it for the
+  costume's life.
+
+<!-- entry: sl-rl57 -->
+- **Capture from the page address.** Five reading-only frames on the
+  capture verb bind named groups from the browser's current address instead
+  of an element's text: `:alice captures the page address matching
+  /(?<articleAddress>\/article\/.+)/` (the whole address as the browser
+  reports it), `… the page address path matching /…/` (the raw path), `… the
+  page address parameter 'tab' matching /…/` (the first `tab=`, raw as in
+  the address, so it replays into a later address unchanged; `?flag` and
+  `?tab=` are present with an empty value), `… the decoded page address
+  parameter 'tab' matching /…/` (the same value decoded by the web's own
+  query rule, WHATWG `URLSearchParams`: `+` is a space, `%XX` is UTF-8, a
+  bad byte is U+FFFD — for comparing with text the page shows) and `… the
+  page address fragment matching /…/`. A page one member reached can
+  now be handed to another: Alice publishes through the page, captures the
+  address, Bob `opens the browser to {articleAddress}` — and the dry run
+  checks the producer as it does for every capture, with no hook `:provides`.
+  The step polls like `captures` on an element, so a single-page app that
+  moves the address after the click returns is waited for; a no-match fails
+  naming the address read and the pattern; an address with no
+  `scheme://host` (`about:blank`) fails the same way, never as an error from
+  the splitter. Both backends through the one `get-url`. The pattern is an
+  inline `/…/` or, as on the SMS step, `Intent.element` for its declared
+  `:shape` (an element with a shape and an empty `:web` binding); such an
+  element cannot be clicked or read, and the dry run says so.
+  Docs: multiple-actors.md § Handing a page from one member to another,
+  across-interfaces.md, the agent grammar and builtins topics. Fixture page
+  `:spa` and a live pair on both backends.
+
+<!-- entry: sl-czeu -->
+- **Playwright's first-run browser download says so.** On the first
+  Playwright launch of a run, when the pinned version's browser builds are
+  not in the cache, `sl run` prints one line on stderr before the download:
+  `Playwright is downloading its browsers (about 1.2 GB, once per Playwright
+  version) into <cache dir> …`. Until now the run looked hung before its
+  first scenario while 1.2 GB came down. The check is the driver's own — its
+  `install --dry-run` locations against the installer's completion marker —
+  so the line prints only when a download is really about to happen;
+  nothing prints when the builds are present or when
+  `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD` (or `SELENIUM_REMOTE_URL`) is set.
+  The check rides two members of the driver's implementation class; with
+  a Playwright jar that lacks either, the check steps aside entirely and
+  Playwright installs on its own, silently, as before.
+  `docs/INSTALL-TIERS.md` no longer says another project's browsers are
+  "reused automatically": only the same build numbers are, which means the
+  same Playwright version.
+
+<!-- entry: sl-x7rw -->
+- **On the Playwright backend a nested collection member is now, by
+  default, whatever is at its address at the moment of use; the knob that
+  chooses is renamed.** The interface key `:pruning` is now `:members`,
+  and its two values are `:current` (the default, new behavior) and
+  `:found` (what 0.5.7 called `:fast` and had as the default). Under
+  `:current` a member such as `Feed.post[2]` is looked up again, and
+  pruned again, each time it is used: it is never stale, no step is
+  retried, and it is always a real member of the collection. Under
+  `:found` it is the page node that was found, as on the WebDriver
+  backend. The practical difference: if a post is added on top after
+  `Feed.post[2].author` was found, `:found` still answers about the node
+  it found and `:current` answers about the second post as it is now. The
+  table of what each mode does when the page changes under a step is in
+  [INSTALL-TIERS.md](docs/INSTALL-TIERS.md), "The `:members` knob".
+  **There is no alias for the old words.** A config that still says
+  `:pruning` is refused at planning as an unknown interface key (sl-djlc,
+  under Fixes), and `:members :fast` or `:members :safe` is refused by
+  name before a browser launches. The key goes under the interface's
+  `:config`: `:config {:members :found}`; under `:adapter-opts` it is refused at
+  planning too, whatever its value, and so is any value other than
+  `:current` or `:found` — the dry run says so before a browser starts,
+  on every path, a costume's attach included.
+  **How `:current` works, and what it costs.** 0.5.7's opt-in `:safe`
+  made one browser call per candidate (finding one post among 2000 took
+  about 2000 calls). `:current` makes one script call per address
+  segment, the same as `:found`, and neither grows with the number of
+  candidates (counted: one driver message for `:current`'s count, seven
+  for a `:found` segment): ShiftLefter registers its pruning script with
+  Playwright as a selector engine named `sl-prune` when it launches the
+  browser, and a pruned collection is one Playwright Locator. The engine
+  is registered for every `:current` interface, which is now every
+  default Playwright launch; a `:found` interface registers nothing. The
+  number of members is fixed when the segment is resolved.
+  **Two things 0.5.7's `:safe` did that `:current` does not**, so that a
+  feature resolves the same under either mode and on WebDriver: a
+  Playwright-only selector string (for example `text=…`) used as a pruned
+  collection's locator is refused by name
+  (`:browser/locator-unsupported`), as it always was under `:found`; and
+  open shadow roots are not searched for members. Also new: the pruning
+  script itself is now executed in the everyday unit suite (against a
+  DOM, with no browser), where before it ran only in the live suite.
+
+<!-- entry: sl-lam0 -->
+- **Console capture on the Playwright backend.** `--capture console=…` (and
+  `[:runner :capture]`) now works under `:adapter :playwright`, with the
+  same policies and the same file naming as under WebDriver. Playwright has
+  no browser-side log to read back, so ShiftLefter listens from the moment
+  each browser session starts — on the browser context, so a tab the
+  application opens is heard too — and keeps the newest 1000 messages per
+  browser; a capture returns the lines since the previous one. Uncaught
+  exceptions in the page are included, marked `page-error`. If more than
+  1000 messages arrive between two captures the oldest are dropped and the
+  file's first line says how many. A pure-Playwright project with `console`
+  configured no longer gets the "supported by none of the adapters" warning.
+  The text of a logged value is each tool's own rendering and differs
+  between the backends (`"two" "args" 3` and `Object` under WebDriver; `two
+  args 3` and `{a: 1, b: Array(2)}` under Playwright); docs/hooks.md lists
+  the differences.
+
+<!-- entry: sl-ltlf -->
+- **A named location can be a parametric region.** An intent's
+  `:location {:web {:path …}}` had to be a literal path, so a region like
+  Conduit's `/article/<slug>` could not be declared and `should be on
+  Article` was unexpressible. The path is now a small pattern: `:name`
+  segments (`"/article/:slug"`, one non-empty segment each) and a trailing
+  `*` splat (`"/docs/*"`, the rest — zero or more segments, so `/docs`
+  itself is on-region; `"/docs/*/"` is the same pattern, and filling it
+  keeps the trailing slash). Nothing else — no regex, optional segments, query
+  routing or hash routes (`"/#/article/:slug"`, not supported yet); a bad
+  spelling is a load error naming the file, and another router's parameter
+  spelling (`"/article/<slug>"`, `"/a/[id]"`, `"/a/$id"`) or a raw space is
+  refused with how to write it. `should be on Article`
+  matches the region segment-wise, with literal paths comparing exactly as
+  before; a quoted or captured location is an address, never a pattern
+  (`should be on '/files/*'` is on the region only at `/files/*`), and
+  `should be on exactly` is untouched. Navigating to a parametric
+  region (`opens the browser to Article`) is a planning error carrying the
+  intent's def-site, since nothing fills the parameter — whatever the
+  `:unknown-object` level, `:off` included: reach it by affordance. For fixtures and, later, the data plane, one pure function
+  assembles the URL from a params map — `resolve-location-with-params`,
+  values inserted verbatim (no percent-encoding) — with no Gherkin spelling
+  yet.
+<!-- entry: sl-5va3 -->
+- **Example 08 shows parametric regions live.** `examples/08-parametric-regions`
+  declares `Item` at `/playground/items/:id` and `Docs` at `/playground/docs/*`,
+  clicks into item 7 from the list and asserts `should be on Item` on a URL
+  nobody typed, and walks the docs splat from its index to a nested child; a
+  counterexample feature shows the planning error for navigating straight to
+  a parametric region. The bundled fixture server serves the two page
+  families behind a small path-parameter dispatch in its router, and the
+  example's validator proves the region assertions live under both browser
+  backends.
+<!-- entry: sl-lqhv -->
+- **Derived denials, stage 1: the plan.** A project may now put
+  `expectations.edn` beside its config: a page-keyed `:allowed` section
+  saying WHO IS ALLOWED WHERE (`"Editor" #{:member :admin}`, `:any` for
+  every declared subject type, `#{}` for nobody), a mandatory fail-closed
+  `:default`, its own denial classes with browser-observable `:web`
+  signatures (`:region-visible`, `:url-not`, `:element-absent`,
+  alternatives under `:any-of`), optional per-subject defaults, and sparse
+  rows for what differs from the default — a graded class or a declared set
+  of acceptable classes for a page × type (one type or a set), element
+  presence rows. The allowed set is declared, never derived: the suite's
+  subject labels describe the environment, not the system's view of the
+  session, so the planner reads no scenario. `sl run --dry-run` prints the
+  derived matrix PLAN after the ordinary plan, leading with its bounds
+  (regions with no door, pages with a door that `:allowed` never mentions —
+  UNMEASURED, a warning, never a failure — pages whose only door is
+  parametric, subjects it cannot provision, web only, object level
+  untested, the declared `:circumstance` and its id — the same id whatever
+  order its pins are written in, keyword and string keys never alike, a
+  `nil` or `false` key refused), then the matrix, one
+  line per page (who is allowed, who is denied and how), then EVERY pair
+  for each page as a check — an ALLOWED check per allowed type (arrive,
+  expect the page recognized) and a DENIAL check per other type, one
+  record shape — plus the element rows, and a summary that counts allowed,
+  denial and element checks apart with the exception rows beside them;
+  `--edn` carries the same under `:matrix`. Two loads print the same plan,
+  in the file's order. A subjects or verb glossary that does not load is
+  itself the planning error, with its own message and file (exit 2, before
+  any check is read against it); so is a subjects glossary that loads with
+  no subject types (a `{:subject …}` key, a misnamed `subject.edn`), named
+  with the likely fix. Every slot that names a class takes the right kind
+  — a page slot a page class, a control slot an element class, and a class
+  with no `:web` signature neither — checked by one spec over the whole
+  file; a page `:cells` row whose page is under `:not-checked` or missing
+  from `:allowed` is an error at the row, and so is a control (an
+  `:allowed` control line or a control row) whose page is under
+  `:not-checked`; and `:timing :settle-ms` must leave room to arrive and
+  hold: at most `:deadline-ms` minus three `:interval-ms`. The file's lints are planning errors naming file and
+  the entry's own line, `"Login" :any` included (unknown page/element/subject/class, `:expect :allowed` anywhere
+  but the `:allowed` section, a type both allowed and denied on one page —
+  both lines named — duplicate rows, a missing or fail-open default, tied
+  signatures, the rulebook words `:allow`/`:grant`/`:permit`/`:policy` as
+  keys anywhere, a class named after one of the matrix's own answers —
+  `:allowed`, `:let-in`, `:present`, `:absent`, `:disabled` — or with no
+  namespace at all (a class is `:denied/redirect`, never `:redirect`, so
+  the record can name it), a condition beside `:any-of`,
+  which stands alone in its map, a class mixing page and element
+  conditions (in one map or across `:any-of`), `:cells` written as a list,
+  any key the file does not read, at any level (`:cell` for `:cells`
+  would have dropped every graded row; a row's `:interfce` would have
+  widened it to every instance), and a second form after the file's one
+  map; comments and `#_` after it are fine). A malformed shape anywhere —
+  a row that is not a map, an `:any-of` that is not a vector, keys of
+  mixed types — is the same kind of error at its line, never a crash. A subject's session is new glossary data, keyed by
+  interface instance or type: `:session {:web {:auth :none}}` (explicitly
+  anonymous), `{:auth {:macro "…"}}` or `{:auth {:fn my.ns/login}}` (a
+  recipe), `{:auth :costume}` (the profile the type `:wears` is already
+  logged in); `:wears` is a layer that says nothing about login by itself;
+  two keys that name one instance (a type and its instance's name) are a
+  load error.
+  In this release a type with `:auth :costume`, or with `:wears` beside any
+  login, is unprovisionable (the costume layer arrives in 0.5.9), and so is
+  a type that declares no session; each is a gap known before the run,
+  warned as soon as it is seen — at planning, on dry and live runs before
+  any browser opens, and under the summary and in the HTML report, counting
+  the checks it costs (`3 checks not run: :reviewer wears a costume
+  (:reviewer-jacket); the costume layer arrives in 0.5.9`) — while its JUnit
+  login case is `<skipped>` and the exit code does not move, even when it
+  has no proving page. Each is named on the bounds line `subjects
+  unprovisionable:` and counted by type in the summary, on the dry run and
+  the run alike, matching the checks marked `[subject unprovisionable]`;
+  the session key is where the type exists — an always-printed sessions table shows
+  every type × instance and how it logs in. An intent may declare its
+  `:landmark` (one of its own elements, or a set): a page is recognized by
+  address AND landmark, a page without one by address only, a weaker grade
+  the plan shows per door and that cannot prove a login; scenario steps do
+  not consult it. A landmark is looked for on the page, so an element with
+  no locator (one with only a `:shape`) is refused as one. For each type that logs in, the plan names its PROVING
+  pages — allowed, at landmark grade, where every anonymous type on the
+  instance is denied — and orders its checks as a bracket (a proving page
+  first, the denials and element checks, the remaining allowed pages, a
+  proving page last, revisited when there is only one); a type this
+  release can run with a login and no proving page is a planning error
+  naming the fix (S13 as amended at sl-5ns1). The dry run is the plan; a live run executes it
+  (the next entry).
+<!-- entry: sl-5ns1 -->
+- **Derived denials, stage 2 slice one: the matrix runs.** A live `sl run`
+  on a project with `expectations.edn` now executes the plan after the
+  scenarios — inside the last `setup.clj` group before its `:stop` (the
+  last by position, labels being optional), so the app is still up, or
+  after the one suite — in fresh browsers no scenario touched, in the
+  interface's own settings (headless only when the interface sets it) (a login recipe acting as a persona that wears a
+  costume would not be fresh: that type is unprovisionable, naming the
+  persona, and the dry run warns before any browser starts): one per user type, anonymous (`:auth :none`) or logged
+  in by the type's declared macro recipe (a recipe that cannot bind or does
+  not pass FAILS the run, exit 1, named with the recipe, the step and its
+  error; function and costume logins are reported unprovisionable until the
+  next slice). Each check opens its page (the interface's `:base-url`
+  joined to the door, so an app mounted under a path is opened at
+  `/app/admin`, and that same address is what every look judges: the
+  page's own address, a refusal page's, and both `:url-not` forms, whose
+  paths are app paths read under the base) and names the visit by the SETTLE
+  rule: the declared refusal kinds are tried first, in file order (the
+  order the author wrote them, even two on one line; never by name), with the
+  guard (while checking page P, "P is visible" never matches); a refusal
+  in place that shows with the page's own landmark (an error notice over
+  the content) is neither: once that holds a settle time the visit is
+  UNCLASSIFIED, "landmark and refusal: the page's landmark and refusal
+  :denied/inline were both showing", never a demonstrated denial; then "let
+  in" is the address plus the landmark; a visit is named when the same
+  answer holds at two looks one settle time apart (`:timing :settle-ms`, a
+  new key beside `:deadline-ms` and `:interval-ms` on every rung, default
+  500 ms; the deadline is the `should see` deadline), and a visit that
+  never settles or matches nothing declared is UNCLASSIFIED, reported in
+  one of two shapes ("matched nothing declared; the browser was at /error,
+  no declared landmark visible" / "never settled: Login at 0.2 s, Home at
+  0.9 s"). A visit named as a refusal whose page an earlier look saw let in
+  says what was seen, never how long: "the page's landmark was showing to
+  guest at 0.0 s; the refusal was first seen at 0.4 s", and `:flash
+  {:landmark-seen-at :refusal-first-seen-at}` on the check's `:seen`. It
+  is never a failure; and the bounds say that the matrix does not check
+  for flashes, so seeing none proves nothing. A look at a landmark or control that FAILS is unclassified at
+  once, never read as absent: `ambiguous: …` for two matches, `look
+  failed: …` for a reference the resolver cannot read, a driver answer
+  other than "no such element" (a Playwright look that timed out
+  included), a node stale at every look, or an address that cannot be
+  read even after the comparison's escaping (or has no path, such as
+  `about:blank`), never "the address left the page"; only the
+  driver's "no such element" and the resolver's own "not on the page" read
+  as absent, and a dead transport is unobserved. A control check first settles the page it is looked for on (its
+  own, or for a shared region the type's first proving page, else its first
+  allowed page — the plan now says `presence on Home`), says `not reached`
+  when the type is refused there, and looks for the control through one
+  settle time. Verdicts: match, ESCALATION, BROKEN ENTITLEMENT, CLASS
+  MISMATCH, UNCLASSIFIED (each a failure, exit 1), UNOBSERVED (the
+  transport died, exit 4); a logging-in type refused at its first or last
+  proving page has its MATCHING denials VACUOUS by name (a failing one
+  keeps its verdict with the caveat), and vacuous never moves the exit
+  code — no floor; a type with a login and no proving page is a planning
+  error, exit 2 before any browser opens, naming the page that would prove
+  it (S13 as amended). The console result prints on stderr after the ordinary
+  summary, bounds first, with a headline ratio of PAGE denials
+  ("page denials demonstrated: 4 of 4; 0 vacuous") and control checks
+  counted apart ("2 absent, not corroborated" — corroboration arrived with
+  controls in `:allowed`, the next entry). The skip filter and the EDN,
+  HTML and JUnit sections arrived two entries on (the result as data). New agent-doc topic
+  `denials` (the file, sessions, landmarks, the short and long signature
+  forms side by side, the guard, the three bins and unclassified, vacuous,
+  the result, the exit code).
+<!-- entry: sl-ilq3 -->
+- **Derived denials: controls as keys in `:allowed`.** Who is SHOWN a
+  control is declared like who is allowed on a page: `"Nav.newArticle"
+  #{:member}` beside the page lines, and `:default` gains an `:element`
+  class (`{:expect :denied/redirect :element :denied/absent}`; controls
+  without it are a load error naming the fix, and the element default must
+  be an element class — every `:web` alternative `{:element-absent true}`,
+  the same lint on a `:cells` element row; a control is ONE element, so a
+  `[*]` on its address — the element or a parent collection — is a load
+  error naming the segment). From each control line the
+  planner derives a SHOWN check per listed type (`:present`; never seen
+  within the verification deadline is a BROKEN ENTITLEMENT, exit 1) and a
+  refusal check for every other type (a `:cells` row naming that control
+  and type, else the element default — per-subject `:defaults` are page
+  answers and never reach a control); a type listed for a control whose
+  own page denies it is a planning error naming both lines (shared regions
+  exempt). Controls are looked for on the page S19 names, a session's
+  controls on one page in ONE visit, all looked for together on one clock
+  that starts when the page settled, each through its own window: a shown
+  check to the verification deadline, a refused control WATCHED for a
+  fixed quiet period, 5 s after the page settles, once per page visit
+  (`watched 5.0 s after settle`; one constant, `:quiet-ms` on the record's
+  `:timing`), which it must stay negative throughout (the
+  record's times run from the settle; `:cycle-ms` is the poll's longest
+  cycle, their resolution). At the last look the page's own recognition
+  (address and landmark, or address alone) is checked again; a page that
+  moved on (a delayed redirect) makes every check of that visit `page
+  lost: …`, unclassified, crediting neither denial nor escalation. Errata:
+  a re-render that keeps the address and landmark cannot be detected, and
+  a page with no landmark is checked by its address alone. An absence is a DEMONSTRATED control
+  denial only when CORROBORATED — some type's shown check for the same
+  control matched in the run, within the window the absence was looked
+  through; the rest read "k absent, not corroborated (no user was shown X)"
+  or name the lag ("looked until 0.5 s after the page settled; the control
+  appeared 1.4 s after it for member"), never a failure. The plan's matrix table gains a line per
+  control; the result's headline keeps page denials and control denials as
+  two ratios ("control denials demonstrated: 2 of 2 · … controls shown: 2
+  of 2"). The hand-written `:cells` element row stays valid for a control
+  `:allowed` does not list; it is never demonstrated. Conduit's two visitor
+  rows became two `:allowed` lines. Not here: `:element-disabled`, an
+  author-chosen page, anything that presses a control.
+<!-- entry: sl-beaw -->
+- **Derived denials, stage 2 slice three: the result as data.** The
+  matrix's result was a console block on stderr, printed after the run's
+  reports were already written — so a run could exit 1 on an escalation
+  while its EDN summary said 0 and its JUnit file was green. Now ONE
+  record is the result: the `:matrix` section of the run's data, holding
+  the setup group it ran inside, the bounds, the timing, every session and
+  how it logged in, every check (page or control, user type, instance,
+  what was expected and from which line, what was seen and when, the
+  verdict, and the vacuous / caveat / corroborated / not-reached marks),
+  the plan's counts and the run's. The matrix now executes inside the
+  report stage, before the scope's run-end, so the record rides the
+  summary every reporter sees: the `--edn` form of the scope the matrix
+  ran in carries it as `:matrix` and its `:run/exit-code` folds the
+  matrix in, with the scenarios' own `:run/scenario-exit-code` beside it;
+  the HTML report gains a "Derived denials" section (the bounds first,
+  then a grid of pages and a grid of controls, a row per page and a column
+  per user type, each cell the verdict in words and color, failing cells
+  showing what was seen; nothing interactive); the JUnit file gains a
+  `derived denials` suite — one test case per session and per check, named
+  with each subject type's namespace (`shop/admin` and `blog/admin` never
+  read alike, here, on the console and in the HTML grid), a
+  failing verdict a `<failure>` typed by the verdict with the console's
+  line as its message, a failed login a `<failure type="unprovisioned">`,
+  unobserved an `<error>`, vacuous / not reached / not corroborated
+  `<skipped>` with the reason, the bounds as suite properties, every
+  attribute and text cleaned of control characters so one message cannot
+  cost a parser the file; and the
+  console block is rendered from the same record, unchanged in words. The
+  dry run's `:matrix` CHANGES SHAPE: it is the same record with `:status
+  :planned` (the planner's working output — `:cells` with `:twin` and
+  `:session`, `:session-rows`, `:proving`, the mixed `:matrix` lines — is
+  gone from the stream; `:checks`, `:sessions`, `:pages` and `:controls`
+  replace them), so a consumer written against the live record reads the
+  plan unchanged. A new agent-doc topic `denials-record` documents every
+  key and every value the record may take, what each means, which
+  combinations occur and how the record grows; a spec and a test hold the
+  page to the code both ways. `sl run --skip-denials` (per run, never a
+  config key) runs the scenarios alone: no plan, no browser, and every
+  surface says `matrix skipped by filter` — the console line, the
+  `:skipped` record, a JUnit suite of one skipped case, one HTML sentence.
+  A throw inside a matrix session no longer costs the scenarios their
+  reports: that session is `ABORTED` naming the error, the check in
+  flight and the top of the stack (about eight frames, ShiftLefter's own
+  never trimmed away — a `shiftlefter.*` first frame is a framework bug to
+  file, not an environment to rerun) and, for a WebDriver session, the
+  port of its own ChromeDriver and whether that process was still running
+  (`:drivers` on the `:aborted` row), its matches do not count, the matrix
+  goes on, every file is written, and the run exits 4 (the measurement was
+  never made). A stopped run — Ctrl-C, `sl daemon abort`, an interrupt —
+  opens no further session and a running one stops before its next check,
+  each `ABORTED` naming where — an interrupt that lands inside a look too,
+  bare or inside the driver's own call, never a failed look; a login the
+  stop cut short is aborted, not a failed login; and a second Ctrl-C during the matrix ends the run as it
+  does during scenarios. The three live cases assert on the record, not on
+  sentences.
+<!-- entry: sl-c809 -->
+- **Derived denials, stage 2 slice four: a dead application, the scope
+  line, the human page, the claims.** Declare who may reach each page and
+  control you want to test. ShiftLefter derives every denial and checks
+  each one in a real browser, as each kind of user. A denial counts only
+  when the same browser was shown to be logged in. Demonstrated on a
+  pre-existing application we did not write (Conduit): 4 page denials and 2
+  control denials, and a deliberately removed route guard was caught. Page
+  and control level. It shows what the page offers each user, not what the
+  server would do if asked. It does not yet test whether one user can
+  reach another user's data, and it does not test the API. — That scope line is
+  now the last bounds line on every surface (console, the `:matrix`
+  record's new `:bounds :scope`, the HTML section, the JUnit property
+  `denials.bounds.scope`), one definition the tests pin all four to. A
+  DEAD application is `UNOBSERVED`, never a verdict: a navigation the
+  browser itself reports as refused (`net::ERR_CONNECTION_REFUSED` and its
+  kin — ChromeDriver's W3C answer and Playwright's `goto` throw, one closed
+  set) is classified exactly as the navigation step classifies it, so
+  every check reads `UNOBSERVED`, the headline counts them apart (`0 of 4;
+  0 vacuous; 4 unobserved`), the JUnit cases are `<error>`, exit 4 — zero
+  findings; a page the application served (a 404, a blank shell) is an
+  answer and stays as before. A login the application never answered
+  reads the same (`UNOBSERVED (the app never answered the login …)`, the
+  row's `:class :observation`, `<error>`, exit 4), and so does a login
+  whose browser could not even be started — the driver missing or the
+  wrong version (`UNOBSERVED (the browser could not be started …)`,
+  counted among the logins unobserved, exit 4); a wrong password is
+  unchanged. New human page `docs/derived-denials.md` — what you declare,
+  what is derived, how to read each surface, the exit codes, the skip
+  flag, and what the result does and does not show, in the ruling's own
+  words; a guard test holds that page, the two agent topics, these notes
+  and the Conduit record to the claim sentences, present and absent.
+<!-- entry: sl-tf6n -->
+- **Derived denials, stage 2 slice two: the disabled control, pages
+  declared not checked, function logins, and a report that names what it
+  did not measure.** A control the application renders but grays out is a
+  refusal of its own kind: a class whose signature is `{:element-disabled
+  true}` — rendered, and the browser reports it not enabled — named on a
+  row (`{:element "Members.invite" :subject :user :expect
+  :denied/disabled}`); "absent or disabled" is a set of the two classes.
+  Each look at a control is now `present`, `disabled` or nothing; an
+  enabled look wins at once, else the last look's state at the window's
+  end decides. A refusal class accepts the answer its signature names, the
+  other answer is a class mismatch (refused the wrong way), `present` is
+  an escalation whatever the class. A shown control seen disabled is a
+  match reported `shown, disabled` — a Save button on an empty form is
+  disabled for everyone, and the matrix never presses anything, so it
+  cannot tell "disabled by state" from "wrongly refused". A disabled
+  refusal is demonstrated only when some allowed user saw the same control
+  enabled in the run; otherwise `VACUOUS (no allowed user saw it
+  enabled)`, never a failure. Measured on both browser backends: the
+  native disabled state reads the same; an `aria-disabled` control reads
+  enabled on WebDriver and disabled on Playwright — by design, each
+  backend keeping its own framework's meaning of "enabled" (the errata is
+  sl-d5c4; a live test pins the difference), so declare
+  `:element-disabled` only for controls the application disables natively.
+  `:not-checked {"Confirm" "needs a draft; no cold door"}`
+  names a page no check is planned for, the reason in source: no warning,
+  and every surface lists it among the bounds (`pages declared not checked
+  (reason in source)`); a page under both `:allowed` and `:not-checked` is
+  a load error. A login may now be a project FUNCTION (`:auth {:fn
+  setup/token-login}`): called once with the fresh browser, the type, the
+  instance and the base URL; it fails only by throwing (an interrupt
+  mid-login stops the run, never a failed login), and the proving page is
+  the proof, as for a macro. A user type that wears a saved
+  browser profile on an interface whose adapter cannot attach one is a
+  planning error, exit 2, naming the interface and the cause (since
+  sl-3j7c both browser backends wear costumes, so it is an adapter with
+  no browser, such as `:sms-mock`). Every denial at a page nobody is allowed
+  on (`#{}`) carries the label `only the refusal was seen: no user type is
+  let in here` — an empty set is a claim about an address. A session lost
+  during the run says where: `member: session lost during the run —
+  somewhere after Editor [proved] and before Settings [failed]; checked
+  since: Admin, Reports, Nav.admin` — what an application that logs the
+  user out on a refusal would have spoiled. The two report fixes from the
+  acceptance: the last console line was labeled `failures:` on a run
+  where nothing failed; it is now three lines labeled for what they list
+  — `failed:`, `not measured:`, `settle:` — and the headline's
+  denominators are the plan's counts, the same on every run, with the
+  checks whose session never ran named beside them (`0 of 4; 0 vacuous; 2
+  unobserved; 2 not run`), `allowed` and `controls shown` included
+  (`allowed: 4 of 7 let in; 3 not run`). The record gains `:disabled` as an answer, `:fn`
+  as a login kind, `:not-checked` in the bounds, `:nobody-let-in` and the
+  vacuity reason `:nobody-saw-it-enabled` on checks, `:not-run` under all four
+  ratios, and the bracket on a lost session's `:vacuous-by` entry; the
+  console, the HTML grid, the JUnit suite, the `denials-record` topic and
+  `docs/derived-denials.md` all carry them. The HTML grid draws every
+  check the console and JUnit do: a hand-written control row has a grid
+  row, a session's closing revisit has its own cell (a session lost at its
+  last proving page is red there), a matching refusal's flash is shown,
+  and a browser that could not start says so. Costume logins and the costume
+  layer moved to 0.5.9 (sl-tewr).
+<!-- entry: sl-d5c4 -->
+- **Errata: where the two browser backends answer differently, by
+  design.** A new section of `docs/INSTALL-TIERS.md`, after the table of
+  what each backend offers, for the places where both answer the same
+  question and the answers differ — and stay different, each backend
+  keeping its own framework's meaning. Two entries. "Enabled" on an
+  `aria-disabled` control: WebDriver reads the native HTML state only
+  (the state that blocks interaction), Playwright also counts
+  `aria-disabled` (the state that tells assistive technology the control is
+  disabled while it still takes clicks) — so `should see X disabled`,
+  `should see X enabled` and the derived-denials signature
+  `:element-disabled` answer differently on such a control; the measured
+  table, the versions it was measured on, and the three ways out (change
+  the application, write a custom step, test on one backend). Switching
+  into an iframe found as a nested collection member: WebDriver refuses by
+  name (the message quoted verbatim), Playwright switches. Each entry names
+  the live test that pins the difference; a guard test holds the entries
+  and the pins to each other, so a new by-design difference pinned in the
+  live tests without an entry fails the build. The two frames carry the
+  note in the generated builtins reference; the derived-denials page and
+  topic point at the section.
+<!-- entry: sl-owyb -->
+- **Example 09: derived denials, built to be broken.** The three-role
+  access site and the project that declares it move from the test tree to
+  `examples/09-derived-denials`: `sl run` from its directory starts the
+  bundled site, runs two scenarios and the matrix, and exits 0. Its README
+  has a "Break it on purpose" table — one edit per answer the matrix can
+  give (escalation, broken entitlement, class mismatch, both unclassified
+  shapes, a wrong locator, a failed login, a session lost mid-run, a dead
+  application, the control the two backends read differently, a login by
+  function, the skipped matrix) and every planning error (no proving page,
+  a control on a page its user is refused, a broken file, a costume on
+  Playwright), with the exit code and what the record names. A live suite
+  on both backends runs exactly those cases from copies of the example,
+  every assertion on the record or the `--edn` summary; a unit test holds
+  the README's table to the suite's case list both ways. The `examples`
+  agent-doc topic gains the expectations file verbatim.
+<!-- entry: sl-xiur -->
+- **A readiness helper that dials every address of a hostname.** The JVM
+  resolves `localhost` to a list (`127.0.0.1`, then `::1`) and connects to
+  the first address only, while dev servers often bind one family alone
+  (`ng serve` binds `[::1]`), so a `setup.clj` probe written the natural
+  way reported a frontend down that the browser reached fine (the Conduit
+  baseline's F8, forty hand-written lines of fallback). The new optional
+  helper `shiftlefter.readiness/wait-for` takes a URL or host and port,
+  tries each resolved address in turn until one answers or a deadline
+  passes — never dialing or pausing past it, so a late answer is not
+  taken (the first pass always runs, however short the deadline) — and returns the answering address beside your URL, unchanged
+  (its TLS name, Host header and origin are the ones you wrote), or throws
+  a setup error naming every address tried and the refusal each gave. A
+  host with an underscore (a docker-compose service name) is read; a URL
+  with no scheme (`localhost:4200`) is refused with "add http://". Nothing
+  calls it by default. `sl doctor` gained a `:base-url-families` probe that
+  says which family a configured `:base-url` answers on and warns on the
+  mixed case; it dials a loopback host only, never a remote one.
+
+<!-- entry: sl-9qli -->
+- **`:identity-drift :error` fails the step.** The declared-identity read
+  (an intent element's `:role`/`:name` against the browser's computed role
+  and accessible name, on every resolution, both backends) shipped at
+  `:warn` with `:error` rejected at load until its meaning was decided. It
+  is decided: a drift or a missing value is an assertion failure of the
+  step — the control found is not the control declared — so the op never
+  runs on it, the scenario is `:failed`, the run continues, exit 1. The
+  read first polls within the step's own deadline (a label mid-render may
+  settle; the verify default is 3000 ms), then the step fails with the
+  finding as its error, message the same line the lint prints. An
+  unverified read — stale, detached, a driver error after the reader's own
+  retry — polls the same way at `:error` and then fails the step before the
+  op runs, as unobserved: the read was never made, so the scenario reads
+  ERROR and the run exits 4; a read that becomes possible inside the
+  deadline passes. An element not there yet keeps the op's own error, and
+  at `:warn` an unverified read never changes the step. The finding still rides the step for the inline line and the
+  run-level tally, so nothing in the reports changed shape. The `:all`
+  umbrella now reaches this kind like every kind but `:unknown-interface`:
+  `:all :error` fails on drift, `:all :off` silences it, a named key wins.
+
+<!-- entry: sl-pc58 -->
+- **`--step-delay` paces a run for a person watching.** `sl run
+  --step-delay 800ms` (config `[:runner :step-delay-ms 800]`; the flag wins,
+  and `0ms` turns a configured pace off) ends every step that ran with the
+  pause: passed, failed or pending, and each step inside a macro. It comes
+  after the step's time is taken and after capture, never before the step,
+  so step durations leave it out. Scenario and run times are wall clocks
+  that hold it, so a paced run says so: `:run/step-delay-ms` in the EDN
+  record, `paced 800 ms/step` in the HTML header, a `paced:` console line,
+  and a JUnit property. The flag needs its unit (`ms` or `s`); a bare `800`
+  is refused. Headless runs pause too. Not paced: the derived-denials
+  matrix, hooks and dry runs. An abort or Ctrl-C during a pause stops the
+  run as it would between two steps. docs/lifecycle.md § Pacing a demo run.
+
+<!-- entry: sl-mgmw -->
+- **`-n` is the short flag for `--dry-run`.** The make/rsync/git "show what
+  would happen, do nothing" letter, for the human who types the plan check
+  all day; the long form stays everywhere the product writes it (docs,
+  hints, `sl orient`), because a cold reader guesses `--dry-run` and not a
+  letter. There is no `sl dry` verb.
+
+<!-- entry: sl-w4eq -->
+- **Nested intent addresses: two levels is the promise.** An indexed
+  instance that is itself a collection root, then an index and an element
+  inside it — `UserManagement.accounts[-1].logins[-1].ip`,
+  `accounts[1].logins[*]` — is a stated, asserted contract on both browser
+  backends: negative indexes and post-index elements at either level, one
+  `[*]` per address. Deeper addresses resolve by the same walk, uncapped and
+  unwarned, but are incidental: unpromised, unblocked, unasserted. The
+  resolver did not change; the promise was verified live and pinned in the
+  unit suite, the locator playground's self-check, and AGENT.md's examples
+  topic.
+
+<!-- entry: sl-cjpk -->
+- **`fills` replaces; `types … into` appends.** `fills O with 'text'` now
+  means the same thing on both browser backends: whatever the field held is
+  gone and it holds the text. Playwright already did this; the WebDriver
+  backend used to send keys into the existing value, so a prefilled form
+  got the text appended (the Conduit baseline's F15). WebDriver now clears,
+  checks, and sends keys, with the select-all-and-Backspace fallback for a
+  controlled input that puts its value back after a bare clear. The old
+  behavior is honestly named: the new verb `types 'text' into O` appends
+  with one key event per character on both backends, for typeahead,
+  autocomplete and masked inputs. Key-event fidelity still differs by
+  backend (Playwright's `fill` fires one input event; WebDriver fires a key
+  pair per character), and the builtins say so. `clears`, `presses` and
+  `selects` are unchanged. Pinned by a prefilled-field fixture page and a
+  live pair on both backends.
+
+<!-- entry: sl-37b2 -->
+- **Declared identity: `:role` and `:name` beside the binding, read live.**
+  An intent element can now say what it is as well as how it is found —
+  `:role "button"`, `:name "Place order"`, either key alone or both. On
+  every resolution of a declared element, on both browser backends, the
+  framework reads the browser's own computed role and accessible name
+  (the W3C endpoints under WebDriver, Playwright's role engine under
+  Playwright; never a script of ours; a reference matching two elements
+  is reported as ambiguity on both, never the first one's identity)
+  before the step acts, with no
+  caching, and compares it exactly after whitespace normalization. A
+  mismatch, or a declared key whose live value is absent, is a warn-level
+  finding: one stderr line per element per run with the occurrence count,
+  an `:identity-lints` entry under the EDN summary's `:diagnostics`, and the
+  finding on the step in the HTML report; the step's status never changes.
+  Checked on every resolution; when a read cannot complete the occurrence is
+  reported as unverified, never assumed. Governed by the new
+  `:identity-drift` enforcement kind, `:warn` by default and `:off` the one
+  switch (`:error` is rejected at load until sl-9qli defines it). An
+  undeclared element takes exactly the path it took before: no read, no
+  extra driver command. This makes the sentence
+  [Choosing web locators](docs/LOCATORS.md) has carried since June true.
+
+<!-- entry: sl-xh38 -->
+- **Playwright attaches to a running browser or Electron app.** Set
+  `:cdp-endpoint "http://127.0.0.1:9333"` in a Playwright interface's
+  `:config` and the run connects to a Chromium, or a desktop app built on
+  Electron, that is already running with `--remote-debugging-port`, instead
+  of launching a browser. Each scenario connects and disconnects; the app
+  stays up, so a scenario may begin with a click and resetting state
+  between scenarios is the suite's job. `setup.clj` is where the app
+  starts and stops. One user per endpoint: a second subject on the
+  interface in one scenario is refused, and scenarios on it run one at a
+  time whatever `--max-parallel` says (the notice line counts them under
+  `cdp-attach`, a new segment in that line). `:headless` and the
+  `:adapter-opts` launch keys are a planning error beside it, as is a
+  costume declared on such an interface. Playwright only: on a WebDriver
+  interface the key is a planning error that says so. The app keeps its
+  own color scheme, where a browser the run launches, and a costume, get
+  Playwright's light default; at each connect a dark app still turns light
+  for about 35 ms (measured), because Playwright applies its default before
+  it can be taken off. With one window open the steps run on it; an app
+  with several is the next entry. See docs/AGENT.md, "Attaching to a
+  running app".
+<!-- no-entry: sl-h1qit (folded into the sl-xh38 entry: an attached app was turned light while connected; found and fixed before any release carried sl-xh38) -->
+
+<!-- entry: sl-9cjbd -->
+- **Switch to a window by its address.** Two new steps on Playwright:
+  `:alice switches to the window whose address contains '/panel'` and
+  `:alice switches to the window whose address matches /#\/(settings|login)?$/`.
+  The step waits, up to the verify deadline, for exactly one open window
+  to fit; if none fits by then, or several still do, it fails and lists
+  every open window's address. The choice is remembered by its rule: when
+  the app closes that window and makes it again (signing out and back
+  in), the next step finds the new one with no second switch step. This
+  is for Electron apps, whose windows share a title and change order, and
+  for the web's sign-in popups and new tabs. An attached app
+  (`:cdp-endpoint`) now refuses to guess: with several windows open and
+  none chosen, every step fails at once with the open addresses and the
+  step to write, instead of running on whichever window came first. The
+  WebDriver backend refuses the two steps by name (`switching to a window
+  by its address is Playwright-only`): reading another window's address
+  there means visiting it, which moves focus and dismisses an open alert.
+  See docs/AGENT.md, "An app with several windows".
+
+<!-- entry: sl-7wye6 -->
+- **Macro calls work in Scenario Outlines.** A macro call (`When
+  :user/alice logs in +`) in an outline's steps, or in a Background that
+  runs before an outline, was a planning error
+  (`:macro/scenario-outline-not-supported`, exit 2). It now expands and
+  runs in every row, and the reports name each row as before. A row value
+  may be part of the call: `When :user/alice tops up by <n> +` looks up
+  one macro per value of `n`, and a row whose value names no macro is
+  `:macro/undefined` for that row. A row value does not reach the macro's
+  own steps; macros still take no data. A call with a DocString or a
+  DataTable is still refused.
+
+## Fixes
+
+<!-- entry: sl-hlvv -->
+- **Playwright: a step beside an open alert no longer hangs.** While a
+  JavaScript dialog is open the page is frozen, and the Playwright calls
+  that take no timeout (an element count, a title read) never returned:
+  the run hung instead of failing. Now, as on WebDriver by
+  Chrome's default, any step except the alert steps that finds an alert
+  open on its window dismisses it and fails `unexpected alert open`,
+  naming the alert's text, whether the alert opened before the step or
+  while it was reading. So an app that raises a dialog the scenario did
+  not expect now fails the step where it used to pass silently or hang.
+  `should see an alert`, `accepts the alert` and `dismisses the alert` are
+  unchanged, and an alert opened by a click is still there for them. And a
+  page that asks before it is left (a `beforeunload` handler) is now left
+  on Playwright, as ChromeDriver leaves it: before, the navigation waited
+  out Playwright's 30 s timeout and the scenario stayed on the old page.
+
+<!-- entry: sl-scrc -->
+- **WebDriver: after a page inside a frame navigates the whole page, the
+  next step reads the new page.** After `switches to frame …`, a link with
+  `target="_top"`, a form submit or a script setting `top.location` from
+  inside the frame left the WebDriver backend looking in the old frame:
+  ChromeDriver answers every element lookup there with nothing, so
+  `should see` timed out on the new page and `should not see` passed
+  without looking at it. The address and title already showed the new
+  page. A lookup that finds nothing inside a frame now checks once whether
+  the browser has left the frame, and if it has, looks again on the new
+  page, as the Playwright backend does. A lookup that finds something
+  costs nothing extra; outside a frame nothing changes.
+
+<!-- entry: sl-xcrv -->
+- **An intent root, or a `:cardinality :one` collection, that matches
+  several elements fails; it never takes the first.** An intent whose
+  `:root` matched two elements scoped every lookup to the first one. On a
+  page with a header mini-cart and the cart itself, both `.cart`,
+  `should see Cart.total with text '$10'` read the mini-cart and passed,
+  and `should see 3 Cart.item elements` counted the mini-cart's items only.
+  A collection declared `:cardinality :one` that matched two did the same
+  with no index. Both now fail at once, `:intent/ambiguous-root` and
+  `:intent/ambiguous-collection`. The message names the count and the ways
+  out. Different things that share a selector become different intents,
+  each with a root that matches only it: a tighter selector, or one
+  anchored inside a parent, with XPath as the last resort. Instances of the
+  same thing become a collection of a parent intent, indexed:
+  `Page.cart[2].total`. **A run that passed on the first match may now
+  error.** The derived-denials matrix reads either case as ambiguous, not
+  absent. `docs/LOCATORS.md` § One root, one instance has the example.
+
+<!-- entry: sl-900i -->
+- **An interrupted step stops its scenario; it is never a failed step.** A
+  step body interrupted mid-call (a stopping run's interrupt, the crash
+  bound's) was a FAILED step with the thread's interrupt flag cleared, so
+  the scenario read as an application failure, exit 1, and the thread
+  went on as if nobody had asked it to stop. It is now the same stop a run
+  abort makes at a step boundary: the interrupted step and the rest are
+  skipped, the scenario is held as interrupted with no verdict, its Afters
+  and capability cleanup run, the flag is set again after them, and the
+  run exits 4 — the scenario was not measured. An interrupt is recognized
+  bare or wrapped in another error (a driver call whose connection the
+  interrupt closed); the browser boundary of both backends hands it on
+  untouched instead of composing it into a driver failure.
+
+<!-- entry: sl-vjit -->
+- **`selects X from Y` makes X the selection on the WebDriver backend too.**
+  On a select that allows several choices, the WebDriver backend clicked the
+  option, which toggles it: selecting B, then A, then B left only A selected,
+  and the step passed having deselected what it named. It now clears the
+  selection first and selects X, as the Playwright backend does. Selecting a
+  disabled option (or one in a disabled group or select) now fails at once on
+  both backends; it passed on WebDriver with nothing selected, and Playwright
+  waited out its timeout.
+
+<!-- entry: sl-gcuz -->
+- **A Playwright browser that goes away mid-step is "couldn't observe", not a
+  failure.** When the Playwright backend lost its browser, or the driver
+  process that talks to it, during a step or a derived-denials check, the
+  result was counted as a failure, where the same loss on WebDriver was
+  unobserved (exit 4). Both backends now read it the same way, and a
+  Playwright navigation that times out reads as "SUT silent", as WebDriver's
+  does.
+
+<!-- no-entry: sl-rowy (folded into the sl-gcuz entry: a Playwright driver process killed mid-look was still a failed look; found live in sl-qozj before any release carried sl-gcuz) -->
+
+<!-- no-entry: sl-qozj (live checks only, no code changed; its findings shipped or ship under sl-rowy and sl-scrc) -->
+
+<!-- entry: sl-foms -->
+- **An aborted run's JUnit file says so.** A run stopped with Ctrl-C or
+  `sl daemon abort` exits 4, but its JUnit file showed no failure and no error.
+  It now carries one error, "run aborted: …", wherever the abort landed,
+  including between setup groups.
+
+<!-- entry: sl-lyxx -->
+- **`should see 0 X elements` passes when X's container is not on the page.**
+  When X's region was absent (its root not rendered, an index past the
+  instances, an empty collection), counting X failed, while `should not see X` passed on the same page. A count of an
+  absent container is now zero, for `waits for 0 X` too. A reference that
+  cannot be read (two matches, a zero index) still fails at once.
+
+<!-- entry: sl-ktzu -->
+- **The HTML report no longer loses the verdict to unusual step data.** A
+  keyword or symbol in a step's error data that printed `</` or `<!--` made
+  the report writer throw: the run exited 3, no report was written and the
+  real verdict was lost. It is now written as text. A `NaN` or infinite
+  number in the data no longer leaves the page blank, and a page that cannot
+  be drawn shows an error instead of nothing.
+
+<!-- entry: sl-ft8d -->
+- **On Playwright, `should be on` no longer passes on a browser that is
+  gone.** The page address came from a field the Playwright client keeps
+  locally, so with the driver process or its pipe gone the last address came
+  back and `should be on X` passed. The address read now makes a round trip
+  to the browser first, never into the page, so it cannot hang beside an
+  open dialog. A browser that cannot be reached reads UNOBSERVED (exit 4),
+  as every other read does.
+
+<!-- entry: sl-ylf1 -->
+- **A report that cannot be written is caught before the run starts.** A
+  `--junit-xml` or `--html` path under a regular file, or inside a folder the
+  run cannot write to, let every scenario pass and then ended the run with
+  exit 3 and the JVM's `Not a directory`, naming neither the path nor the
+  report. It is now a planning error, exit 2, before any setup `:start` runs,
+  and `--dry-run` reports it too. The message names the report, the flag or
+  config key it came from, the path and why.
+
+<!-- entry: sl-azgh -->
+- **A regex escape in a capture pattern stays regex.** In a capture pattern,
+  `\p{L}`, `\p{Alpha}` and `\x{41}` were read as the binding tokens `{L}`,
+  `{Alpha}` and `{41}`, giving a planning error with a mangled pattern or
+  "Unresolved binding token {L}" at run time. A binding token is now `{name}`
+  or `{name.path}` whose brace is not part of a regex escape (`\p` `\P` `\x`
+  `\N` `\b`), not an escaped brace and not inside `\Q…\E`. Everything else
+  reaches the regex as written.
+
+<!-- entry: sl-w2d5 -->
+- **The JUnit file stays parseable whatever text a page puts in a message.**
+  Only some control characters were cleaned out, so a name or message holding
+  U+FFFE or U+FFFF made the whole file unreadable to a CI parser. Every
+  character XML 1.0 does not allow is now replaced with U+FFFD, so the reader
+  can see something was there.
+
+<!-- entry: sl-192q -->
+- **A worn costume never runs a change twice.** When a step on a costume's
+  browser failed, the costume treated almost any WebDriver error as a lost
+  connection: it attached again and ran the step a second time. An ordinary
+  answer such as `element click intercepted`, `element not interactable`,
+  `unexpected alert open`, a closed tab or a page-load timeout repeated the
+  click, the fill or the navigation, and after a closed tab the repeat landed
+  on whichever tab the new session picked, in a browser that also holds your
+  own tabs. Now only a dead connection (the session gone, or ChromeDriver or
+  the browser unreachable) attaches again. A step that only looks retries
+  once. A step that changes something fails instead, saying the connection
+  dropped during it and it was not retried, and the run counts it as
+  unobserved (exit 4), not as your app failing. Every other error is passed
+  through as the answer it is.
+
+<!-- entry: sl-8j8g -->
+- **A run that wears a costume no longer leaves its ChromeDriver running.**
+  Nothing released a worn costume's driver at the end of a run, so every cold
+  run that wore a costume on WebDriver left a ChromeDriver behind after it
+  exited, still attached to the logged-in Chrome; under the daemon the
+  attachment stayed until the daemon stopped. Now the end of every run ends
+  each costume's session and stops its driver, together with the run's hold
+  on the costume. The costume's Chrome stays open and logged in.
+
+<!-- entry: sl-bznf -->
+- **A browser that fails while it is being set up is closed.** When anything
+  went wrong after the WebDriver backend had started a browser (a bad
+  `:page-load-timeout-ms`, for one), the scenario failed and left ChromeDriver,
+  Chrome and a profile folder behind, once per scenario. The same happened
+  when an adapter's `:impl-key` did not match what its factory returned. Both
+  now close what was started before reporting the failure.
+
+<!-- entry: sl-1lmg -->
+- **A Playwright launch that fails partway stops its driver.** When the
+  Playwright backend failed after starting its driver process, the process
+  was left running. It is now closed, with any browser it started, before the
+  error is reported.
+
+<!-- entry: sl-a8j1 -->
+- **`sl costume destroy "" --force` no longer deletes every costume.** A
+  costume is the folder named for it in the wardrobe, and no command
+  checked the name: an empty name was the wardrobe itself, so destroying
+  it with `--force` deleted every costume's saved logins, and `..`
+  deleted the wardrobe and then failed. A name like `a/b` was stored as
+  `b`. Every `sl costume` command, the REPL functions, a subject's `:wears`
+  and a `:costumes` key now hold a name to one rule (letters, digits,
+  `.`, `_` and `-`, starting with a letter or a digit; the rule
+  `--take-costume` used admitted `.` and `..`) and refuse anything else
+  before touching a file. A delete also refuses any folder that is not
+  directly inside the wardrobe, a link included. `sl costume list` shows
+  only folders a command can name and counts the rest.
+
+<!-- entry: sl-u4nl -->
+- **`should be on` reads an address with a raw `|` in its query.** A
+  browser reports its address in the form the URL standard gives it, and
+  that leaves a few characters raw (`|`, `{`, `}`, `^`, `` ` `` or `\` in
+  the query or fragment, `[`, `]`, `|`, `^` or `\` in the path, a `%` that
+  starts no escape). The comparison refused such an address as unparseable, so
+  `should be on Feed` failed on a browser sitting on `/feed?q=a|b`, and so
+  did `should be on exactly` with the same address on both sides. Those
+  characters are now percent-encoded for the comparison only, on both
+  sides; nothing else is normalized and nothing is decoded, so `/a|b` and
+  `/a%7Cb` compare equal and `%41` is still not `A`. `opens the browser to`
+  replays such an address: a whole one is sent as written, and a relative
+  one (a captured path, `'/search?q=a|b'`) resolves against `:base-url`
+  with those characters escaped. An address with no
+  path, such as `about:blank`, is no longer on the root region. The
+  strings Chrome reports are pinned live on both backends.
+
+<!-- entry: sl-urgg -->
+- **`selects X from Y` picks the same option on both backends.** The
+  WebDriver backend took the first option whose text CONTAINED X — with
+  "Dark Red" before "Red", `selects 'Red'` chose "Dark Red" — and could not
+  select by value, where Playwright selects the option whose value or label
+  EQUALS X. WebDriver now matches exactly too: the option's label (its
+  `label` attribute, else its text with whitespace collapsed) or its value,
+  the first in document order when two match; a name that is only part of
+  an option's text selects nothing and fails. Pinned live on both backends.
+
+<!-- entry: sl-b2fz -->
+- **`should not see` no longer passes when the look itself failed.** On
+  the WebDriver backend `visible?` answered `false` for almost any
+  failure — a dead connection to the driver, a session the driver no
+  longer knows, an invalid locator — so `should not see X` passed on a
+  browser that never looked. It now answers `false` only for absence (the
+  driver's "no such element", or a query whose match left the page between
+  the find and the read) and raises everything else: `should not see`
+  ends in an error, `should see` and `waits for` fail with the transport's
+  own error instead of "not visible", and when the driver never answered,
+  all three are unobserved (exit 4); a costume browser now reconnects on a
+  dead session for this read as it does for the others. Playwright
+  already raised.
+<!-- entry: sl-zg4q -->
+- **`should not see X[0]` no longer passes.** Intent indices are 1-based,
+  and `[0]` (or `[-0]`) names no member, but `should not see Feed.post[0]`
+  passed with posts on the page: the look read the invalid index as
+  absence, and the dry run accepted it. A zero index is now refused when
+  the run is planned (exit 2, the dry run included), on any step's element
+  and on a drag's target, whatever `:unknown-object` is set to; a zero
+  index that reaches a look anyway is an error, never absence.
+<!-- entry: sl-jmks -->
+- **A step that needs one element and finds two now says so, on both
+  backends.** A plain element (or a raw `{:css …}` locator) whose locator
+  matched two things behaved differently by backend: WebDriver silently
+  acted on the first — W3C Find Element is the first result of Find
+  Elements — and Playwright threw its raw strict-mode violation. Now every
+  single-element step (clicks, fills, `should see X`, every `with text` /
+  `value` / `attribute` / `enabled` / `matching` read, `should not see X`,
+  frame switches) fails with `:intent/ambiguous-element`, naming the
+  reference and the element in the same words as a collection without an
+  index (`Login.submit: element 'submit' matched 2 elements but no index
+  was given — add [n]`), at once and never retried. The WebDriver adapter
+  asks Find Elements and refuses two (no extra round trip); Playwright's
+  strict error is translated into the same one. A drag names the end that
+  matched two (`drags Board.card to Board.lane` with three lanes names
+  `Board.lane`, on either backend). Zero matches stays
+  not-found under the existing retry; the count step and `[*]` still count
+  every match. In the derived denials matrix a landmark or control whose
+  locator matches two is an unclassified cell with the reason named
+  (`ambiguous: …`) — a counted failure, never read as absent (which could
+  have read a denial or an escalation off a binding naming two things).
+
+<!-- entry: sl-zpau -->
+- **Playwright: switching windows and frames really switches.** The
+  Playwright adapter's `switches to the next window` only brought the next
+  tab to the front, and `switches to frame …` only noted the frame — every
+  later step kept talking to the first page, so a popup or a form inside an
+  iframe could not be read on that backend. The adapter now holds the
+  current page and the current frame and routes every call through them:
+  page-level calls (address, title, navigation, keyboard, screenshot) go to
+  the current window; element lookups go through the current frame, or the
+  page when none; a frame switch made inside a frame goes one level deeper,
+  as WebDriver's does; a window switch resets the frame, and so does a
+  top-level navigation, as WebDriver's does — a payment frame whose submit
+  navigates the whole page leaves the next step reading the new page, a
+  navigation inside the frame stays in it, and a frame removed by script
+  fails every lookup loudly (`:browser/frame-detached`, WebDriver's no such
+  frame). A closed current
+  window fails every step loudly on both backends (the way out named:
+  switch to another window), and `switches to the next window` is the
+  recovery — it goes to the first window on both. A window the page opens
+  from a timer is listed (the sl-fgh0 pump before the page list); alerts
+  are listened for once per browser context, so a second window's alert is
+  seen. The browser protocol gains `list-windows` (opaque handles in
+  creation order, address and title only on request) and
+  `switch-to-window!`, and next-window is built on them on both backends —
+  on WebDriver the adapter reconstructs creation order from ChromeDriver's
+  newest-first report (INSTALL-TIERS § Errata, sl-zpau), so "next" lands on
+  the same window on both.
+  Live suite: three windows and their order, a timer-opened window, a
+  nested frame, the closed-window recovery, on both backends. Fixture
+  pages `:timers` (popups) and `:frames` (nested).
+
+<!-- entry: sl-fgh0 -->
+- **Playwright: an alert raised from a timer is seen.** The Playwright
+  adapter keeps the page's last dialog in an atom its `onDialog` listener
+  fills, and the Java client runs listeners only inside a call that reaches
+  the driver — so an alert the page raised after the click returned
+  (`setTimeout(() => alert(…))`) was invisible to `should see an alert`
+  however long it polled, until some other step made a round trip. Each
+  dialog read now pumps the driver's pending events first. The pump itself
+  is a context cookie read, never a read that evaluates in the page: a
+  page with an open dialog is frozen until the dialog is handled. The
+  address read and the console drain pump the same way, and the live suite
+  holds the case (`should be on` beside an open alert answers inside the
+  ordinary poll budget on both backends). On the way, the two
+  alert assertions read "no alert" the same on both backends now (WebDriver
+  throws, Playwright answers nil): the bare `should see an alert` no longer
+  passes vacuously on Playwright, and `should see an alert with …` no
+  longer fails fast on WebDriver instead of polling for an alert the page
+  raises a moment later.
+
+<!-- entry: sl-rl57 -->
+- **Playwright: the page address read right after a single-page click was
+  stale.** The Playwright adapter's `get-url` answered from the Java
+  client's cached frame address, and the client delivers the driver's
+  events only inside a call that reaches the driver — so an address the
+  page moved itself (`history.pushState` after a click) stayed invisible to
+  `should be on` and to the new page-address capture until some other step
+  made a driver call; a bare `should be on` issued straight after the click
+  spun on the address being left until its deadline. `get-url` now makes
+  the same cheap round trip the console drain already makes before it
+  reads. WebDriver asks the browser on every read and was never affected.
+  Found by the sl-rl57 live pair; the live suite now holds the case on both
+  backends.
+
+<!-- entry: sl-vkrq -->
+- **A runner crash no longer abandons the scenarios it was running.** When
+  ShiftLefter's own code threw mid-run, the process exited 3 within
+  milliseconds: a scenario in flight on another worker never ran its After
+  hooks or closed its browser (cold), or kept running inside the daemon and
+  took its NEXT step after the client already had exit 3 (warm); the
+  crashed scenario's own capabilities leaked whenever the throw came after
+  provisioning; and the crash record never said who was in flight. Now, in
+  order (Chair rulings V1 and V2, 2026-11-17): the record is written
+  FIRST — the exception and its stack, the crashed scenario, every
+  in-flight scenario with the step it was on, and how many never started —
+  to the JUnit `sl-crash` suite and the HTML crash line when configured and
+  to stderr always, before any clean-up begins; then the crash arms the
+  same request the abort reads, so each running scenario stops at its next
+  step boundary and runs its After hooks and capability clean-up (the
+  crashed scenario's own too, from the wrapper's catch, only the phases it
+  had not reached); then the runner waits up to 30 seconds — one default
+  step deadline, a ceiling that ends the moment the running scenarios
+  finish — before returning exit 3, so the daemon's client is answered
+  only after the clean-up; whatever still runs past the ceiling is named in
+  the record and interrupted as before. Clean-up outcomes (cleaned, failed,
+  still running at exit) are appended to the record and to the lines under
+  "Runner crash:"; interrupted scenarios carry `:held {:reason
+  :interrupted}` and never a verdict row. A worker that outlives its run
+  holds a stale run token: it starts no further step and writes nothing
+  into the next warm run's registry. When two scenarios crash at once
+  (`--max-parallel` 2 or more), each crash is kept: the second one's
+  exception and scenario are on the record as `:also-crashed`, in the
+  JUnit body and on stderr ("also crashed: …"), and that scenario counts
+  as crashed, never as not started; the exit stays 3. The clean-up is best effort, and the
+  lifecycle and exit-code docs now say so: if the environment looks wrong
+  after an exit 3, reset it. The sl-io05 instrument gains `@after-steps`
+  and `@after-afters` trigger points so the after-provisioning escape has
+  a repro.
+
+<!-- entry: sl-hvi0 -->
+- **The WebDriver backend no longer leaves a Chrome profile directory in
+  the system temp directory for every browser it closes.** ChromeDriver
+  makes a temporary profile for each session
+  (`org.chromium.Chromium.scoped_dir.*` on macOS) and removes it a few tens
+  of milliseconds after it answers the request that ends the session. We
+  stopped ChromeDriver the moment that answer arrived, so the removal never
+  finished: one directory of 8 MB or more was left per browser session, by
+  every `sl run` and every scenario. On our own machine 5445 of them filled
+  the disk in four days. Now closing a browser ends the session, waits
+  until that session's own profile directory is gone (about 30 ms measured;
+  at most 5 seconds, after which one line on stderr names the directory
+  left behind and the run carries on), and only then stops ChromeDriver.
+  The same for the REPL, costume clean-up and the SIEVE server. A
+  ChromeDriver you started yourself (`:webdriver-url`) was never stopped by
+  us and is unchanged. NOT fixed by this: a run that is killed outright
+  still leaves what it had open, on both backends (a killed Playwright run
+  leaves its unpacked driver, about 155 MB); and directories left by
+  earlier versions stay until you delete them. Playwright's ordinary close
+  was already clean.
+
+<!-- entry: sl-uxa7 -->
+- **`clears` on the WebDriver backend now tells the page the field was
+  emptied.** It was the driver's bare Element Clear, which empties the field
+  and fires `change` but no `input` event. A form that keeps its own model
+  on `input` (an Angular reactive form; a React or Vue controlled input)
+  never learned the field had changed, so `clears X` followed by a save
+  saved the OLD value, while the same scenario on Playwright saved the empty
+  one. We found it the hard way: two scenarios in our Conduit project were
+  recorded as defects of the app and were this. Now `clears`, and the
+  emptying that `fills` does first, use real key presses on a text control
+  (select all, then Backspace; Command on macOS, Control elsewhere, read
+  from the browser's own platform), with the driver's clear only if the value survives
+  them. An already empty field is left alone. Controls that do not take
+  typing (date, time, color, range, checkbox, select, editable content,
+  disabled or read-only fields) are unchanged, the driver's own refusal
+  included. After `clears` the focus now stays in the field, and `change`
+  fires when it loses focus, as for a person. Playwright is unchanged. A
+  live test on both backends pins it.
+
+<!-- entry: sl-j2c3 -->
+- **`sl orient` and the run now agree about the same project in four places
+  where they did not.** The rule: a fact that needs no feature file (config,
+  setup declarations, glossary, step definitions, the classpath) is reported
+  the same by both; a fact about the features belongs to `sl run --dry-run`.
+  - *An adapter whose dependency is missing.* `:adapter :playwright` without
+    Playwright on the classpath was a planning error for the run (exit 2,
+    `:config/adapter-not-bundled`) while `sl orient` said the project was
+    fine. `sl orient` now reports the same error with the same message. The
+    check asks the classpath each time it runs.
+  - *Built-in adapters cannot be removed.* The registry a setup group's
+    `:start` returns is laid over the built-in adapters, by adapter name, a
+    whole entry at a time: a built-in it names is replaced, one it leaves
+    out is still there. Before, a `:start` that returned a registry without
+    a built-in removed it for that group, which `sl orient` and the dry run
+    could not see. `:setup/bound-adapter-missing` remains for a config that
+    names an adapter nobody provides, and no longer speaks of removal.
+  - *`hooks.clj` and `expectations.edn`.* `sl orient` never loaded either,
+    so it said a project was fine where `sl run --dry-run` exited 2 on a
+    `hooks.clj` that did not compile, an invalid `expectations.edn` or the
+    settle-timing rule. Both now make the same project check, one function,
+    and report the same error.
+  - *What orient does not check, as data.* `sl orient --edn` carries
+    `:not-checked [{:what :features :gate "sl run --dry-run"}]`, the machine
+    form of the "Not checked: your features" line the human output has.
+  - *Warnings in the HTML report.* The report drew no lint of any kind. It
+    now has a "Warnings" section listing the run's config, glossary and tag
+    warnings, each with its file where it names one, on a passing report as
+    on a failed one. The JUnit file carries the same warnings as
+    `<system-err>` on each feature suite, in the words the console prints
+    ("Config warning: …"); JUnit has no place for a run-level note, so the
+    block repeats per suite. A file from a run with no warnings is unchanged.
+  - *`sl orient --edn` exits 1 on a broken project.* It printed the
+    projection and exited 0 whatever the projection said, while the human
+    form exited 1. Both forms now exit 1 when the projection's `:status` is
+    `:error`; `--edn` still prints the whole value.
+
+<!-- entry: sl-djlc -->
+- **An unknown key on an interface, or in its `:config`, is now a planning
+  error instead of a setting silently not applied.** Interface keys passed
+  through the config check untyped, so a misspelled, stale or misplaced key
+  loaded clean and did nothing: `:pruning :found` ran on the default, and
+  `:members :current` on a WebDriver interface was accepted and ignored.
+  Our own page was wrong the same way: docs/INSTALL-TIERS.md showed the
+  Playwright `:members` key (and `:pruning` before it) on the interface
+  entry, where the adapter never sees it; only `:config {:members …}` has
+  ever worked. Now an interface entry takes `:type`, `:adapter`, `:config`,
+  `:shared-impl?` and `:timing` and nothing else, and the `:config` of a
+  bundled adapter takes the keys that adapter reads plus `:base-url`
+  (table in docs/INSTALL-TIERS.md, "Interface keys are checked"). Anything
+  else is `:config/unknown-interface-key` before any browser starts:
+  exit 2 from `sl run` and `sl run --dry-run`, and an `[error/config]`
+  line from `sl orient`. The message
+  names the interface, the key and the adapter, and says where the key
+  belongs (`:members belongs under :config`), which adapter does read it,
+  or which key was probably meant (`did you mean :members?`). **A config
+  that carried such a key and ran will now refuse to run until the key is
+  moved or removed.** The keys inside `:adapter-opts` are checked too
+  (the next entry). Not checked: the `:config` of an adapter a project
+  supplies through `setup.clj` — an adapter name a setup group declares in
+  `:adapters`, a built-in it replaces included. The
+  Etaoin adapter's docstring listed a `:webdriver-url` config key that
+  nothing read; it is gone from the docstring.
+
+<!-- entry: sl-0jjj -->
+- **A key inside `:adapter-opts` that the adapter does not read is now a
+  planning error instead of being dropped.** The Playwright adapter reads
+  three keys from `:adapter-opts` — `:browser-type`, `:channel` and
+  `:headless` — and passed nothing else on, so any other key loaded clean
+  and did nothing; that is how `:channel` went unread for releases
+  (fixed in sl-3lq4). Our own docs said these options were "merged into
+  the backend's native option map without translation", which is true
+  only of Etaoin. Now each bundled browser adapter declares the keys it
+  reads as one spec in its registry entry: Playwright's three, and the
+  WebDriver adapter's 26 (Etaoin's own driver options, read from the
+  source of the pinned Etaoin version). Any other key is
+  `:config/unknown-adapter-opt` before any browser starts — exit 2 from
+  `sl run` and `sl run --dry-run`, an `[error/config]` line from `sl
+  orient` — naming the keys the adapter reads, the other adapter when it
+  is that one's key (`:size is read by the :etaoin adapter, not by
+  :playwright`), or the key probably meant (`did you mean :channel?`). A
+  value of the wrong shape (`:browser-type :chrome`, `:args
+  "--no-sandbox"`) is `:config/invalid-adapter-opts`. **A config that
+  carried such a key and ran will now refuse to run until the key is
+  removed.** Table in docs/INSTALL-TIERS.md, "Passing Backend-Specific
+  Options".
+
+<!-- entry: sl-6ux1 -->
+- **`--edn` planning errors carry their file and line.** The exit-2
+  summary's `:planning :errors` entries now carry `:def-site` — `{:file "…"}`
+  or `{:file "…" :line N}`, the same site the console prints as the error
+  line's `(file:line)` suffix — beside `:type` and `:message`. A program
+  reading the stream points at the offending `expectations.edn` cell,
+  `subjects.edn` entry or config line without parsing prose. Absent on an
+  error with no declaration site. Documented in `docs/REPORTS.md`.
+
+<!-- entry: sl-p4cl -->
+- **A timed-out poll never ends before its deadline.** The oracle kernel
+  (`shiftlefter.step/poll-until`, behind every `should see` and `waits for`
+  retry) kept time with the millisecond wall clock, so a poll could end up
+  to a millisecond before its deadline — the start instant's lost fraction
+  — and a live lower bound caught one at 1199 ms against 1200. The kernel
+  now keeps time with the JVM's monotonic nanosecond clock and compares the
+  deadline in nanoseconds; the budget it hands a driver call and the sleep
+  between attempts round up, never down. `:elapsed-ms` on a timeout is
+  never under `:deadline-ms`. No deadline, interval or record shape changed.
+
+<!-- entry: sl-g42r -->
+- **A nested collection member whose node has left the page is a named
+  error, on both browser backends — never an answer from the dead node.**
+  On the Playwright backend under `:members :found` (not its default; see
+  sl-x7rw above) a member such as
+  `Feed.post[2].author` is a snapshot of one page node. If the page removed
+  or re-rendered that node between the step finding it and using it, a text
+  read returned the removed node's old text, so `should see … with text`
+  could pass on text no longer on the page; `visible?` answered false and a
+  count answered 1. Every read and action on such a member now raises
+  `:browser/stale-member`. The WebDriver backend already raised the driver's
+  `stale element reference` for most operations; its visibility read (which
+  swallowed it into "not visible") and its count of a found element (which
+  answered 1 without asking) now raise it too. What a step does with it:
+  a verification step looks again and answers from the page as it is, as
+  before on WebDriver; `should not see`, which does not poll, looks again
+  on staleness alone; and an action step (`clicks`, `fills`, `drags` …)
+  finds the member again and acts **once** more — before this, both
+  backends failed such a click at once, including on a harmless re-render.
+  The second find is by position, so if the list really changed the step
+  acts on whatever is at that position now; a step that retried carries
+  `:stale-retry` in its record and the `--edn` summary lists them under
+  `:stale-retries` (docs/REPORTS.md). The derived-denials matrix takes a
+  look again when the element it found goes stale before it is read.
+  docs/INSTALL-TIERS.md said a stale snapshot "errors"; that is now true
+  and the page says what happens next.
+
+<!-- entry: sl-h1gl -->
+- **Playwright is pinned to 1.65.0 (was 1.50.0), Etaoin to 1.1.43 (was
+  1.1.42).** The Playwright coordinate you add (or the three jars you drop in
+  `sl/lib/`) is now `com.microsoft.playwright/playwright 1.65.0`; the
+  not-bundled error, `sl doctor` and docs/INSTALL-TIERS.md all name it, with
+  the new jar sizes (the driver bundle is ~230MB). The first run on the new
+  version downloads Playwright's browser builds for it — about 1.2 GB on
+  disk, unprompted — and Playwright removes the builds the old version used;
+  through `sl run` nothing is printed while that happens (measured: about 23
+  seconds on a fast connection). The whole live suite passes on both
+  backends at the new versions. One difference was found and absorbed: 1.65.0
+  rejects a time budget on reading the value of a nested-collection member,
+  so that read is made without one.
+
+<!-- entry: sl-pbrc -->
+- **Playwright: right-click, type, clear, drag and count work on a member of
+  a nested collection.** On the Playwright backend a member of a collection
+  that nests (`Feed.post[2]`, and anything addressed beneath it) is an element
+  snapshot, not a locator, and five operations called locator-only methods on
+  it: `right-clicks`, `types … into` (append), `clears`, `drags … to` and a
+  count of the member each failed with a Java reflection message ("No
+  matching method pressSequentially…", "Cannot cast …ClickOptions…"), in
+  0.5.7 as well. All five now do on such a member what they do on any other
+  element, as does switching into a frame found beneath one; the drag is
+  performed by hand (press on the source, move over the target twice,
+  release), the same sequence Playwright's own `dragTo` runs. Every other
+  element operation is now also checked on a nested-collection member, on
+  both backends, by its effect on the page. The WebDriver backend was not
+  affected.
+
+<!-- entry: sl-8c3l -->
+- **Collection-owning intents take any locator kind; counts count what the
+  address matches.** Nearest-enclosing-instance pruning (a match belongs to
+  its nearest enclosing instance) was coded on `querySelectorAll` plus
+  `Element.closest()`, and both take only CSS — so every element of an intent
+  that declares a collection had to be CSS, and a collection selector too. The
+  element half surfaced only at run time as a loud
+  `:intent/element-binding-not-css` the dry run could not see (Conduit's
+  friction F11 — the author split Home/Feed and Profile/ProfilePosts to route
+  around it); the selector half was the load error
+  `:intent/boundary-not-css`. Both error types are retired. The boundary is
+  now a SET OF ELEMENTS: one fused script per hop finds the candidates and the
+  boundary elements inside the scope with whatever locator each was declared
+  with — CSS family or XPath — and drops a candidate whose parent walk up to
+  the scope passes a boundary element. Same results as before for CSS, one
+  script per hop on both backends (a fixed number of driver messages,
+  however many candidates), the scope never prunes itself.
+  An XPath inside an instance keeps only its in-scope results, on both
+  backends and whether or not the instance's component declares
+  collections: `//x` finds the instance's own matches, and a positional
+  `(//x)[1]` or an upward `../x` finds nothing outside it. A
+  selector the browser cannot parse is caught in the script and reported as
+  `:intent/locator-invalid` with the declaration's file and line, the same on
+  both backends; a locator of any other kind is a loud load error. Separately
+  (friction F13): `should see N X elements` and `waits for N X` now count what
+  the address matches — a bare intent address resolves to every match, so no
+  `[*]` is needed. A `[*]` address is the set of every match in every
+  instance: `should see 2 Feed.post[*].badge elements` counts badges across
+  the posts, never posts (sl-ww3a). The rule is documented in
+  `docs/LOCATORS.md` § Nested matches and § A `[*]` address is a set, and the
+  agent `locators` topic, and the
+  locator playground's nesting page gained a "Quoted posts" section with an
+  XPath root and an XPath author.
+<!-- entry: sl-k22l -->
+- **Scoped lookups poll like plain ones; Playwright honors the step deadline.**
+  A positive frame on an element the driver could not find always polled to
+  the step deadline — but only for a PLAIN element. A scoped one (inside a
+  collection instance, under an intent `:root`, or any element of an intent
+  that owns a collection) failed at once with the resolver's
+  `:intent/element-not-found`, `:intent/empty-collection` or
+  `:intent/root-not-found`, so authors routed around it with `waits for`
+  steps (Conduit had 74). Those three now join the index miss as not-yets
+  inside every verify and await frame, on both backends; `should not see`
+  reads each as the absence it asserts and passes; `:intent/ambiguous-*`
+  stays a hard error. On a `[*]` address `should not see` passes only when
+  no match in any instance is visible, and a failure names how many are
+  (`Feed.post[*].badge (2 of 2 matches visible)`); a post without a badge no
+  longer lets the others pass (sl-3hdd). On Playwright a typed read (`with text`, `with value`,
+  `with attribute`, `matching`, `waits for … to show`) on an absent element
+  blocked for the driver's own 30 s inside one attempt of our 3 s poll and
+  then threw an unclassified `TimeoutError`; every auto-waiting Locator call
+  inside a step is now given the step's REMAINING budget as its timeout, so
+  the driver's wait is the poll and ends at our deadline, where the timeout
+  is an assertion-class failure. The same rule closes a gap on Etaoin: a
+  typed frame whose deadline passed with the element still absent timed out
+  with no error class (a harness ERROR where the visible frame said FAILED);
+  an absence at the deadline is now a FAILED verdict in every frame on both
+  backends. Actions still never retry and keep their unclassified fail-fast;
+  negative checks still never wait. Separately: a Playwright ACTION (`clicks`,
+  `fills`, `types … into`, `switches to frame`, …) on an element that never appears now fails at the step's
+  resolved deadline instead of after Playwright's 30 s default — a behavior
+  change in how long one attempt may stall, not in whether it retries. The
+  absent-element matrix (both backends × plain/scoped × every frame) is
+  pinned as a live test, with a stub-browser twin in the unit suite.
+<!-- entry: sl-cqtk -->
+- **Warm runs see your environment.** The warm daemon is a JVM, and a
+  JVM's environment is frozen when it starts, so `CONDUIT_SEED=/path sl
+  run` never reached `setup.clj` through the daemon — `System/getenv`
+  answered with the shell the daemon had been spawned from, and nothing
+  said so (the Conduit baseline's F10). The wrapper now records a hash of
+  the environment when it spawns the daemon, beside the `sl/lib`
+  signature, and treats a different hash on a later call as staleness:
+  the next idle call respawns the daemon with your current environment,
+  and `System/getenv` is right everywhere — `setup.clj`, hooks, steps,
+  child processes — with no accessor to learn. Per-terminal and per-pane
+  noise (`PWD`, `SHLVL`, `COLUMNS` and kin, and by pattern every
+  `*_SESSION_ID`, `*_WINDOW_ID`, `*_PANE*` and `*_SURFACE_ID`, so Ghostty,
+  Kitty, WezTerm, VS Code and an agent's `CLAUDE_CODE_SESSION_ID` do not
+  respawn a daemon another pane started) is excluded; everything else counts, which
+  retires the old rule that any `SHIFTLEFTER_*` variable forced a cold
+  run. With it, a rule Chair stated for every staleness check: **none of
+  them ever stops a busy daemon.** A stale daemon (jar, `sl/lib`, JDK or
+  environment) with a run in flight now answers the ordinary busy
+  rejection — exit 2, `:daemon/busy`, never a cold run beside the warm
+  one — and respawns on the next idle call; before, rebuilding the jar in
+  one terminal killed the run in another about two seconds later. The
+  busy message now names `sl daemon abort`, and `sl daemon status` says
+  whether your shell's environment matches the daemon's. (Rider, docs
+  only: `localhost` resolves to one address in the JVM; probe both
+  families or dial a literal.)
+
+<!-- entry: sl-u5gg -->
+- **A driver failure is one line, and the dump is kept where you can grep
+  it.** An ordinary WebDriver failure — a click on a missing element — used
+  to reach the console as the driver library's own exception: its message
+  was the whole exception map pretty-printed (`throw+: {…}`), and the
+  `Data:` line repeated it with the chromedriver launch config and the
+  driver's native stack frames, about 2.7 KB per failure; a poll timeout
+  carried it twice more in its last error, and a driver that died at cleanup
+  put it in the cleanup warning. Every IBrowser method of both adapters now
+  runs behind one boundary: a driver exception comes out as a composed line
+  — the op and the target we asked for, the W3C error code, the driver's
+  own text — with the driver's `:type` and answer kept so retries and
+  classification read exactly what they read before, and the FULL original
+  map under `:raw` on the error. The console shows the line and the trimmed
+  data; the rendered HTML report shows the line, and its embedded EDN
+  island, like the `--edn` stream, carries the data and `:raw` whole, so `sl run --edn >
+  run.edn` is the complete record. Playwright exceptions follow the same
+  contract (`:raw` holds the class and the full message with its call log).
+  The line names what the step said, first: a failure on `:alice clicks
+  Login.submit` reads `click! Login.submit ({:q {:css "#go"}}) — no such
+  element: …`, with `:ref` on the error's data (and on a poll timeout's
+  last error). A locator typed straight into the step is named once —
+  `click! {:id "nope"} — …` — the match decided by reading the reference
+  as EDN, never by text. No new flag.
+<!-- entry: sl-csqs -->
+- **A broken `setup.clj` now says what broke.** A compile or read error in
+  `sl/setup.clj` used to surface as `Failed to load setup.clj:` plus the
+  compiler's wrapper line alone; the actual complaint — the unresolved
+  symbol, the unbalanced paren's `EOF while reading` — sat one cause down
+  and was never printed (the Conduit baseline's F9). The load error now
+  carries the whole cause chain: one `caused by:` line per cause under the
+  existing line, on stderr and in the EDN planning block alike, plus a
+  structured `:causes` vector with the compiler's own file, line and
+  column when it has them.
+<!-- entry: sl-b6eb -->
+- **A broken `hooks.clj` says what broke, too.** The hooks loader had the
+  same loss as `setup.clj`'s before the fix above: `Failed to load
+  hooks.clj:` and the compiler's wrapper line, the real complaint one
+  cause down. It now reports the same way — one `caused by:` line per
+  cause on the stderr `Hooks error:` line and in the EDN planning block,
+  plus the `:causes` vector with the compiler's file, line and column. The
+  cause-chain helper moved to its own small namespace so both loaders share
+  it without the hooks loader depending on the setup lifecycle.
+<!-- entry: sl-35tc -->
+- **A step file that does not compile says what broke.** The third and
+  commonest user Clojure file had the loss `setup.clj` and `hooks.clj` had
+  before the two fixes above: `Syntax error compiling at (…/s.clj:2:26).`
+  and never `Unable to resolve symbol: …`. All three loaders now build
+  their error the same way, one `caused by:` line per cause, on the
+  console's "Step load errors:" line and in the EDN planning block, which
+  now carries each file's own error and path beside the summary.
+<!-- entry: sl-1xen -->
+- **A project adapter whose `:factory` throws fails that scenario, not the
+  run.** The factory was called with no catch, so a project's adapter that
+  threw crashed the run (exit 3), where one returning `{:error …}` failed
+  its scenario (exit 4); and with several interfaces provisioned in
+  parallel, the one that did come up was never cleaned up. A throw is now
+  that scenario's provisioning failure, naming the adapter and the
+  exception, and the sibling is cleaned up.
+<!-- entry: sl-agwn -->
+- **`should see X disabled` no longer passes on an element that is not
+  there.** The WebDriver backend answered "not enabled" for an absent
+  element, so a scenario asserting that a submit button is disabled passed
+  when the button was missing from the page; Playwright waited for the
+  element instead and failed slowly with an unclassified timeout. Both
+  backends now treat absence as the retryable not-found it is: the
+  disabled and enabled frames poll, then fail naming the missing element.
+  A present, disabled control still reads as disabled (the locator
+  playground's elements page gained one).
+<!-- entry: sl-oyyy -->
+- **`presses` reaches the page on Playwright when nothing is focused.** A
+  scenario that opens a page and presses a shortcut key before clicking
+  anything (`? opens help`, `Escape closes the modal`) worked on the
+  WebDriver backend, which sends the key to the active element and so to
+  the page itself, and timed out slowly on Playwright, which looked for a
+  focused element first. Playwright now presses through the page keyboard,
+  which goes to the focused element or to the page when none is, exactly
+  as WebDriver does. The builtins say so; chords stay future work.
+
+<!-- entry: sl-54jn, sl-ne6x -->
+- **Every report surface says the scenario's verdict word.** The HTML
+  report and the JUnit file called a failed step that *threw* an `ERROR` /
+  `<error>`, while the console and the counts said `FAILED` — the
+  JUnit-borrowed exception-versus-assertion split, adopted before the
+  error-class contract existed. Every ShiftLefter assertion is a throw, so
+  a verify step that timed out on its assertion read `FAILED` / `1 failed`
+  on the console and `ERROR` in the HTML report, with
+  `<error type="clojure.lang.ExceptionInfo">` in the JUnit file — two words
+  for one verdict. Now an HTML row says what the run counts say: `FAILED`
+  for a failed scenario however its step failed, `ERROR` only for an
+  errored one (the harness family), with the error class (`assertion`,
+  `sut`, `observation`) rendered as a detail line under the step, glossed
+  as on the console. JUnit mirrors the exit codes: `<failure>` for every
+  exit-1 verdict, `<error>` for every exit-4 one; the `type` attribute names
+  the signal (`step/poll-timeout`) when the throw carried one — a keyword
+  or symbol as `ns/name`, any other value (a string `:type`, a common
+  idiom) as written — else the exception class. The browser verification
+  family tags its signals with the error-class contract's `:assertion`
+  (`:browser/assertion-failed`, a capture that never matched, an indexed
+  element that never appeared, and the un-polled `should not see`), and the
+  poll timeout inherits it. The console's failure block gains its `class:
+  assertion` line, and the `--edn` step error carries `:error/class
+  :assertion`.
+<!-- entry: sl-q0l1 -->
+- **A daemon stop can no longer race its own orphan sweep into a dead
+  daemon.** A stop (idle reap or `sl daemon stop`) could interleave a sweep
+  tick between the tick's read of the daemon state and its write-back; the
+  write-back resurrected a partial state, the next warm invocation crashed
+  in the idle timer, and that crash skipped the run lock's release, so every
+  later invocation was told "another run is in progress" and no orphan was
+  ever reaped again until the JVM died. Stops now take the sweep gate before
+  the run lock, a stopped state can never be written back to life, the
+  timer no-ops on a state it cannot schedule, and the run lock is released
+  unconditionally. The daemon test suite's sweep pins wait long enough for
+  a loaded box.
+
+<!-- entry: sl-avs7 -->
+- **A wrong-shaped Etaoin `:size` is a config error, not a failed run.**
+  Etaoin's `:size` is a `[width height]` vector — but the adapter docstring and INSTALL-TIERS
+  showed `{:size {:width 1280 :height 720}}`, and that map form made every
+  browser step fail at provisioning (`nth not supported on this type:
+  PersistentArrayMap`), counted as an error scenario, exit 4. An `:etaoin`
+  interface whose `:adapter-opts :size` is not a two-positive-integer vector
+  is now refused at planning: exit 2, `:config/invalid-adapter-opts`, the
+  found value quoted and `did you mean [1280 720]?` when the map carries
+  integer `:width`/`:height`. The docs show the vector form.
+<!-- entry: sl-gsua -->
+- **`--hold-unplannable` holds a vocabulary error too, and says so.** A
+  scenario whose only problem was an unknown subject, verb or object at
+  `:error` level (the typo, `Login.submti`) counted as plannable, so the
+  flag kept it, the kept pass raised the same error, and the run exited 2:
+  the flag the exit-2 hint had just named did not reach a run, and the
+  hint's "N of M plan" overstated N. Now an `:error`-level vocabulary issue
+  is unplannable for the flag's purposes: the scenario is held, and its
+  held entry names the cause beside the binding errors — `:vocabulary-errors
+  [{:type :svo/unknown-object :def-site …}]` under `--edn`, `1 vocabulary
+  error(s): unknown-object` on the console held line and in the JUnit
+  `<skipped>` message. The typo is never silenced; it is listed where it is
+  held. The planning census on exit 2 also lists the held scenarios (`N
+  scenario(s) held:` on the console, `:held` + `:counts :held` in the EDN
+  summary), and under the flag it merges only the kept pass's issues.
+<!-- entry: sl-8mfn -->
+- **`should see <text>` on the Playwright backend reads the rendered page,
+  not the DOM source.** The Playwright text read was `textContent`, which
+  includes inline `<script>` and `<style>` source and hidden nodes, so
+  `should see 'console.log'` could pass against text no one ever saw
+  rendered while the WebDriver backend failed it correctly. The read is now
+  WebDriver's own: Selenium's visible-text routine, the atom WebDriver's
+  Get Element Text runs, vendored unedited with its Apache 2.0 license.
+  Script source never satisfies a text assertion. An element that is not
+  shown (`display:none`, its own or a parent's; `visibility:hidden`;
+  `opacity:0`) reads as empty, and SVG text and a visible child of a
+  hidden parent read their text, as on WebDriver. The read is not
+  Playwright's `innerText`, so it can differ from your own Playwright
+  code's: a faded (`opacity:0`) descendant is left out, SVG text is read,
+  and a visible child of a `visibility:hidden` parent is read (see
+  INSTALL-TIERS.md § Backend differences).
+
+<!-- entry: sl-dopi -->
+- **Playwright: answering an alert when none is open fails, as on
+  WebDriver.** `accepts the alert` and `dismisses the alert` passed on
+  Playwright having answered nothing, where WebDriver fails with `no such
+  alert`; a confirm raised a moment later was then never answered. Both
+  now fail at once with the same `no such alert`. An alert whose window has
+  closed no longer counts as open, so it cannot satisfy a later `should see
+  an alert`. One difference remains by design: Playwright hears an alert
+  raised in any window, WebDriver only the current window's (INSTALL-TIERS.md
+  § Errata, sl-dopi).
+
+<!-- entry: sl-5fn5 -->
+- **`sl costume destroy --force` no longer kills a process that took the
+  costume's port.** A closed costume keeps its port, and the operating
+  system can later hand that port to anything: your own Chrome, another
+  costume, a server. Destroy treated whatever listened there as the
+  costume's browser, refused with that process's pid, and `--force` killed
+  it. Destroy now asks the same question wear and close ask: does the
+  process on the port run on this costume's own profile folder? If not,
+  the costume's browser is not running, so the costume is deleted, the
+  process holding the port is named, and nothing is killed. `--force`
+  kills the costume's own browser only; without `lsof`, the recorded pid
+  only when it runs on the costume's profile. Destroy is refused while a
+  live run wears the costume, forced or not. `sl costume list` shows such
+  a costume as dead and names who holds its port.
+
+<!-- entry: sl-3lq4 -->
+- **Playwright's `:channel` in `:adapter-opts` works.** It was documented
+  (drive your installed Chrome or Edge with no download) and never read,
+  so following the recipe failed every scenario with "Executable doesn't
+  exist". `:adapter-opts {:channel "chrome"}` now drives the installed
+  Google Chrome (`"msedge"` Edge); with `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD`
+  set, nothing is downloaded. A channel with a browser type other than
+  Chromium, or one that is not a string, is refused at planning (exit 2,
+  the dry run included), before a browser starts.
+
+<!-- entry: sl-ev84 -->
+- **A config key that nothing reads is a planning error, at every level.**
+  Only interface entries and `:timing` were closed, so a misspelled key
+  anywhere else loaded clean and did nothing: `:runner {:max-paralel 4}`
+  ran sequentially, `:runner {:report {:junit "r.xml"}}` wrote no report
+  with exit 0, `:enforcement {:unknown-objekt :error}` left the gate at its
+  default, so a misspelled object no longer failed planning, and a typo
+  under `:parser` was dropped. Now every key below the top level that its
+  block does not read is `:config/unknown-key` (exit 2), naming where it
+  sits, what that block takes, and the likeliest key meant (`[:runner
+  :report] has unknown key :junit — … did you mean :junit-xml?`). The
+  values of `:runner` and `:parser` are checked against their specs too:
+  `:halt-on-observation-failure :runn` read as false and is now refused,
+  and so are `:allow-pending? "yes"` and `:max-parallel 0`. **The top
+  level too:** an unknown or misplaced top-level key was a warning since
+  0.5.2 (the forward-compat ruling of sl-hlkz); it is now a planning error
+  with the same did-you-mean (`did you mean [:runner :step-paths]?`). A
+  config that carried such a key and ran will now refuse to run until the
+  key is fixed. A bad `[:runner :seed]` or `[:runner :capture]` value is
+  now a planning error too, where it warned and was ignored (sl-08f7,
+  sl-3q9r): a config seed of `-8` ran with some other seed, which defeats
+  reproducing a run; every seed the runner prints is accepted back.
+<!-- entry: sl-6q0n -->
+- **Interface values of the wrong shape are refused at planning.**
+  `:headless "false"` is truthy, so the browser ran headless; a string
+  `:page-load-timeout-ms`, a string `:shared-impl?`, and a `:config` or
+  `:adapter-opts` that is not a map passed planning and were silently not
+  applied. Each bundled adapter now declares the `:config` it reads as a
+  spec (`:headless` true or false, `:page-load-timeout-ms` a positive
+  integer, `:adapter-opts` a map), and a value it refuses is
+  `:config/invalid-interface-config`, naming the interface, the key and
+  what it takes; an interface's `:config` must be a map and
+  `:shared-impl?` a boolean.
+<!-- entry: sl-9y56 -->
+- **An intent file's mistakes are load errors, not silent no-ops.** A
+  misspelled key — `:rol` or `:nmae` (no identity check ever ran),
+  `:landmarks` (the page dropped to address-only recognition), `:locaton`
+  — loaded clean; a second map after the first was dropped without a
+  word; and a mistyped locator kind (`{:csss "#go"}`) in an intent with no
+  collections passed load and the dry run, then failed at the step with a
+  message naming no reference. Now every key an intent file is not read
+  for is `:intent/unknown-key` at its line with the likeliest key meant, a
+  second form is an error naming its line, and every element's `:web`
+  binding must be a locator (`:css`, `:xpath`, `:id`, `:tag`, `:class`,
+  `:name`, `:testid`, or a string), checked at load for every intent.
+<!-- entry: sl-nemg -->
+- **An index too large for a number is refused, not read as no index.**
+  `Page.row[99999999999999999999]` (more digits than a 64-bit number holds)
+  parsed as `Page.row`, so a count took the whole collection and a
+  single-member action acted on its only member. Such an index is now a
+  malformed reference: the dry run refuses it, naming the index and the
+  range an index must fit.
+<!-- entry: sl-xi1qu -->
+- **A macro call that never ran is no longer reported as passed.** When a
+  step failed, the steps after it were skipped, but a macro call among
+  them had its own line reported `passed` although none of its steps ran
+  (console, JUnit transcript, HTML report). The same happened to a macro a
+  stopped run never reached or left part way. A call line is now `passed`
+  only when every one of its steps ran and passed; `failed` and `pending`
+  are as before; otherwise it is `skipped`. Scenario verdicts, counts and
+  exit codes were already right and do not change.
+
+## Docs
+
+<!-- entry: sl-ns7p -->
+- **The derived-denials page opens for a reader new to ShiftLefter, and two
+  of its fixed sentences changed.** `docs/derived-denials.md` now starts
+  with the problem (refusal checks multiply, so they rarely get written),
+  what you write and what runs, what you need first, and where to go next.
+  The claim reads "Declare who may reach each page and control you want to
+  test", and the scope line reads "It does not yet test whether one user
+  can reach another user's data": on the page, in the agent topics, in
+  these notes and in the scope line every report prints. The page also says
+  what `:url-not :region` means where it first appears, and that
+  `--skip-denials` skips the checks, not the validation of the file.
+
+<!-- entry: sl-mgkv -->
+- **The derived-denials page is now two pages: a guide and its details.**
+  `docs/derived-denials.md` is the guide for a person: the opening, a new
+  short "How it works, in short" that follows one example and gives the
+  reason for each rule, a smaller sample file, how to read the result, the
+  exit codes, and what the result does and does not show. The `--edn`
+  passage now reads as three answers: did my scenarios pass, did my matrix
+  pass, did the run pass. `docs/derived-denials-details.md` is new and holds
+  the exact rules, moved word for word: the full sample and every part of
+  the file, what is derived, the patterns and limits in a result, and
+  "Testing ownership by hand, today". A test now runs both pages' sample
+  files through the real validator.
+
+<!-- entry: sl-3zsu -->
+- **A docs pass before the tag.** `:defaults` (plural) in
+  `sl/expectations.edn` is documented: one user type's own page refusal,
+  read after a `:cells` row and before the file-wide `:default`, pages
+  only (`sl agent-doc denials`, `docs/derived-denials-details.md`). The
+  authoring topic has a short recipe for handing a page from one actor to
+  another by capturing its address. `docs/REPORTS.md` gives a one-line way
+  to pretty-print a saved record, and example 09's README uses it and says
+  what the Forbidden page is. Pages that list the reports lead with the
+  HTML report and the EDN record; JUnit XML stays documented for a CI that
+  reads it. `docs/README.md` has a row for attaching to a running app. The
+  docs and these notes use American spelling throughout.
+
+<!-- entry: sl-gtqw -->
+- **Two more places the backends answer differently, in the errata.** The
+  WebDriver backend's refusal to switch into a frame given as an element
+  handle covers more than the errata said: an indexed element
+  (`Page.frame[2]`), any element of an intent with a `:root` and any
+  element of an intent that owns a collection are handles too, so the
+  suggested way out is now a raw locator naming one iframe (`{:css
+  "iframe#editor"}`). And a new entry: Playwright's selector engine pierces
+  an open shadow root and accepts its own pseudo-classes (`:has-text(…)`,
+  `:visible`) on its flat path, where WebDriver's W3C CSS finds nothing
+  and refuses the pseudo-class as an invalid selector; keep locators that
+  must run on both in W3C CSS or XPath. Each is pinned by a live test on
+  both backends.
+
+<!-- entry: sl-rwbb -->
+- **Ownership by hand, the plain story.** The recipe in derived-denials.md
+  (§ Testing ownership by hand, today) now makes the object through the
+  page as its owner and captures its address with `captures the page
+  address path matching /…/` — no hook `:provides`, the dry run checks the
+  producer as for every capture — and cleans up by difference: a hook whose
+  After removes whatever the owner published that its Before did not see,
+  pass or fail. The multiple-actors pointer follows. The Conduit proofs
+  project's ownership feature is rewritten to that shape (its run record
+  and friction F18 say which walls fell and which remain).
+
+<!-- entry: sl-nmmz -->
+- **How to test ownership by hand, today.** `docs/derived-denials.md` ends
+  with the recipe for the question the matrix does not derive — may THIS
+  member touch THAT member's object: two actors of one type in one
+  scenario, the object made as its owner and its addresses handed to both
+  by a scenario hook with `:provides` (the one producer a project can
+  declare), each depth the page offers probed and labeled as the proxy it
+  is, the "unchanged" check written only after a real attempt, and the
+  closing sentence that says which means were tried and how deep.
+  `docs/multiple-actors.md` points to it. The worked example is the Conduit
+  proofs project's `ownership.feature`; the strain of writing it by hand is
+  logged on the bead as input for contracts.
+
+<!-- entry: sl-gq69 -->
+- **[What is actually tested](docs/WHAT-IS-TESTED.md).** One page mapping
+  the test surfaces — the locator playground's support matrix and measured
+  survival table as the headline, then the unit, live-browser, daemon,
+  compliance, fuzz, golden and guard suites one line each — and explaining
+  why the Cucumber compliance corpus is fetched at a pinned commit rather
+  than vendored. Its tables are generated from the vars the tests assert
+  against (`bin/gen-what-is-tested`), with a drift guard in the unit suite,
+  so the page cannot quietly disagree with the tests it describes.
+
+<!-- no-entry: sl-5z3oj (v0.5.8 release prep: version bumps, dated header, Stats block, pin sweep, API docs; no shipped surface of its own) -->
+<!-- no-entry: sl-tjfyc (the Warden check before the v0.5.8 tag; no code of its own) -->
+<!-- no-entry: sl-1854 (the Chair's first-hand walk through derived denials before the tag; no code changed, and what it found ships under its own entries or is filed for later) -->
+<!-- no-entry: sl-ksvq (the Conduit project in the separate proofs repository: its README, run records and @because tags corrected around the hub suite run in its own fullstack mode; nothing in ShiftLefter changes) -->
+<!-- no-entry: sl-uu0z (design sitting for the object-level axis of the access matrix: a design note and rulings, no shipped surface; its build halves are sl-nmmz, sl-rl57 and sl-rwbb, which carry their own entries) -->
+<!-- no-entry: sl-4hqr (a race in the crash record added by sl-vkrq in this same release: a scenario that finished its cleanup could be listed as still running; found and fixed before any release carried it, covered by the sl-vkrq entry) -->
+<!-- no-entry: sl-r4eg (Warden finding closed as a duplicate of sl-nemg; no change) -->
+<!-- no-entry: sl-vtdt (Warden finding disproved in pass 2: the behavior is as specified; no change) -->
+<!-- no-entry: sl-ynav (Warden finding disproved in pass 2 as specified, then superseded by the Chair 11-25: the change is sl-xcrv, which has its own Fixes entry) -->
+<!-- no-entry: sl-ffwk (example 09's planning-error tests assert that no setup group's :start ran, by a marker the copy's start writes, instead of a freed port being closed, which any other listener could take; test-only) -->
+<!-- no-entry: sl-so82 (the denials record specs get generators so the spec-health unit test stops failing at random — test reliability; validation of records is unchanged) -->
+<!-- no-entry: sl-kp3v (-n/--dry-run is refused with exit 2 on every command but run; -n was added in this release, so no released version accepted and ignored it) -->
+<!-- no-entry: sl-2vvx, sl-7zno (costume identity reads every listener on the port, compares profile paths canonically and calls an unreadable command line unknown; destroy refuses a stranger without --force; the identity check was added in this release) -->
+<!-- no-entry: sl-goml (sl costume launch refuses while a run wears the costume; the worn-by lock was added in this release) -->
+<!-- no-entry: sl-iq8l, sl-pg34 (a closed Playwright page is not read as a lost costume connection, and the Playwright costume attach shows the first-run download notice; wearing a costume on Playwright was added in this release) -->
+<!-- no-entry: sl-xjoo (the Playwright identity read parses the accessibility snapshot by the rules its serializer writes with, so a name holding ' #', ': ', a brace, a backtick, a quote or a backslash reads, and a name longer than Playwright's 900-character snapshot limit reads unverified instead of a false drift; the identity check was added in this release under sl-37b2) -->
+<!-- no-entry: sl-ryjr (Warden finding: a relative location literal with a raw | threw past the resolver's catch, and a quoted or captured location was read as a path pattern; fixes to sl-u4nl and sl-ltlf, new this release; folded into their entries) -->
+<!-- no-entry: sl-havq (the select-all key for clears and fills is read from the browser's own platform, once per browser, not from the driver map or this JVM's OS; the key-press clear was added in this release under sl-uxa7) -->
+<!-- no-entry: sl-ylf1 (the crash-record half: under setup.clj a crash outside a scenario writes the crash record before the group's :stop runs; the crash record was added in this release under sl-vkrq — the unwritable report path half has its entry) -->
+<!-- no-entry: sl-azgh (the decoded page-address parameter follows the Encoding Standard's UTF-8 decoder, and identity names treat Unicode whitespace as whitespace and drop zero-width characters; the page-address frames and the identity check were added in this release under sl-rl57/sl-1f1f and sl-37b2 — the capture-pattern half has its entry) -->
+<!-- no-entry: sl-gv9l (the derived-denials not-run record reaches the JUnit file and the HTML page, and a login function whose namespace fails to compile shows the compile error; derived denials and function logins were added in this release) -->
+<!-- no-entry: sl-4s4f (the Playwright namespace compiles without Playwright on the classpath, so using the adapter without the jar gives :adapter/dependency-missing; the two type hints that broke it were added in this release under sl-innr and sl-t0h4) -->
+<!-- no-entry: sl-jgnx (the crash record counts a queued scenario that never ran as not started, names a scenario that finished before the crash but had not been reported yet, and the HTML crash line shows later crashes; the crash record was added in this release) -->
+<!-- no-entry: sl-2mwq (capture.sh g1 derives the failure fragment from the single run's report island — the site's dev-only capture harness; no shipped surface) -->
+<!-- no-entry: sl-xwyp (the live Playwright browser tests open the bundled fixture server instead of example.com — test-only; zero external network) -->
+<!-- no-entry: sl-1dx8 (the live Playwright adapter tests and the Etaoin integration workflow test open the bundled fixture server instead of example.com, and a live-network pin fails the suite if a live-gated test fetches a non-loopback host again — test-only) -->
+<!-- no-entry: sl-73wa (locator playground: fixture pages in the bundled fixture server — every locator kind under a ?change= dial, every element kind with its computed identity, two nesting levels plus one incidental third, a declared-unsupported WILD page, and a machine-readable support matrix with a gated self-check on both backends — fixture-server routes and a self-check; no user-facing contract changes) -->
+<!-- no-entry: sl-81p9 (spike: measured the cost of reading computed role + accessible name per element resolution on both backends; report only, no shipped surface — the build is sl-37b2) -->
+<!-- no-entry: sl-gvo7 (Conduit baseline lives in the sibling shiftlefter-proofs repo; nothing in this repo's shipped surface changed; notes/conduit/ pin files moved there) -->
+<!-- no-entry: sl-tz80 (a design question, answered by ruling: the allowed set is declared; its shipped surface is the re-base bead sl-xl0c) -->
+<!-- no-entry: sl-64yh (the derived-denials groom umbrella: rulings R1–R13 and the stage beads; its shipped surface is sl-lqhv's entry) -->
+<!-- no-entry: sl-49oy (derived denials stage 1.5: Conduit's expectations.edn, subject session declarations and run record live in the sibling shiftlefter-proofs repo; nothing in this repo's shipped surface changed) -->
+<!-- no-entry: sl-xl0c (re-base of the unreleased sl-lqhv on the declared allowed set — stage 2 sitting S1–S5; the sl-lqhv entry above was rewritten to the declared shape, so this bead has no entry of its own) -->
+<!-- no-entry: sl-snuc (the declaration changes of stage 2 sitting rulings S6/S9/S10/S11 — session keyed by interface, the costume as a layer, the page landmark, proving pages and the check order — land in the unreleased sl-lqhv entry above, rewritten again; no entry of its own) -->
+<!-- no-entry: sl-e9wz (pre-history callouts: wiki provenance + Herald voice candidates in the sl-vision repo; nothing in this repo's shipped surface changed) -->
+<!-- no-entry: sl-7kwh (repl-test's fake driver now points at an unlistened ephemeral loopback port instead of ChromeDriver's default 9515, so the bare unit suite stays green with a live ChromeDriver up — test-only) -->
+<!-- no-entry: sl-rxrt (the v0.5.7 release gate — its post-tag commits touched only CHANGELOG markers and the Stats line; the release shipped under the 0.5.7 section) -->
+
+<!-- no-entry: sl-93gh (access page set: three-role fixture pages in the bundled fixture server — redirect, a forbidden page, a refusal in place, absent and disabled controls, a page that flashes then moves, late content, a page reached only through state, an address shut to everyone, two pages that end unclassified — plus the SL project that declares them at test/fixtures/access and its live test on both backends; a test surface for derived denials, no shipped behavior) -->
+
+<!-- no-entry: sl-ftp1 (release-tooling hygiene — the public-export leak audit now refuses any prompts/*.md literal, and the one guard-test docstring that carried one is reworded; no shipped behavior) -->
+
+<!-- no-entry: sl-dej4 (the derived-denials executor tests run on an injected clock — the executor and the session take an optional `:clock` the runner never passes, so production stays on the JVM clock; the tests no longer sleep for real or fail under processor starvation; no shipped behavior) -->
+<!-- no-entry: sl-tubq (a measurement report and its script: nested collection members on Playwright, snapshots against Locators; notes/ and scripts/ only, no shipped surface) -->
+<!-- no-entry: sl-nmrc (the parent bead of the derived denials executor: everything it shipped is entered under its slices sl-5ns1, sl-tf6n, sl-beaw and sl-c809) -->
+<!-- no-entry: sl-node (the unit suite no longer depends on test order: a test-runner hook empties the step registry and the intent cache before every test namespace, and the denials executor test clears before it reloads the built-in steps — test-only; no shipped surface) -->
+
+<!-- no-entry: sl-yjjg (Warden finding: launch took back only a handed-over costume, not a run-opened one; both custody and launch are new in this release, and the sl-3j7c entry states the fixed behavior) -->
+<!-- no-entry: sl-y8u0 (Warden finding: on Playwright the declared-identity read inside a frame always read unverified; identity reads are new in this release, found and fixed before any release carried them) -->
+<!-- no-entry: sl-lph6 (Warden finding: the strict single-element lookup, new in this release under sl-jmks, could act on the first of two matches rendered between its two calls; fixed before any release carried it, and the sl-jmks entry already states the behavior) -->
+<!-- no-entry: sl-ts46 (Warden finding: docs still said a costume on Playwright is refused at planning; example 09's README, docs/derived-denials.md and the sl-tf6n entry corrected, all about this release's own features) -->
+<!-- no-entry: sl-gojo (fix to sl-8c3l, new this release; folded into its entry) -->
+<!-- no-entry: sl-17ca (fix to sl-k22l, new this release; folded into its entry) -->
+<!-- no-entry: sl-lsg6 (Warden finding: the crash form's cleanup outcomes were not scrubbed, so a hook's non-EDN ex-data made the --edn crash form unreadable; the crash record is new in this release under sl-vkrq) -->
+<!-- no-entry: sl-53ag (Warden finding: a worker that outlived its run could still arm the next warm run's crash; crash! now checks the run token like the record's other writes; the crash record and its stale-token claim are new in this release under sl-vkrq) -->
+<!-- no-entry: sl-74hq (fix to sl-x7rw, new this release; folded into its entry) -->
+<!-- no-entry: sl-8d30 (fix to sl-8mfn, new this release; folded into its entry) -->
+<!-- no-entry: sl-xdkx (fix to sl-8mfn, new this release: SVG text and a visible child of a visibility:hidden parent read "" on Playwright; folded into its entry) -->
+<!-- no-entry: sl-p6bd (fix to sl-xiur, new this release; folded into its entry) -->
+<!-- no-entry: sl-xk4v (fix to sl-ltlf, new this release; folded into its entry) -->
+<!-- no-entry: sl-h8sx (fix to sl-8c3l and sl-x7rw, new this release; their cost claims restated as the counted quantity) -->
+<!-- no-entry: sl-xu0u (fix to sl-3j7c and the etaoin re-pin, new this release: user-facing daemon status wording and comments only) -->
+<!-- no-entry: sl-nldc (fix to sl-8c3l, new this release: its entry already says a locator of another kind is a loud load error; element bindings are now checked too) -->
+<!-- no-entry: sl-b6dg (fix to sl-rl57 and sl-cjpk, new this release: the four page-address frames take Intent.element for its :shape as the generated docs said; the builtins state the fill fidelity difference; folded into those entries) -->
+<!-- no-entry: sl-1f1f (fix to sl-rl57, new this release: the parameter is captured raw, with a decoded frame by the WHATWG rule; folded into its entry) -->
+<!-- no-entry: sl-gvuy (fix to sl-vkrq, new this release: a second simultaneous crash is kept and counted as crashed; folded into its entry) -->
+<!-- no-entry: sl-d3ug (Warden finding: a string :type in a step's ex-data crashed the JUnit writer; fix to sl-54jn, new this release; folded into its entry) -->
+<!-- no-entry: sl-8z3v (Warden finding: a control character in a matrix message made the JUnit unreadable; fix to sl-beaw, new this release; folded into its entry) -->
+<!-- no-entry: sl-llzq (Warden finding: the matrix ran in every unlabeled setup group; fix to sl-5ns1, new this release; folded into its entry) -->
+<!-- no-entry: sl-cyg0 (Warden finding: class names :let-in / :present inverted the verdict; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-tgi8 (Warden finding: a condition beside :any-of was never read; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-749r (Warden finding: a second form in expectations.edn was dropped; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-xyo0 (Warden finding: three malformed expectations shapes crashed with exit 3; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-fdv7 (Warden finding: grouped controls were timed from their own start; fix to sl-ilq3, new this release; folded into its entry) -->
+<!-- no-entry: sl-t7l1 (Warden finding: a page could move on while its controls were measured; fix to sl-ilq3, new this release; folded into its entry, with the errata line) -->
+<!-- no-entry: sl-zmch (Warden finding: the matrix ignored a run abort and a second Ctrl-C; fix to sl-beaw, new this release; folded into its entry) -->
+<!-- no-entry: sl-jbuz (Warden finding: a browser that could not be started counted as a failed login, exit 1; fix to sl-c809, new this release; folded into its entry) -->
+<!-- no-entry: sl-innr (Warden finding: an ambiguous drag target's error named the source; fix to sl-jmks, new this release; folded into its entry) -->
+<!-- no-entry: sl-d7ob (Warden finding, three edges probed: (a) an interrupted login function read as a failed login, fix to sl-tf6n; (b) a recipe acting as a wearing persona opened the costume's Chrome, fix to sl-5ns1; both new this release, folded into their entries; (c) Chrome's own error page satisfying a url-only refusal: probed live on both backends, did not reproduce (WebDriver keeps the requested address, Playwright throws), no change) -->
+<!-- no-entry: sl-rgye (Warden finding: a [*] control address was accepted; fix to sl-ilq3, new this release; folded into its entry) -->
+<!-- no-entry: sl-ibim (Warden finding: circumstance identity depended on key order and lost nil/false keys; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-nh14 (Warden finding: JUnit, console and plan names dropped a subject type's namespace; fix to sl-beaw and sl-5ns1, new this release; folded into sl-beaw's entry) -->
+<!-- no-entry: sl-9zam (test-only: the IPv6-only readiness test holds 127.0.0.1 at its port while it waits) -->
+<!-- no-entry: sl-xq0t (test-only: the freshness test makes its scratch dir through fs/create-temp-dir, so the temp hook deletes it) -->
+<!-- no-entry: sl-7h2d (the example 09 suite's NPE becomes a named failure, test-only; the aborted row's ChromeDriver evidence is a fix to sl-beaw, new this release, folded into its entry) -->
+<!-- no-entry: sl-1upj (test-only: the example 09 README guard checks each row's Exit cell against the suite case's asserted exit, as well as its name) -->
+<!-- no-entry: sl-3z0k (Warden finding: a named refusal's record hid the page let in before it; fix to sl-5ns1, new this release; folded into its entry) -->
+<!-- no-entry: sl-omb7 (Warden finding: two matching classes on one line tie-broke by class name; fix to sl-5ns1, new this release; folded into its entry) -->
+<!-- no-entry: sl-t0h4 (Warden finding: Playwright's identity read used the first of two matches; fix to sl-37b2, new this release; folded into its entry) -->
+<!-- no-entry: sl-arym (test hygiene: the unit and e2e suites now delete the temp dirs and files they create, and the release runbook gains a once-per-release step that clears leftover sl-* dirs; development-only, no shipped surface) -->
+<!-- no-entry: sl-vfu0 (test-only: the daemon suite's client-killed-run-completes-server-side read the JUnit after group 1; it now holds group 2 at its start, checks the file holds group 1 alone, then waits for group 2's content before its assertions) -->
+<!-- no-entry: sl-v3ef (Warden finding: a hash-routed :path loaded clean and never matched, and :unknown-object :off silenced unfilled location params; fix to sl-ltlf, new this release; folded into its entry) -->
+<!-- no-entry: sl-p6g1 (Warden finding: a broken glossary fell back to an empty one and printed misleading expectations errors; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-s6lj (Warden finding: inert page rows, class-kind mismatches in page and control slots, a settle time at or above the deadline, and a docs sample naming an undeclared class; fix to sl-lqhv and sl-c809, new this release; folded into sl-lqhv's entry, the sample fixed in docs/derived-denials.md) -->
+<!-- no-entry: sl-pr19 (Warden finding F9: a :wears or :auth :costume type was described as running and was silently never run; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-mons (Chair ruling 11-21: an unverified identity read at :identity-drift :error fails the step as unobserved; fix to sl-9qli/sl-37b2, new this release; folded into its entry) -->
+<!-- no-entry: sl-s4w0 (test-only: the pins check requires each anchor within its range's first 5 lines; 17 drifted pins re-pinned) -->
+<!-- no-entry: sl-xfmn (Warden pass 3 finding A01: a costume worn on Playwright failed every step on a nested collection member under the default :members :current, the pruning engine being registered before the CDP attach; fix to sl-3j7c and sl-x7rw, new this release, whose entries state the fixed behavior) -->
+<!-- no-entry: sl-5tam (Warden pass 1 finding: under a base URL with a path the matrix judged the bare door, so an address-only refusal class matched the page itself; fix to sl-5ns1, new this release, folded into its entry) -->
+<!-- no-entry: sl-4mmk (Warden pass 3 finding B01: the same root gave a green run when no allowed check ran; fixed with sl-5tam, folded into sl-5ns1's entry) -->
+<!-- no-entry: sl-ww3a (Warden pass 3: count steps counted instances, not matches, after a [*] hop; fix to sl-8c3l, new this release; folded into its entry) -->
+<!-- no-entry: sl-59jn (Warden pass 3: on Playwright the matrix read a look that timed out as absent; fix to sl-5ns1/sl-b2fz, new this release; folded into sl-5ns1's entry) -->
+<!-- no-entry: sl-aeyv (Warden pass 3: sl orient said a project was fine where the dry run exited 2 on hooks.clj / expectations.edn; orient's parity rule is sl-j2c3, new this release; folded into its entry) -->
+<!-- no-entry: sl-03z2 (Warden pass 3: a subjects glossary that loads empty buried the cause under known: [] lines; fix to sl-p6g1 / sl-lqhv, new this release; folded into sl-lqhv's entry) -->
+<!-- no-entry: sl-bfmd (Warden pass 3: wait-for rewrote the URL's host, refused underscore hosts, and doctor dialed remote hosts; readiness and the doctor probe are sl-xiur, new this release; folded into its entry) -->
+<!-- no-entry: sl-ct0v (the Chair 11-24: a bad [:runner :seed] / [:runner :capture] value is a planning error, superseding sl-08f7's and sl-3q9r's warnings; shipped in 0.5.7, folded into sl-ev84's Fixes entry beside the sl-hlkz supersession) -->
+<!-- no-entry: sl-jigp (Warden pass 3: unknown keys in expectations.edn were silently ignored; expectations.edn is new this release; folded into sl-lqhv's entry) -->
+<!-- no-entry: sl-5a31 (Warden pass 3: a bare class name loaded and wrote a record its own spec refused; new this release; folded into sl-lqhv's entry, and the record's writer checks its spec) -->
+<!-- no-entry: sl-l4i6 (Warden pass 3: a list :cells and a class mixing page and element conditions passed the class-kind check; new this release; folded into sl-lqhv's entry) -->
+<!-- no-entry: sl-y10f (Warden pass 3: should not see on a dead driver was a failed step, exit 1, not unobserved, exit 4; fix to sl-b2fz, new this release; folded into its entry) -->
+<!-- no-entry: sl-3hdd (Warden pass 3: should not see Coll[*].el passed while some instance showed it; fix to sl-k22l, new this release; folded into its entry) -->
+<!-- no-entry: sl-20ek (Warden pass 3, the stopgap for sl-ojk5: a refused control's short look could be vouched for by a witness whose page settled later; fix to sl-ilq3 and sl-fdv7, new this release; folded into sl-ilq3's entry) -->
+<!-- no-entry: sl-i5a2 (Warden pass 3 finding A10: an in-place refusal over the page's own landmark counted as a demonstrated denial; fix to sl-5ns1, new this release; folded into its entry) -->
+<!-- no-entry: sl-4dih (Warden pass 3 finding B14: the matrix kept time on the wall clock, and a settle time within an interval of the deadline passed the lint; fix to sl-5ns1 and sl-lqhv, new this release; the clock is not user-visible, the lint sentence is amended in sl-lqhv's entry) -->
+<!-- no-entry: sl-p2ou (Warden pass 3 finding A24: the headline's allowed and controls-shown denominators were the run's count, not the plan's; fix to sl-tf6n, new this release; folded into its entry) -->
+<!-- no-entry: sl-lmdi (Warden pass 3 finding A28: five planner disagreements — two sessions on one instance, unprovisionable miscounted, a control on a page not checked, a scalar entry's line, a costume type with no proving page stopping the run; fix to sl-lqhv, new this release; folded into its entry) -->
+<!-- no-entry: sl-g58b (Warden pass 3 finding A23: the HTML denials grid left out a hand-written control row, the closing revisit, a matching refusal's flash and the could-not-start login wording; fix to sl-tf6n, new this release; folded into its entry) -->
+<!-- no-entry: sl-y6aw (Warden pass 3 finding A26: "fresh headless browsers" was not enforced — the matrix uses the interface's own settings; the sl-5ns1 entry, the lifecycle topic and the executor docstring reworded, all new this release; nothing forced headless) -->
+<!-- no-entry: sl-eo0v (Warden pass 3 finding A39 (a): after a frame switch, a top-level navigation left Playwright in the dead frame where WebDriver returns to the page; fix to sl-zpau, new this release; folded into its entry. Part (b), a Playwright step beside an open alert hanging where WebDriver fails unexpected alert open, is folded into sl-hlvv's entry) -->
+<!-- no-entry: sl-900i (denials half: an interrupt during a look read as a failed look and the session ran on; fix to sl-beaw, new this release; folded into its entry — the runner half has its own Fixes entry above) -->
+<!-- no-entry: sl-27gf (Warden pass 3 finding A34: the daemon's environment signature counted most terminals' per-pane ids, so panes respawned each other's daemon; fix to sl-cqtk, new this release; folded into its entry) -->
+<!-- no-entry: sl-v4vr (Warden pass 3 finding A11: costume custody was silently off without lsof — no warning, no doc, no doctor probe; fix to sl-3j7c, new this release; folded into its entry) -->
+<!-- no-entry: sl-yk3l (fix to sl-u5gg, new this release: the driver-failure line names the reference the step wrote; folded into its entry) -->
+<!-- no-entry: sl-a5g1 (this section's own upkeep: the summary at its head, sl-yk3l folded, sl-54jn and sl-ne6x merged, four kept entries corrected; no shipped behavior) -->
+<!-- no-entry: sl-floq (the 0.5.8 audit itself, three passes; no code of its own — every finding it kept carries its own entry or no-entry line) -->
+
+---
+
 # Changelog: 0.5.7
 
 **Release Date:** 2026-10-20
@@ -58,6 +1963,9 @@ The counts assume the Cucumber corpus fetched and the jar built; a cold clone re
   (sl-8nku).
 
 <!-- no-entry: sl-qz9d (v0.5.7 release prep — version bumps, dated header, Stats block, pin sweep, codox regen; no shipped surface of its own) -->
+<!-- no-entry: sl-n40x (the v0.5.7 Warden delta pass — process record; READY twice, D1 shipped under sl-0qzd) -->
+<!-- no-entry: sl-5j2i (the instrument program's pending decisions, each pinned to its checkpoint — process record, closed at the tag) -->
+<!-- no-entry: sl-8pqh (shiftlefter.com homepage ship — the post-tag site wave; site repo only) -->
 <!-- no-entry: sl-rxrt (the v0.5.7 release gate bead — process record; the release itself is this section) -->
 <!-- no-entry: sl-wfnl (the v0.5.7 Warden batch audit — process record; the fixes it produced ship under sl-8ezu, sl-mk0t and sl-cotp) -->
 <!-- no-entry: sl-wybt (the v0.5.7 Herald release pass — this section's narrative, Breaking Changes and docs-drift fixes; no shipped behavior) -->

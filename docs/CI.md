@@ -1,8 +1,8 @@
 # Running ShiftLefter in CI
 
-Wire `sl run` into a CI pipeline: JUnit XML into your CI's test widget,
-tag-filtered subsets for merge-request pipelines, and exit codes designed for
-gating. Everything on this page is Tier A — a Java 21+ image and the `sl` CLI,
+Wire `sl run` into a CI pipeline: exit codes designed for gating,
+tag-filtered subsets for merge-request pipelines, and reports your CI can
+keep or show (JUnit XML is there for a CI that has a test widget). Everything on this page is Tier A — a Java 21+ image and the `sl` CLI,
 no Clojure toolchain (see [What can I do?](INSTALL-TIERS.md)).
 
 The worked examples target GitLab CI and GitHub Actions, but the pieces —
@@ -22,6 +22,10 @@ that missing — or partial, all-green — report as success. So:
 - Let `sl run`'s exit code fail the job. Don't append `|| true`, and don't
   `allow_failure` the test job. Any nonzero exit is a failed gate.
 - Treat the JUnit report as *display*, not as the gate.
+- Warnings (a misspelled config key, a glossary flag that is ignored, a bare
+  `@skip`) never change the exit code. They are on stderr, in the `--edn`
+  record, under "Warnings" in the HTML report, and in the JUnit file as
+  `<system-err>` on each feature suite.
 - When you need to know *which kind* of red — app failure (1), plan problem
   (2), harness breakage (4), crash (3) — read the exit code's value or the
   `--edn` record, and route accordingly: page the app team on 1, fix the
@@ -30,7 +34,12 @@ that missing — or partial, all-green — report as success. So:
 
 In a single-group run the report never contradicts the exit code: the XML
 contains at least one `<failure>`/`<error>` exactly when the run exits
-nonzero. In a multi-group run that equivalence holds only for the groups that
+nonzero, and the two elements mirror the two codes — `<failure>` is every
+exit-1 verdict (a scenario that failed, however its step failed: an
+assertion, a SUT error, an exception), `<error>` is every exit-4 one (a
+harness error, an unobserved scenario). The HTML report's rows say the same
+words as the run counts: `FAILED` for a failed scenario, `ERROR` only for an
+errored one, with the error class as a detail line under the step. In a multi-group run that equivalence holds only for the groups that
 ran — a later group's planning failure exits 2 beside a file that may be all
 green (see [ERRATA E009](../ERRATA.md#e009-junit-xml-has-no-official-spec--we-target-the-consumer-subset)
 D3). `sl run`'s codes:
@@ -40,7 +49,7 @@ D3). `sl run`'s codes:
 | 0 | Existential pass: ≥1 scenario selected, all ran to a tolerated outcome, none failed or errored (pending tolerated only under `:allow-pending?`) |
 | 1 | One or more scenarios failed (valid tests, app wrong), or pending steps when not allowed, or a stale `@blocked` claim (XPASS — the test's claim about the app is what is wrong; still a failing corpus) |
 | 2 | Planning failure (undefined steps, parse errors, config errors, no features found, bad flags, empty selection) — **single-group: no JUnit file; multi-group: the file covers only the groups that ran** — gate on the exit code |
-| 3 | Runner crash (unexpected exception) — **the JUnit file carries an `sl-crash` suite with one `<error type="crash">` beside every scenario that completed, and the HTML page (the invocation TOC in a multi-group run) reads CRASHED — every pipeline, since 0.5.7** — gate on the exit code |
+| 3 | Runner crash (unexpected exception) — **the JUnit file carries an `sl-crash` suite with one `<error type="crash">` beside every scenario that completed, and the HTML page (the invocation TOC in a multi-group run) reads CRASHED — every pipeline, since 0.5.7**; since 0.5.8 the record is written before any clean-up and names the scenarios that were in flight (they read as interrupted, their Afters and browsers cleaned within a 30 s ceiling) — gate on the exit code; if the environment looks wrong afterwards, reset it |
 | 4 | Run degraded: the harness's own machinery broke (hook throw, capability provisioning, capture — counted `error`) or a step's adapter classified its failure `:observation` (no answer existed — counted `unobserved`) — the run proves nothing about the app for those scenarios |
 
 A **cancelled job** that reaches the runner is an abort, and an aborted
@@ -226,8 +235,8 @@ downloads must be the same release (the flags below exist only in the
 0.5.6+ scripts), and a tag never moves under a pipeline the way `main` does.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/SHIFT-LEFTER/shiftlefter/v0.5.7/release/install.sh \
-  | bash -s -- --version 0.5.7 --no-write-agents
+curl -fsSL https://raw.githubusercontent.com/SHIFT-LEFTER/shiftlefter/v0.5.8/release/install.sh \
+  | bash -s -- --version 0.5.8 --no-write-agents
 ```
 
 - **Pin the tag in the URL and `--version` to the same release** — the one
@@ -255,12 +264,12 @@ image: eclipse-temurin:21-jre
 stages: [test]
 
 cache:
-  key: "sl-0.5.7"
+  key: "sl-0.5.8"
   paths: [sl/]
 
 .install-sl: &install-sl
   - apt-get update -qq && apt-get install -y -qq --no-install-recommends curl unzip
-  - '[ -x sl/sl ] || curl -fsSL https://raw.githubusercontent.com/SHIFT-LEFTER/shiftlefter/v0.5.7/release/install.sh | bash -s -- --version 0.5.7 --no-write-agents'
+  - '[ -x sl/sl ] || curl -fsSL https://raw.githubusercontent.com/SHIFT-LEFTER/shiftlefter/v0.5.8/release/install.sh | bash -s -- --version 0.5.8 --no-write-agents'
 
 smoke:
   stage: test
@@ -304,8 +313,8 @@ Notes:
 
 ## Worked example: GitHub Actions
 
-GitHub Actions has no built-in JUnit test widget. The report is still worth
-producing: upload it as an artifact, and add a third-party reporter action
+GitHub Actions has no built-in JUnit test widget. If you want the report
+there, upload it as an artifact, and add a third-party reporter action
 (e.g. `dorny/test-reporter` or `mikepenz/action-junit-report`) if you want
 results rendered as check-run annotations — evaluate those separately; they
 aren't ours.
@@ -329,8 +338,8 @@ jobs:
           java-version: '21'
       - name: Install sl
         run: |
-          curl -fsSL https://raw.githubusercontent.com/SHIFT-LEFTER/shiftlefter/v0.5.7/release/install.sh \
-            | bash -s -- --version 0.5.7 --no-write-agents
+          curl -fsSL https://raw.githubusercontent.com/SHIFT-LEFTER/shiftlefter/v0.5.8/release/install.sh \
+            | bash -s -- --version 0.5.8 --no-write-agents
       - name: Run features
         # PRs run the @smoke subset; main runs everything.
         run: |

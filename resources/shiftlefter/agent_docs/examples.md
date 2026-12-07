@@ -130,7 +130,7 @@ _Verbatim from `examples/svo-demo/sl/glossary/subjects.edn`._
 
 ## Macro registry (INI)
 
-Domain actions are MACROS, not interface verbs: "logs in" is a contraction of several interface steps (fill, fill, click) wearing a domain name, authored as data in an INI registry and invoked from Gherkin with a trailing ` +` provenance marker (`When Alice logs in +`). Enable via `:runner {:macros {:enabled? true :registry-paths [...]}}`. The match is fixed text today (no subject/argument parameterization — named-argument macros are roadmapped); never declare a domain action as a glossary verb, which types a word nothing can run.
+Domain actions are MACROS, not interface verbs: "logs in" is a contraction of several interface steps (fill, fill, click) wearing a domain name, authored as data in an INI registry and invoked from Gherkin with a trailing ` +` provenance marker (`When Alice logs in +`). Enable via `:runner {:macros {:enabled? true :registry-paths [...]}}`. The match is fixed text today (no subject/argument parameterization — named-argument macros are roadmapped); never declare a domain action as a glossary verb, which types a word nothing can run. A macro call works in a Scenario Outline and in a Background before one; a row value may be part of the call (`When :user/alice tops up by <n> +` needs one macro for each value of `n`), but it does not reach the macro's own steps.
 
 _Verbatim from `examples/svo-demo/sl/macros/login.ini`._
 
@@ -242,7 +242,7 @@ _Verbatim from `examples/06-nested-parent-anchored/sl/glossary/intents/rating.ed
 
 ## Feature: intent refs and nested addresses
 
-Built-in steps driving the parent-anchored intents above. Note the single-quoted literals (double quotes are reserved) and that no selector ever appears in step text.
+Built-in steps driving the parent-anchored intents above. Note the single-quoted literals (double quotes are reserved) and that no selector ever appears in step text. Two collection levels — an indexed instance that is itself a collection root, then an index and an element inside it, as in example 05's `Thread.post[1].comment[2].author` — are the promised depth on both browser backends; deeper addresses resolve by the same walk but are incidental: unpromised, unasserted.
 
 _Verbatim from `examples/06-nested-parent-anchored/sl/features/catalog.feature`._
 
@@ -288,6 +288,79 @@ Feature: Login page
     And :user clicks {:css "button[type='submit']"}
     Then :user should see 'Welcome, alice!'
     And :user should be on '/dashboard'
+```
+
+## Expectations: derived denials
+
+Who is allowed where, declared once in `sl/expectations.edn` beside the config: the refusal classes and their signatures, the `:allowed` map keyed by page and `Page.control`, the pages declared `:not-checked` with a reason, and the `:cells` that override a default. The run derives every denial from it and checks each one in a browser as each user type (`sl agent-doc denials`; the record, `sl agent-doc denials-record`).
+
+_Verbatim from `examples/09-derived-denials/sl/expectations.edn`._
+
+```edn
+;; Who is allowed where on the access fixture (sl-93gh; slice two of
+;; sl-nmrc, sl-tf6n: the disabled control and the pages declared not checked).
+;;
+;; Not here, on purpose: Members.archive (aria-disabled, no native disabled
+;; state — the control the two browser backends read differently, sl-d5c4);
+;; a live test declares it in a copy to pin today's divergence.
+{:expectations/version 1
+
+ :default {:expect :denied/redirect
+           :element :denied/absent}
+
+ :denial-classes
+ {;; SHORT form: "Login is showing". Every type is allowed on Login, so the
+  ;; guard (being shown P is never a refusal of P) is what keeps those
+  ;; visits from reading as refusals.
+  :denied/redirect  {:desc "sent to the login page"
+                     :signatures {:web {:region-visible "Login"}}}
+  ;; Short form again; Forbidden is open to everyone too.
+  :denied/forbidden {:desc "sent to the separate forbidden page"
+                     :signatures {:web {:region-visible "Forbidden"}}}
+  :denied/inline    {:desc "same address, the page's own chrome, an access error in the middle"
+                     :signatures {:web {:region-visible "AccessError"}}}
+  :denied/absent    {:desc "the control is not rendered"
+                     :signatures {:web {:element-absent true}}}
+  ;; S16: rendered, and the browser reports it not enabled
+  :denied/disabled  {:desc "the control is rendered, greyed out"
+                     :signatures {:web {:element-disabled true}}}}
+
+ :allowed
+ {"Home"      :any
+  "Login"     :any
+  "Forbidden" :any
+  "Members"   #{:user :admin}
+  "Admin"     #{:admin}
+  "Reports"   #{:admin}
+  "Preview"   #{:user :admin}
+  "Late"      #{:user :admin}
+  "Retired"   #{}
+
+  ;; controls in the shared nav
+  "Nav.members" #{:user :admin}
+  "Nav.admin"   #{:admin}
+  "Nav.logout"  #{:user :admin}
+  "Nav.login"   #{:guest}
+  ;; controls on an owned page
+  "Members.audit"  #{:admin}
+  "Members.invite" #{:admin}
+  "Late.export"    #{:admin}}
+
+ ;; S20: pages no check is planned for, the reason in source. Confirm is
+ ;; reached only through state (a draft); Restless and Stuck end
+ ;; unclassified on purpose — a live test adds each to :allowed to produce
+ ;; that verdict.
+ :not-checked
+ {"Confirm"  "needs a draft; no cold door"
+  "Restless" "flips forever; the unclassified case is made on purpose by a test"
+  "Stuck"    "never arrives; the unclassified case is made on purpose by a test"}
+
+ :cells
+ [{:region "Admin"   :subject :user            :expect :denied/forbidden}
+  {:region "Retired" :subject #{:user :admin}  :expect :denied/forbidden}
+  {:region "Reports" :subject #{:guest :user}  :expect :denied/inline}
+  ;; S16: the invite button is rendered for user, disabled
+  {:element "Members.invite" :subject :user :expect :denied/disabled}]}
 ```
 
 ## Run-level orchestration: setup.clj

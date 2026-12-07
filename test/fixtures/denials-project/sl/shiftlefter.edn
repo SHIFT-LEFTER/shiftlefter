@@ -1,0 +1,15 @@
+;; sl-lqhv fixture: a project with sl/expectations.edn beside this config, so
+;; `sl run --dry-run` prints the derived-denials plan. Three provisionable
+;; subjects (guest / member / admin) and one that is not (bot); three regions
+;; with a direct door, one nobody reaches, one parametric, two with no door.
+;; Nothing here ever runs a browser — the tests dry-run it.
+{:runner {:macros {:enabled? true
+                   :registry-paths ["macros/admin.ini"]}}
+ :interfaces {:web {:type :web :adapter :etaoin
+                    :config {:base-url "http://localhost:9099"}}}
+ :costumes {:member {:interface :web}}
+ :circumstance {:feature-flags "baseline" :cohort :control}
+ :enforcement {:unknown-subject :error
+               :unknown-verb :warn
+               :unknown-object :error
+               :unknown-interface :error}}

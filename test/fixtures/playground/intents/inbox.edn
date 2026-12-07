@@ -1,0 +1,6 @@
+;; Inbox — a collection whose count is deliberately unpredictable (2 → 3 → 5
+;; per request). Resolves fine; defeats any fixed index. The LOCATORS.md
+;; "count you can state in advance" criterion, as an anti-case.
+{:intent "Inbox"
+ :elements {}
+ :collections {:notifications {:intent "Note" :selector {:web {:css ".inbox .note"}} :cardinality :many}}}

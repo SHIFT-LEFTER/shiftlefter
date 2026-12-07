@@ -694,6 +694,17 @@
       (>= waited timeout-ms) false
       :else (do (Thread/sleep 100) (recur (+ waited 100))))))
 
+(defn- wait-for-content
+  "Poll `path` until its text contains `needle`, up to timeout-ms; true if
+   it did (sl-vfu0: a file rewritten as the run goes is read only once it
+   holds what the test is about)."
+  [path needle timeout-ms]
+  (loop [waited 0]
+    (cond
+      (and (.exists (io/file path)) (str/includes? (slurp path) needle)) true
+      (>= waited timeout-ms) false
+      :else (do (Thread/sleep 100) (recur (+ waited 100))))))
+
 (deftest ^:daemon busy-daemon-rejects-second-invocation
   (skip-without-jar
    (fn []
@@ -900,6 +911,139 @@
          (finally (reap! root)))))))
 
 ;; -----------------------------------------------------------------------------
+;; 11b. Environment change bounces the daemon (sl-cqtk). A JVM's environment
+;;      is a start-time snapshot, so the only way a warm run can see the
+;;      shell's CURRENT environment is a respawn: bin/sl records a signature of
+;;      the non-volatile environment at spawn (env-sig beside lib-sig) and the
+;;      next IDLE call with a different signature stops + respawns. The probe
+;;      is a setup.clj whose :start writes what System/getenv sees — the
+;;      natural spelling, the one Conduit F10 found lying.
+;; -----------------------------------------------------------------------------
+
+(defn- write-env-probe-setup!
+  "sl/setup.clj whose :start records (System/getenv \"CQTK_PROBE\") into the
+   absolute `marker` file; `features` are the group's declared features,
+   resolved against sl/ (so the root-level fixtures are `../x.feature`)."
+  [root marker features]
+  (spit (str (fs/path root "sl" "setup.clj"))
+        (str "(ns setup)\n"
+             "(defn setups [_]\n"
+             "  [{:label \"env-probe\"\n"
+             "    :start (fn [_] (spit \"" marker "\" (str (System/getenv \"CQTK_PROBE\"))) {})\n"
+             "    :features " (pr-str features) "}])\n")))
+
+(deftest ^:daemon env-change-bounces-daemon
+  (skip-without-jar
+   (fn []
+     (with-root
+      (fn [root]
+        (let [marker (str (fs/path root "MARK"))
+              run    (fn [env] (run-sl root ["run" "ok.feature" "--step-paths" "steps"]
+                                       :env env))
+              seen   #(slurp marker)]
+          (write-env-probe-setup! root marker ["../ok.feature"])
+          (let [r1 (run {"CQTK_PROBE" "A"})
+                d1 (read-daemon root)]
+            (is (= 0 (:exit r1)) (str "warm run under env A: " (:err r1)))
+            (is (some? d1) "precondition: daemon running")
+            (is (= "A" (seen)) "setup.clj's System/getenv saw env A")
+            (testing "a changed variable respawns the daemon and the run sees the new value"
+              (let [r2 (run {"CQTK_PROBE" "B"})
+                    d2 (read-daemon root)]
+                (is (= 0 (:exit r2)) (str "warm run under env B: " (:err r2)))
+                (is (some? d2))
+                (is (not= (:pid d1) (:pid d2)) "new pid — daemon bounced on env change")
+                (is (= "B" (seen)) "System/getenv now says B (no accessor, the natural spelling)")
+                (testing "a stable environment does not respawn (no ping-pong while nothing changes)"
+                  (run {"CQTK_PROBE" "B"})
+                  (is (= (:pid d2) (:pid (read-daemon root))) "same pid under the same env"))
+                (testing "an excluded (per-terminal) variable does not respawn"
+                  (run {"CQTK_PROBE" "B" "COLUMNS" "71" "LINES" "19" "SHLVL" "9"})
+                  (is (= (:pid d2) (:pid (read-daemon root))) "same pid — geometry is noise"))
+                (testing "SHIFTLEFTER_* no longer forces cold: it is a variable like any other"
+                  (let [r5 (run {"CQTK_PROBE" "B" "SHIFTLEFTER_PROBE" "1"})
+                        d5 (read-daemon root)]
+                    (is (= 0 (:exit r5)))
+                    (is (some? d5) "still routed warm — a daemon exists")
+                    (is (not= (:pid d2) (:pid d5)) "and it bounced: the new variable counts"))))))))))))
+
+;; -----------------------------------------------------------------------------
+;; 11c. Stale while BUSY is the busy rejection, never a stop (sl-cqtk). Before
+;;      this, a stale daemon (jar/lib/java) got a blocking stop + SIGTERM after
+;;      2 s — rebuilding in terminal two killed terminal one's run. Now the
+;;      stale path asks the daemon to stop only if idle (one tryLock); busy
+;;      means exit 2 / :daemon/busy for THIS call, and never a cold run beside
+;;      the warm one. The marker file is the cold-run detector: a cold run
+;;      would have executed setup.clj and rewritten it.
+;; -----------------------------------------------------------------------------
+
+(deftest ^:daemon stale-while-busy-rejects-never-aborts
+  (skip-without-jar
+   (fn []
+     (with-root
+      (fn [root]
+        (let [marker  (str (fs/path root "MARK"))
+              started (str (fs/path root "STARTED"))
+              release (str (fs/path root "RELEASE"))
+              run     (fn [env & args] (run-sl root (into ["run"] args) :env env))
+              seen    #(slurp marker)]
+          (write-env-probe-setup! root marker ["../ok.feature" "../slow.feature"])
+          (spit (str (fs/path root "slow.feature"))
+                "Feature: SLOW\n\n  Scenario: S\n    Given a slow thing\n")
+          (spit (str (fs/path root "steps" "slow.clj"))
+                (str "(ns slowsteps (:require [shiftlefter.stepengine.registry :refer [defstep]]))\n"
+                     "(defstep #\"a slow thing\" []\n"
+                     "  (spit \"" started "\" \"x\")\n"
+                     "  (loop [i 0]\n"
+                     "    (when (and (< i 600)\n"
+                     "               (not (.exists (java.io.File. \"" release "\"))))\n"
+                     "      (Thread/sleep 100)\n"
+                     "      (recur (inc i)))))\n"))
+          (run-sl root ["fmt" "--check" "good.feature"] :env {"CQTK_PROBE" "A"}) ; prime under A
+          (let [d0  (read-daemon root)
+                fut (future (run {"CQTK_PROBE" "A"} "slow.feature" "--step-paths" "steps"))]
+            (try
+              (is (some? d0) "precondition: daemon running")
+              (is (wait-for-file started 30000)
+                  "precondition: the slow run is executing its blocking step")
+              (is (= "A" (seen)) "the slow run's :start saw A")
+              (testing "env changed while busy: the busy rejection, same pid, nothing ran cold"
+                (let [r (run {"CQTK_PROBE" "B"} "ok.feature" "--step-paths" "steps")]
+                  (is (= 2 (:exit r)) "rejected, not queued, not run cold")
+                  (is (re-find #"another run is in progress" (:err r)) "the busy line")
+                  (is (re-find #"sl daemon abort" (:err r)) "with the abort hint")
+                  (is (str/blank? (:out r)) "no run output — no cold JVM served it")
+                  (is (= (:pid d0) (:pid (read-daemon root))) "same daemon — not stopped")
+                  (is (= "A" (seen)) "marker untouched — no cold run executed setup.clj")))
+              (testing "--edn keeps its shape on the stale+busy path"
+                (let [r (run {"CQTK_PROBE" "B"} "ok.feature" "--step-paths" "steps" "--edn")
+                      summary (try (edn/read-string (:out r))
+                                   (catch Exception _ ::unparseable))]
+                  (is (= 2 (:exit r)))
+                  (is (map? summary) "stdout is one parseable EDN map")
+                  (is (= :daemon/busy (-> summary :planning :errors first :type)))))
+              (testing "lib-sig stale while busy: the same rejection, never today's stop-wait-SIGTERM"
+                (spit (str (fs/path root ".shiftlefter" "lib-sig")) "tampered.jar:1\n")
+                (let [r (run {"CQTK_PROBE" "A"} "ok.feature" "--step-paths" "steps")]
+                  (is (= 2 (:exit r)))
+                  (is (re-find #"another run is in progress" (:err r)))
+                  (is (= (:pid d0) (:pid (read-daemon root))) "same daemon — a stale check never stops a busy one")))
+              (spit release "go")
+              (let [r1 (deref fut 90000 :timeout)]
+                (is (map? r1) "the in-flight run finished (no hang)")
+                (is (= 0 (:exit r1)) "and completed untouched by the stale calls"))
+              (testing "once idle, the next call respawns with the new environment"
+                (let [r (run {"CQTK_PROBE" "B"} "ok.feature" "--step-paths" "steps")
+                      d (read-daemon root)]
+                  (is (= 0 (:exit r)) (str (:err r)))
+                  (is (some? d))
+                  (is (not= (:pid d0) (:pid d)) "new pid — the deferred respawn")
+                  (is (= "B" (seen)) "and the run saw B")))
+              (finally
+                (spit release "go")
+                (deref fut 90000 :timeout))))))))))
+
+;; -----------------------------------------------------------------------------
 ;; 12. Session hygiene: warm dispatches release their nREPL sessions (sl-xjx0,
 ;;     Warden W5). Pre-fix the client cloned a session per dispatch and never
 ;;     sent close — nREPL retains each (with a parked SessionThread) until the
@@ -973,14 +1117,18 @@
 (defn- abort-project!
   "Write the abort fixture under `root`/sl (sibling-of-config layout):
    two groups — `first` (a two-step blocking scenario + a quiet one) and
-   `second` (one quiet scenario) — hooks.clj with a global After, steps."
-  [root]
+   `second` (one quiet scenario) — hooks.clj with a global After, steps.
+   sl-vfu0: `:gate-second? true` makes group `second`'s :start wait (up to
+   60 s) for the file at `:release2`, so a test can read what group 1 alone
+   wrote; without it the fixture is exactly as before."
+  [root & {:keys [gate-second?]}]
   (let [sl (str (fs/path root "sl"))
         started (str (fs/path root "STARTED"))
         release (str (fs/path root "RELEASE"))
         after   (str (fs/path root "AFTER"))
         stop    (str (fs/path root "STOP"))
         junit   (str (fs/path root "junit.xml"))
+        release2 (str (fs/path root "RELEASE2"))
         html    (str (fs/path root "report.html"))]
     (fs/create-dirs (str (fs/path sl "features")))
     (fs/create-dirs (str (fs/path sl "steps")))
@@ -1008,7 +1156,10 @@
                "    :start (fn [_] {:stop (fn [] (spit \"" stop "\" \"x\"))})\n"
                "    :features [\"features/first.feature\"]}\n"
                "   {:label \"second\"\n"
-               "    :start (fn [_] {})\n"
+               (if gate-second?
+                 (str "    :start (fn [_] (loop [i 0] (when (and (< i 600) (not (.exists (java.io.File. \"" release2 "\"))))"
+                      " (Thread/sleep 100) (recur (inc i)))) {})\n")
+                 "    :start (fn [_] {})\n")
                "    :features [\"features/second.feature\"]}])\n"))
     (spit (str (fs/path sl "features" "first.feature"))
           (str "Feature: First\n\n"
@@ -1017,7 +1168,8 @@
                "  Scenario: never runs\n    Given a quiet thing\n"))
     (spit (str (fs/path sl "features" "second.feature"))
           "Feature: Second\n\n  Scenario: never starts\n    Given a quiet thing\n")
-    {:started started :release release :after after :stop stop :junit junit :html html}))
+    {:started started :release release :after after :stop stop :junit junit :html html
+     :release2 release2}))
 
 (defn- start-sl
   "Spawn bin/sl from `dir` and collect its MERGED output on a future;
@@ -1236,7 +1388,7 @@
    (fn []
      (with-root
       (fn [root]
-        (let [{:keys [started release junit stop]} (abort-project! root)
+        (let [{:keys [started release release2 junit stop]} (abort-project! root :gate-second? true)
               d0 (prime-daemon! root)
               run (start-sl root ["run"])]
           (try
@@ -1249,8 +1401,16 @@
               (is (not= 4 exit) "the client died without a verdict")
               (is (not= 0 exit)))
             (spit release "go")
-            (is (wait-for-file junit 60000) "the run completed server-side: its JUnit landed")
-            (is (wait-for-file stop 5000) "…and the group's :stop ran")
+            (is (wait-for-file junit 60000) "the run went on server-side: group 1's JUnit landed")
+            (is (wait-for-file stop 5000) "…and group 1's :stop ran")
+            ;; sl-vfu0: the JUnit is rewritten at each group end, so it EXISTS
+            ;; after group 1 — group 2 is still held here, which is exactly
+            ;; when the old test read it
+            (is (not (str/includes? (slurp junit) "never starts"))
+                "after group 1 the file holds group 1 alone (the race the old read lost)")
+            (spit release2 "go")
+            (is (wait-for-content junit "never starts" 60000)
+                "group 2's scenario reached the JUnit: the run completed server-side")
             (let [xml (slurp junit)]
               (is (not (str/includes? xml "held: aborted"))
                   "nothing was aborted — every scenario ran to its verdict")
@@ -1258,6 +1418,7 @@
             (is (= (:pid d0) (:pid (read-daemon root))) "the daemon kept serving")
             (finally
               (spit release "go")
+              (spit release2 "go")
               (finish run 30000)))))))))
 
 ;; (a) cold: SIGINT to the JVM (bin/sl exec's it) => the immediate line,

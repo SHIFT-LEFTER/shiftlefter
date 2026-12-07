@@ -412,3 +412,43 @@
             stray {:status :passed}]
         (release! stray)
         (is (= [stray] @released))))))
+
+(deftest the-held-envelopes-are-readable-and-the-read-changes-nothing
+  ;; sl-jgnx (b): a scenario that finished before a crash but still sat
+  ;; behind an earlier one was on no surface. The crash surfaces read what
+  ;; the buffer holds; the read is strictly read-only — it never releases,
+  ;; never reorders, and it is safe from any thread (the crash recorder
+  ;; runs on the crashing worker).
+  (let [plans (mapv (fn [i] {:plan/pickle {:pickle/id (java.util.UUID/randomUUID)
+                                            :pickle/name (str "s" i)}})
+                    (range 200))
+        env-for (fn [p] {:scenario/id (get-in p [:plan/pickle :pickle/id]) :status :failed
+                         :name (get-in p [:plan/pickle :pickle/name])})
+        envs (mapv env-for plans)
+        released (atom [])
+        release! (runner-core/make-ordered-release plans #(swap! released conj %))
+        held (:held-envelopes (meta release!))]
+    (is (fn? held) "the release fn carries its read")
+    (testing "what is held, in plan order"
+      (release! (envs 3))
+      (release! (envs 1))
+      (is (= [(envs 1) (envs 3)] (held)))
+      (is (= [] @released))
+      (is (= [(envs 1) (envs 3)] (held)) "reading twice changes nothing"))
+    (testing "reads from another thread while the coordinator releases: never a throw, always a plan-order subset"
+      (let [stop (atom false)
+            bad (atom [])
+            reader (future
+                     (while (not @stop)
+                       (try (let [h (held)
+                                  idx (mapv #(parse-long (subs (:name %) 1)) h)]
+                              (when-not (= idx (sort idx)) (swap! bad conj idx)))
+                            (catch Throwable t (swap! bad conj t)))))]
+        (doseq [i (reverse (range 4 200))] (release! (envs i)))
+        (release! (envs 2))
+        (release! (envs 0))
+        (reset! stop true)
+        @reader
+        (is (= [] @bad))
+        (is (= envs @released) "the release order is exactly the plan order, the reads notwithstanding")
+        (is (= [] (held)) "nothing is held once every envelope is out")))))

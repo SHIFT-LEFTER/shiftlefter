@@ -172,6 +172,12 @@
     this)
 
   ;; --- Frames (0.3.6) ---
+  (list-windows [this] (bp/list-windows this {}))
+  (list-windows [_ _opts] [])
+  (switch-to-window! [this _handle] this)
+  (switch-to-window-at! [this rule]
+    (swap! call-log-atom conj [:switch-to-window-at! rule])
+    this)
   (switch-to-frame! [this locator]
     (when @fail-atom
       (throw (ex-info "invalid session id" {:type :session-error})))
@@ -192,7 +198,19 @@
     (when @fail-atom
       (throw (ex-info "invalid session id" {:type :session-error})))
     (swap! call-log-atom conj [:query-all-pruned scope locator boundary-css])
-    []))
+    [])
+
+  (computed-identity [_this target declared]
+    (when @fail-atom
+      (throw (ex-info "invalid session id" {:type :session-error})))
+    (swap! call-log-atom conj [:computed-identity target declared])
+    {:outcome :absent})
+
+  (type! [this locator text]
+    (when @fail-atom
+      (throw (ex-info "invalid session id" {:type :session-error})))
+    (swap! call-log-atom conj [:type! locator text])
+    this))
 
 (defn make-mock-browser
   "Create a mock browser for testing.
@@ -252,8 +270,9 @@
 ;; CostumeBrowser Reconnection Tests
 ;; -----------------------------------------------------------------------------
 
-(deftest costume-browser-reconnect-on-session-error-test
-  (testing "reconnects and retries on session error"
+(deftest costume-browser-reattaches-on-a-dead-session-and-never-runs-a-change-twice
+  ;; sl-192q: before, the click ran again on the new session.
+  (testing "a change on a dead session: reattached, not run again, unobserved"
     (let [[mock-browser-1 call-log-1 fail-1] (make-mock-browser)
           [mock-browser-2 call-log-2 _fail-2] (make-mock-browser)
           reconnect-called (atom false)
@@ -270,21 +289,40 @@
       ;; Now make the browser fail
       (reset! fail-1 true)
 
-      ;; Next call should trigger reconnect and retry
-      (bp/click! pb {:q {:css "button"}})
+      (let [e (try (bp/click! pb {:q {:css "button"}}) nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (true? @reconnect-called))
+        (is (= [] @call-log-2) "the click was NOT run on the new browser")
+        (is (= :costume/connection-dropped (:type (ex-data e))))
+        (is (= :observation (:error/class (ex-data e))) "unobserved (exit 4), not a product failure")
+        (is (true? (:reattached? (ex-data e))))
+        (is (str/includes? (ex-message e) "dropped during click! {:q {:css \"button\"}}"))
+        (is (str/includes? (ex-message e) "not retried"))
+        (is (= "invalid session id" (ex-message (ex-cause e))) "the cause is the original"))
+      (testing "the next op runs on the reattached browser"
+        (bp/click! pb {:q {:css "next"}})
+        (is (= [[:click! {:q {:css "next"}}]] @call-log-2))))))
 
-      (is (true? @reconnect-called))
-      ;; The retry happened on the new browser
-      (is (= [[:click! {:q {:css "button"}}]] @call-log-2)))))
+(deftest a-read-only-look-on-a-dead-session-reattaches-and-looks-again
+  (let [[b1 _ fail-1] (make-mock-browser)
+        [b2 _ _] (make-mock-browser)
+        reconnects (atom 0)
+        pb (cbrowser/make-costume-browser b1 :t (fn [_] (swap! reconnects inc) b2))]
+    (reset! fail-1 true)
+    (is (= 42 (bp/element-count pb {:q {:css "div"}})))
+    (is (= 1 @reconnects))))
 
-(deftest costume-browser-reconnects-once-then-classification-lands
+(deftest costume-browser-refused-navigation-classifies-without-a-reconnect
   ;; sl-q1q6 (Warden W11): a refused navigation on a costume is an
   ;; :etaoin/http-error, which session-error? matches — the costume first
   ;; rebuilds its session and retries ONCE; the navigation step's
   ;; classify-navigation then classifies the RETRY's throw. Pre-existing
   ;; predicate, recorded consequence: one reconnect per dead-SUT navigation,
   ;; the classification still lands.
-  (testing "one reconnect, then the retry's refused answer is classified :observation"
+  ;; sl-192q: a refused navigation is ChromeDriver's ANSWER from a live
+  ;; session, so there is no reconnect at all now; the classification
+  ;; lands on the first throw.
+  (testing "no reconnect; the refused answer is classified :observation"
     (let [refused (fn [url]
                     (ex-info "throw+: {...}"
                              {:type :etaoin/http-error :status 500
@@ -303,7 +341,7 @@
           thrown (try (browser-errors/classify-navigation #(bp/open-to! pb url) url)
                       nil
                       (catch clojure.lang.ExceptionInfo e e))]
-      (is (= 1 @reconnects) "exactly one session rebuild before the retry")
+      (is (= 0 @reconnects) "an answer, not a dead session: no rebuild")
       (is (some? thrown))
       (is (= :observation (:error/class (ex-data thrown))))
       (is (= "ERR_CONNECTION_REFUSED" (:net-error (ex-data thrown))))
@@ -318,9 +356,19 @@
       ;; Make browser fail
       (reset! fail true)
 
-      ;; Should throw the original error
-      (is (thrown-with-msg? Exception #"invalid session id"
-            (bp/open-to! pb "https://example.com"))))))
+      ;; A change: connection-dropped, saying the reattach failed, the
+      ;; original as its cause.
+      (let [e (try (bp/open-to! pb "https://example.com") nil
+                   (catch clojure.lang.ExceptionInfo e e))]
+        (is (str/includes? (ex-message e) "not reattached"))
+        (is (false? (:reattached? (ex-data e))))
+        (is (= "invalid session id" (ex-message (ex-cause e))))))
+    (testing "a look whose reattach fails surfaces the original error"
+      (let [[mock-browser _ fail] (make-mock-browser)
+            pb (cbrowser/make-costume-browser mock-browser :test (fn [_] nil))]
+        (reset! fail true)
+        (is (thrown-with-msg? Exception #"invalid session id"
+              (bp/element-count pb {:q {:css "div"}})))))))
 
 (deftest costume-browser-non-session-error-not-retried-test
   (testing "non-session errors are not retried"
@@ -367,11 +415,17 @@
                          (set-window-size! [this _w _h] this)
                          (switch-to-next-window! [this] this)
                          ;; Frames
+                         (list-windows [this] (bp/list-windows this {}))
+                         (list-windows [_ _opts] [])
+                         (switch-to-window! [this _handle] this)
+                         (switch-to-window-at! [this _rule] this)
                          (switch-to-frame! [this _loc] this)
                          (switch-to-main-frame! [this] this)
                          ;; Element handles & scoped find
                          (query-all [_this _scope _loc] [])
-                         (query-all-pruned [_this _scope _loc _b] []))
+                         (query-all-pruned [_this _scope _loc _b] [])
+                         (computed-identity [_this _target _declared] {:outcome :absent})
+  (type! [this _locator _text] this))
           reconnect-called (atom false)
           reconnect-fn (fn [_]
                          (reset! reconnect-called true)
@@ -408,7 +462,6 @@
 (deftest session-error-excludes-transient-dom-errors
   (testing "genuine session/connection death IS a session error → reconnect"
     (is (session-error? (ex-info "invalid session id" {:type :etaoin/http-error})))
-    (is (session-error? (ex-info "no such window" {})))
     (is (session-error? (ex-info "Connection refused" {})))
     (is (session-error? (ex-info "x" {:type :etaoin/http-ex}))))
 
@@ -423,3 +476,106 @@
               (ex-info "Node with given id does not belong to the document"
                        {:type :etaoin/http-error})))
         "sl-bnk inspector error is a live-session retry, not a dead session")))
+
+;; -----------------------------------------------------------------------------
+;; sl-192q: only a genuinely dead connection reconnects
+;; -----------------------------------------------------------------------------
+
+(defn- driver-answer
+  "ChromeDriver's answer `code`, composed at the boundary as the costume
+   layer sees it."
+  [code]
+  (browser-errors/driver-failure
+   (ex-info "throw+: {...}" {:type :etaoin/http-error :status 400
+                              :response {:value {:error code :message (str code ": as said")}}})
+   :click! {:css "#b"}))
+
+(defn- throwing-browser
+  "A browser whose every change and look throws `e`; counts the calls."
+  [e calls]
+  #_{:clj-kondo/ignore [:missing-protocol-method]}
+  (reify bp/IBrowser
+    (click! [_ _] (swap! calls inc) (throw e))
+    (open-to! [_ _] (swap! calls inc) (throw e))
+    (element-count [_ _] (swap! calls inc) (throw e))))
+
+(deftest a-driver-answer-is-passed-through-with-no-reconnect
+  (doseq [code ["element click intercepted" "element not interactable" "no such alert"
+                "invalid selector" "unexpected alert open" "no such window" "timeout"
+                "invalid element state" "unknown error"]]
+    (testing code
+      (let [e (driver-answer code)
+            calls (atom 0)
+            reconnects (atom 0)
+            pb (cbrowser/make-costume-browser (throwing-browser e calls) :t
+                                              (fn [_] (swap! reconnects inc) nil))]
+        (is (identical? e (try (bp/click! pb {:css "#b"}) nil (catch Exception x x))) "the same answer, untouched")
+        (is (identical? e (try (bp/element-count pb {:css "#b"}) nil (catch Exception x x))))
+        (is (= 0 @reconnects))
+        (is (= 2 @calls) "each op ran once")))))
+
+(deftest what-counts-as-a-dead-connection
+  (testing "dead"
+    (doseq [said ["invalid session id: session deleted as the browser has closed the connection"
+                  "chrome not reachable" "disconnected: not connected to DevTools"
+                  "no such session" "session not found"]]
+      (is (session-error? (ex-info "throw+" {:type :etaoin/http-error
+                                              :response {:value {:error "unknown error" :message said}}}))
+          said))
+    (is (session-error? (driver-answer "invalid session id")))
+    (is (session-error? (ex-info "transport" {:type :etaoin/http-ex}
+                                 (java.net.ConnectException. "Connection refused")))))
+  (testing "a transport timeout reached the driver: not dead"
+    (is (not (session-error? (ex-info "transport" {:type :etaoin/http-ex}
+                                      (java.net.SocketTimeoutException. "Read timed out")))))
+    (is (not (session-error? (ex-info "transport" {:type :etaoin/http-ex}
+                                      (java.net.http.HttpTimeoutException. "request timed out"))))))
+  (testing "a bare :etaoin/http-error and a closed tab are answers"
+    (is (not (session-error? (ex-info "x" {:type :etaoin/http-error}))))
+    (is (not (session-error? (ex-info "no such window" {}))))
+    (is (not (session-error? (driver-answer "no such window"))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-iq8l: a closed Playwright PAGE is not a lost browser
+;; -----------------------------------------------------------------------------
+
+(deftest a-closed-page-is-not-a-lost-connection
+  (require 'shiftlefter.webdriver.playwright.browser)
+  (let [dead? @(resolve 'shiftlefter.webdriver.playwright.browser/dead-connection?)
+        connected (atom true)
+        said (ex-info "Target page, context or browser has been closed" {:type :playwright/error})]
+    (with-redefs-fn {(resolve 'shiftlefter.webdriver.playwright.browser/costume-connected?)
+                     (fn [_] @connected)}
+      (fn []
+        (testing "the browser still connected: the page closed; an answer, no reattach, run once"
+          (let [calls (atom 0)
+                reconnects (atom 0)
+                pb (cbrowser/make-costume-browser (throwing-browser said calls) :t
+                                                  (fn [_] (swap! reconnects inc) (throwing-browser said (atom 0)))
+                                                  dead?)]
+            (is (identical? said (try (bp/click! pb {:css "#b"}) nil (catch Exception x x))))
+            (is (= 0 @reconnects))
+            (is (= 1 @calls))))
+        (testing "the browser disconnected: reattached, and the click is not run again"
+          (reset! connected false)
+          (let [second-calls (atom 0)
+                pb (cbrowser/make-costume-browser (throwing-browser said (atom 0)) :t
+                                                  (fn [_] (throwing-browser said second-calls))
+                                                  dead?)
+                e (try (bp/click! pb {:css "#b"}) nil (catch Exception x x))]
+            (is (= :costume/connection-dropped (:type (ex-data e))))
+            (is (= 0 @second-calls) "never re-run on the reattached browser's first tab")))))))
+
+(deftest playwright-says-window-closed-when-only-the-page-closed
+  (require 'shiftlefter.webdriver.playwright.browser)
+  (let [under @(resolve 'shiftlefter.webdriver.playwright.browser/page-closed-under)
+        browser (reify com.microsoft.playwright.Browser (isConnected [_] true))
+        page (fn [closed?] (reify com.microsoft.playwright.Page (isClosed [_] closed?)))
+        said (com.microsoft.playwright.PlaywrightException. "Target page, context or browser has been closed")
+        run (fn [closed?] (try (under {:browser browser :current-page (atom (page closed?))}
+                                      :click! {:css "#b"} #(throw said))
+                               nil (catch Exception x x)))]
+    (let [e (run true)]
+      (is (= :browser/window-closed (:type (ex-data e))))
+      (is (not (str/includes? (ex-message e) "browser has been closed"))))
+    (is (identical? said (run false)) "the page is open: passed on as said")))

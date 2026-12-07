@@ -124,12 +124,111 @@
     (skip-pending! reason)))
 
 ;; -----------------------------------------------------------------------------
+;; Process-wide state, emptied before every test namespace (sl-node)
+;;
+;; A run under test (`execute!` and friends) loads the project's step files
+;; into the process-wide step registry and its intents into the intent cache,
+;; and leaves them there: that is the product's behaviour (the next run clears
+;; before it loads). So every test namespace that runs a project leaves
+;; something behind, and a later namespace that reads either store directly
+;; saw whatever the shuffle put before it. The kaocha hook below empties both
+;; stores when a test namespace is entered, so every namespace starts from
+;; the same state, nothing, whatever ran first. A namespace that wants the
+;; built-in steps reloads them itself (`(require … :reload)`), as the runner
+;; does at every invocation.
+;; -----------------------------------------------------------------------------
+
+(defonce ^{:doc "The ids of the test namespaces the hook has emptied the stores
+   for, in this process. Read by the test that the hook is live."}
+  emptied-for
+  (atom #{}))
+
+(defn empty-global-state!
+  "Empty the step registry and the intent cache."
+  []
+  ((requiring-resolve 'shiftlefter.stepengine.registry/clear-registry!))
+  ((requiring-resolve 'shiftlefter.intent.state/clear-intents!))
+  nil)
+
+;; -----------------------------------------------------------------------------
 ;; Kaocha hook entry points
 ;; -----------------------------------------------------------------------------
+
+(defn pre-test
+  "Kaocha pre-test hook: empty the process-wide state on entering a test
+   namespace (every suite in tests.edn; the hook is not per suite)."
+  [testable _test-plan]
+  (when (= :kaocha.type/ns (:kaocha.testable/type testable))
+    (empty-global-state!)
+    (swap! emptied-for conj (:kaocha.testable/id testable)))
+  testable)
+
+;; -----------------------------------------------------------------------------
+;; sl-arym: the run deletes the temp dirs and files it created
+;; -----------------------------------------------------------------------------
+;;
+;; Tests make temp dirs and files through babashka.fs at ~185 sites, most of
+;; which never deleted them (89 sl-* dirs left per unit run). Rather than
+;; touching every site, the run records every path THIS JVM creates through
+;; `fs/create-temp-dir` / `fs/create-temp-file` and deletes exactly those at
+;; post-run — never a path it did not create (a peer session's dirs in the
+;; same $TMPDIR are safe), never following a symlink out of a recorded path,
+;; skipping a path that is gone or is no longer what was made.
+
+(defonce ^:private temp-paths (atom []))
+(defonce ^:private fs-originals (atom nil))
+
+(defn- record-temp-paths!
+  "Wrap the two babashka.fs constructors so each returned path is recorded."
+  []
+  (when-not @fs-originals
+    (let [dir-f @#'fs/create-temp-dir
+          file-f @#'fs/create-temp-file]
+      (reset! fs-originals {:dir dir-f :file file-f})
+      (alter-var-root #'fs/create-temp-dir
+                      (constantly (fn [& args] (let [p (apply dir-f args)] (swap! temp-paths conj [:dir p]) p))))
+      (alter-var-root #'fs/create-temp-file
+                      (constantly (fn [& args] (let [p (apply file-f args)] (swap! temp-paths conj [:file p]) p)))))))
+
+(declare delete-temp-paths)
+
+(defn delete-recorded-temp-paths!
+  "Delete every recorded path, newest first; restore the constructors.
+   Returns `{:deleted n :skipped n}`. A recorded DIRECTORY is deleted only
+   while it is still a real directory (not a symlink, not gone): its tree
+   is walked without following links, so nothing outside it is touched. A
+   recorded FILE only while it is still a regular file."
+  []
+  (when-let [{:keys [dir file]} @fs-originals]
+    (alter-var-root #'fs/create-temp-dir (constantly dir))
+    (alter-var-root #'fs/create-temp-file (constantly file))
+    (reset! fs-originals nil))
+  (let [result (delete-temp-paths (reverse @temp-paths))]
+    (reset! temp-paths [])
+    result))
+
+(defn delete-temp-paths
+  "The deletion itself, over `[[:dir|:file path] …]` (pure of the run's
+   record, so it can be tested): see `delete-recorded-temp-paths!`."
+  [paths]
+  (let [nofollow {:nofollow-links true}]
+    (reduce (fn [acc [kind p]]
+                         (try
+                           (cond
+                             (fs/sym-link? p) (update acc :skipped inc)
+                             (and (= :dir kind) (fs/directory? p nofollow))
+                             (do (fs/delete-tree p) (update acc :deleted inc))
+                             (and (= :file kind) (fs/regular-file? p nofollow))
+                             (do (fs/delete p) (update acc :deleted inc))
+                             :else (update acc :skipped inc))
+                           (catch Exception _ (update acc :skipped inc))))
+                       {:deleted 0 :skipped 0}
+                       paths)))
 
 (defn pre-run
   "Kaocha pre-run hook - instruments before test suite."
   [test-plan]
+  (record-temp-paths!)
   (let [instrumented (instrument-all)]
     (binding [*out* *err*]
       (println "[spec] Instrumented:" (count instrumented) "functions")
@@ -140,7 +239,9 @@
   "Kaocha post-run hook - unstruments after test suite."
   [result]
   (unstrument-all)
-  (binding [*out* *err*]
-    (println "[spec] Unstrumented.")
-    (flush))
+  (let [{:keys [deleted skipped]} (delete-recorded-temp-paths!)]
+    (binding [*out* *err*]
+      (println "[spec] Unstrumented.")
+      (println (str "[temp] deleted " deleted " temp path(s) this run created; skipped " skipped))
+      (flush)))
   result)

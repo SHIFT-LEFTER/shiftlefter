@@ -213,6 +213,153 @@ Whatever you choose, **you can always override the default for a given element**
 just record *why*. The reason is what lets the next maintainer, human or agent,
 understand the call instead of second-guessing it.
 
+## Nested matches: the nearest enclosing instance
+
+An intent can declare collections (`Thread.posts`, `Post.quoted`), and a
+collection's component can nest inside another instance of the same shape — a
+post that quotes a post, a comment under a comment. When two instances share a
+binding, which match is yours? **A match belongs to its nearest enclosing
+instance.** Resolving an element within an instance excludes anything that
+sits inside a nested instance of one of the current component's declared
+collections. Ask for `Thread.posts[1].author` and the quote's author never
+comes back, although both are `span.author`; a count of `Thread.posts[1].author`
+is 1. Ask for `Thread.posts[1].quoted[1].author` and the quote's author is the
+answer.
+
+Three things to know:
+
+- **It happens only at declared collections.** The boundary is the set of the
+  component's declared collection selectors, so it is structure the author wrote
+  down, never a guess about the DOM. An undeclared lookalike nested inside the
+  instance is not pruned — it produces a loud *ambiguous-element* error, which is
+  the right outcome: declare it or address it.
+- **Any locator kind works, for elements and for collection selectors.** The
+  boundary is a set of elements, not a CSS selector: the framework finds the
+  boundary elements inside the scope with whatever locator each collection
+  declared (CSS, `:testid`, XPath, …), finds the candidates the same way, and
+  drops a candidate whose parent walk up to the scope passes a boundary element.
+  One script per hop on both backends, and a fixed number of driver
+  messages however many candidates there are: one request on WebDriver;
+  on Playwright one for `:current`'s count, and seven for `:found` (the
+  script, then reading its result).
+- **XPath inside an instance is relative to it.** An absolute XPath (`//span`)
+  is evaluated against the instance and only the results inside it are kept,
+  which is what a CSS query inside the instance means too. This is one rule on
+  both backends and for every instance, whether or not its component declares
+  collections: an XPath inside an instance never returns an element outside
+  it. That fence also decides two forms that reach outside on their own. A
+  *document-positional* form like `(//li)[1]` picks the first `li` in the
+  whole document, which is usually not inside your instance, so it finds
+  nothing there; write `.//li[1]` for "the first `li` in this instance". An
+  upward step (`../h2`, `ancestor::section`) finds nothing either, since what
+  it names is outside the instance.
+
+Where to see it: the locator playground's nesting page
+(`/playground/nesting`, served by the bundled fixture server — its "Quoted
+posts" section is exactly this example, with an XPath root and an XPath
+author), `examples/05-nested-self-rooted` (a feed of posts that quote posts and
+carry comments) and `examples/06-nested-parent-anchored`. The agent-doc
+`locators` topic carries the short form of this section.
+
+## One root, one instance
+
+An intent's `:root` is how it finds **its own instance**, and a collection
+declared `:cardinality :one` says there is one. Both mean ONE: when either
+matches several, the step fails at once with the count and the ways out —
+never waited out (two matches is a glossary bug, not a not-yet), never the
+first (sl-xcrv, superseding the first-root reading of sl-ynav).
+
+The page: a header with a mini-cart, and the cart page itself.
+
+```html
+<header><div class="cart mini"><span class="total">$10</span>…</div></header>
+<main class="page"><div class="cart"><span class="total">$30</span>…</div></main>
+```
+
+```clojure
+{:intent "Cart"
+ :root {:web {:css ".cart"}}
+ :elements {:total {:bindings {:web {:css ".total"}}}}}
+```
+
+`should see Cart.total with text '$30'` fails with `:intent/ambiguous-root`:
+`Cart.total: intent 'Cart' :root matched 2 elements — a root must find one.`
+Before sl-xcrv it silently read the mini-cart's `$10`, and a count inside
+`Cart` counted the mini-cart's items only. The ways out, in this order:
+
+1. **If they are different things, they are different intents.** A mini-cart
+   and a cart share a class, not a meaning. Give each its own intent with a
+   root that matches only it — a tighter selector (`main .cart`), or one
+   anchored inside a parent (`header .cart`). When the markup offers nothing
+   to tell them apart, an XPath that forces the position
+   (`(//div[contains(concat(' ', normalize-space(@class), ' '), ' cart ')])[2]`)
+   is the last resort.
+2. **If they are instances of the same thing, make them a collection and
+   index it.** A parent intent declares the collection, and the index picks
+   one:
+
+   ```clojure
+   {:intent "Page" :collections {:cart {:intent "Cart"}}}
+   ```
+
+   `Page.cart[2].total` is the second cart's total. With no `:selector` the
+   collection finds its instances by `Cart`'s own `:root`; a `:selector` on
+   the collection entry anchors them instead (parent-anchored). An index on
+   the top-level intent itself (`Cart[2].total`) is not grammar today.
+
+A collection declared `:cardinality :one` that finds two fails with
+`:intent/ambiguous-collection` and says the declaration is broken: index it,
+or tighten its `:selector` (or the component's `:root`) until it finds one.
+A `:cardinality :many` collection addressed with no index already failed the
+same way ("add [n] or [*]").
+
+Even against an app you cannot change, there is always a way to force the
+position of a locator, and the index grammar is that way, with XPath as the
+last resort. The live proof is `/twins/carts` on the fixture server
+(`test/shiftlefter/stepdefs/root_ambiguity_e2e_test.clj`, both backends).
+
+## A `[*]` address is a set
+
+`[*]` on a collection names every instance: `Feed.post[*]` is every post. When
+the address goes on past the `[*]` (`Feed.post[*].badge`), it names a set:
+**every match of the rest of the address, in every instance, flattened in page
+order** (instance order, then match order inside the instance). The rest of the
+address resolves inside each instance by four rules:
+
+- **A bare last segment takes every match there.** An instance holds 0, 1 or
+  several badges and contributes them all; it is never an "ambiguous" error.
+- **An indexed last segment takes that one match, if the instance has it.**
+  `Feed.post[*].comments[2]` is the second comment of every post that has two.
+- **An instance where a step of the address finds nothing contributes
+  nothing.** "Finds nothing" means an index past the matches, an empty
+  collection, or an element that matched nothing.
+- **A broken reference in any instance is an error for the whole address,
+  never dropped.** That covers an un-indexed collection hop that matched two
+  instances, an unknown name, and a locator the browser cannot parse.
+
+One `[*]` per address. Everything before the `[*]` resolves as usual: a root
+that is not rendered is the whole address's absence.
+
+Every built-in step that takes an element reads that set in one of three ways.
+The example page has three posts. The first and third show one badge each; the
+second has none; every post has one author:
+
+```html
+<article class="post"><span class="author">Ann</span><span class="badge">new</span></article>
+<article class="post"><span class="author">Bo</span></article>
+<article class="post"><span class="author">Cy</span><span class="badge">new</span></article>
+```
+
+| Step kind | What `[*]` means | On the example page |
+| --- | --- | --- |
+| Count: `should see N X elements`, `waits for N X` | N is the size of the set | `should see 2 Feed.post[*].badge elements` passes. `should see 3 …` fails with `Expected 3 elements but found 2`: it counts badges, not posts. `should see 3 Feed.post[*].author elements` passes. |
+| `should not see X` | No member of the set may be visible; an empty set passes | `should not see Feed.post[*].badge` fails with `Expected element to NOT be visible: Feed.post[*].badge (2 of 2 matches visible)`. With both badges hidden, or with no badge anywhere, it passes. |
+| Every other element step (clicks, fills, `should see X`, the `with text` / `value` / `attribute` / `matching` reads, enabled and disabled, captures, `waits for X`) | It needs one element, so a `[*]` address is refused at once, never waited out | `should see Feed.post[*].badge` fails at once with ``A `[*]` reference yields a collection of 2 elements; this step needs a single element. Index it (e.g. [1], [-1]) or use a collection-aware step.`` Write `Feed.post[1].badge`, or use the count step. |
+
+To check that no post shows a badge, write `should not see Feed.post[*].badge`.
+To check that no badge exists at all, visible or not, write `should see 0
+Feed.post[*].badge elements`.
+
 ## Beyond the web
 
 The specific ranking above is web-shaped, because the web is the unusual interface

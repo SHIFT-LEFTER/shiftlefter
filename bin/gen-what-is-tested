@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Refill the generated regions of docs/WHAT-IS-TESTED.md from the vars the
+# tests assert against (sl-gq69). The drift guard
+# test/shiftlefter/docs/what_is_tested_gen_test.clj fails while the page is stale.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+exec clojure -X:test shiftlefter.docs.what-is-tested-gen/write!

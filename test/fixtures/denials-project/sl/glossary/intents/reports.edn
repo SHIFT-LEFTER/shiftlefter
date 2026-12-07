@@ -1,0 +1,5 @@
+;; A door, but no scenario reaches it as anyone (the one that does is
+;; @blocked) — :underivable-no-owner.
+{:intent "Reports"
+ :location {:web {:path "/reports"}}
+ :elements {:table {:bindings {:web {:css "[data-testid='reports']"}}}}}

@@ -1,0 +1,6 @@
+;; The content arrives 1.0 s after load; :export (admin only) 3.0 s after load.
+{:intent "Late"
+ :location {:web {:path "/access/late"}}
+ :landmark :content
+ :elements {:content {:bindings {:web {:css "#late-content"}}}
+            :export  {:bindings {:web {:css "#late-export"}}}}}

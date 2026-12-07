@@ -90,7 +90,28 @@
 (deftest projection-surfaces-config-lint-as-warn
   ;; sl-hlkz: the same lints the runner prints as stderr notices ride the
   ;; projection as :warn config diagnostics (runner parity per the sl-hjnp
-  ;; rule), so orient surfaces them WITHOUT flipping :status.
+  ;; rule), so orient surfaces them WITHOUT flipping :status. (The costume
+  ;; lint: since sl-ev84 an unknown key is an error, below.)
+  (with-temp-project
+    (fn [dir]
+      (make-basic-project! dir)
+      (write-edn! (fs/path dir "sl" "shiftlefter.edn")
+                  {:runner {:step-paths ["steps/"]
+                            :allow-pending? false
+                            :macros {:enabled? false}}
+                   :interfaces {:sms {:type :sms :adapter :sms-mock}}
+                   :costumes {:finance {:interface :sms}}})
+      (let [p (projection/build-projection (project-context dir)
+                                           {:source :working-tree})
+            config-warns (filter #(and (= :config (:stage %))
+                                       (= :warn (:severity %)))
+                                 (:diagnostics p))]
+        (is (= :ok (:status p)) "warn-severity lints never fail orientation")
+        (is (= [:finance] (mapv :key config-warns)))))))
+
+(deftest projection-reports-an-unknown-top-level-key-as-an-error
+  ;; sl-ev84 (the Chair 11-24, superseding sl-hlkz's warning): the run's
+  ;; config stage refuses them, so the projection does too (parity)
   (with-temp-project
     (fn [dir]
       (make-basic-project! dir)
@@ -102,13 +123,13 @@
                             :macros {:enabled? false}}})
       (let [p (projection/build-projection (project-context dir)
                                            {:source :working-tree})
-            config-warns (filter #(and (= :config (:stage %))
-                                       (= :warn (:severity %)))
-                                 (:diagnostics p))]
-        (is (= :ok (:status p)) "warn-severity lints never fail orientation")
-        (is (= #{:step-paths :mystery-knob} (set (map :key config-warns))))
+            config-errors (filter #(and (= :config (:stage %))
+                                        (= :error (:severity %)))
+                                  (:diagnostics p))]
+        (is (= :error (:status p)))
+        (is (= #{:step-paths :mystery-knob} (set (map :key config-errors))) (pr-str config-errors))
         (is (= [:runner :step-paths]
-               (->> config-warns
+               (->> config-errors
                     (filter #(= :step-paths (:key %)))
                     first
                     :suggested-path)))))))

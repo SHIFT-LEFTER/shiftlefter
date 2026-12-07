@@ -18,6 +18,7 @@
    self-skip green when the canon is absent — the changelog guard's idiom.
    The rule tests run everywhere."
   (:require
+   [babashka.fs :as fs]
    [clojure.java.io :as io]
    [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
@@ -59,11 +60,12 @@
   "{:fixture true :mentions \"shiftlefter.core\"}\n")
 
 (defn- scratch-tree!
-  "Write the fixture files under a fresh temp dir; return the dir."
+  "Write the fixture files under a fresh temp dir; return the dir. Made
+   through fs/create-temp-dir so the run's temp-path hook records and
+   deletes it (sl-xq0t: a hand-built sl-freshness-<nanotime> path was
+   left behind by every unit run)."
   []
-  (let [dir (doto (io/file (System/getProperty "java.io.tmpdir")
-                           (str "sl-freshness-" (System/nanoTime)))
-              .mkdirs)]
+  (let [dir (fs/file (fs/create-temp-dir {:prefix "sl-freshness-"}))]
     (spit (io/file dir "noisy.clj") noisy-ns)
     (spit (io/file dir "prefixed.clj") prefix-list-ns)
     (spit (io/file dir "data.clj") no-ns-file)
@@ -89,6 +91,17 @@
 ;; ---------------------------------------------------------------------------
 ;; red side FIRST: the extraction
 ;; ---------------------------------------------------------------------------
+
+(deftest the-scratch-tree-is-a-recorded-temp-dir
+  ;; sl-xq0t: when the run's temp-path hook is on (every kaocha run), the
+  ;; scratch dir is among the paths it will delete
+  (let [dir (scratch-tree!)
+        recording? (some-> (resolve 'shiftlefter.test-helpers/fs-originals) deref deref)]
+    (is (str/starts-with? (fs/file-name dir) "sl-freshness-"))
+    (when recording?
+      (is (some #(= (str (fs/canonicalize dir)) (str (fs/canonicalize (second %))))
+                @@(resolve 'shiftlefter.test-helpers/temp-paths))
+          "the hook recorded it"))))
 
 (deftest require-extraction-counts-requires-only
   (let [dir (scratch-tree!)

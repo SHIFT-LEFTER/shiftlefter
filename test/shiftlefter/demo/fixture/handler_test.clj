@@ -41,9 +41,52 @@
                                :headers {"Content-Type" "text/plain"}
                                :body (or user "anonymous")}))}})
 
+;; Register a page with a `:name` route (sl-5va3) — a literal sibling declared
+;; first, so declaration order is what breaks the tie.
+(pages/defpage :things
+  {:routes [["GET" "/things/new" :get-new]
+            ["GET" "/things/:id" :get-thing]]
+   :handlers {:get-new (fn [_req _session-atom _users _behaviors & _ctx]
+                         {:status 200
+                          :headers {"Content-Type" "text/plain"}
+                          :body "new thing form"})
+              :get-thing (fn [req _session-atom _users _behaviors & _ctx]
+                           {:status 200
+                            :headers {"Content-Type" "text/plain"}
+                            :body (str "thing " (pr-str (:path-params req)))})}})
+
 ;; -----------------------------------------------------------------------------
 ;; Tests
 ;; -----------------------------------------------------------------------------
+
+(deftest test-match-path-segment-walk
+  (testing "a literal route matches byte-for-byte, binding nothing"
+    (is (= {} (handler/match-path "/things" "/things")))
+    (is (= {} (handler/match-path "/things" "/things/")))
+    (is (nil? (handler/match-path "/things" "/thing")))
+    (is (nil? (handler/match-path "/things" "/things/7"))))
+  (testing "a :name segment binds exactly one non-empty segment"
+    (is (= {:id "7"} (handler/match-path "/things/:id" "/things/7")))
+    (is (= {:id "a-b"} (handler/match-path "/things/:id" "/things/a-b")))
+    (is (nil? (handler/match-path "/things/:id" "/things")))
+    (is (nil? (handler/match-path "/things/:id" "/things/7/edit")))
+    (is (nil? (handler/match-path "/things/:id" "/other/7"))))
+  (testing "two parameters bind independently"
+    (is (= {:a "1" :b "2"} (handler/match-path "/x/:a/y/:b" "/x/1/y/2")))))
+
+(deftest test-path-params-ride-the-request
+  (testing "a bound :name route hands the page its :path-params; a literal declared earlier wins"
+    (server/with-fixture-server
+      {:pages [:things]}
+      (fn [{:keys [base-url]}]
+        (is (= "thing {:id \"7\"}" (slurp (str base-url "/things/7"))))
+        (is (= "new thing form" (slurp (str base-url "/things/new"))))
+        (let [status (fn [path]
+                       (let [conn (doto (.openConnection (java.net.URL. (str base-url path)))
+                                    (.setRequestProperty "Connection" "close"))]
+                         (.getResponseCode conn)))]
+          (is (= 404 (status "/things")))
+          (is (= 404 (status "/things/7/edit"))))))))
 
 (deftest test-empty-pages-returns-404
   (testing "Server with no pages returns 404 for any path"

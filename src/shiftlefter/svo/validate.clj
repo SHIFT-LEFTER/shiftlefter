@@ -333,7 +333,10 @@
      segment was looked up in; def-site that part's line (else the intent)
    - :no-binding-for-interface (Sol 32) — no suggestion; :known names the
      interfaces that DO bind the element; def-site the element's line
-   - :element-has-children — def-site the intent's line"
+   - :element-has-children — def-site the intent's line
+   - :shape-only-element (sl-b6dg) — an element whose binding on this
+     interface is empty, a :shape for capture steps only; def-site the
+     element's line"
   [object-str interface intents {:keys [type message segment intent available-interfaces]}]
   (let [[suggestion def-site]
         (case type
@@ -346,7 +349,7 @@
                 names (concat (:elements region) (map name (keys (:collections region))))
                 s (suggest-name segment names)]
             [s (intent-site intents intent s)])
-          :no-binding-for-interface
+          (:no-binding-for-interface :shape-only-element)
           [nil (intent-site intents intent segment)]
           [nil (intent-site intents intent)])
         ;; The suggestion as the author would write it: an intent alone, or
@@ -430,6 +433,65 @@
       suggestion (assoc :suggestion suggestion)
       def-site (assoc :def-site (cond-> def-site suggestion (assoc :entry suggestion))))))
 
+(defn- parametric-location-error
+  "sl-v3ef: `{:intents :loc-error}` when `object-str` is a bare ref to a
+   located, PARAMETRIC location on a navigating frame; else nil. Never
+   throws (intents not loaded yet → nil)."
+  [object-str interface navigation?]
+  (when (intent-resolve/location-ref? object-str)
+    (try
+      (let [intents (intent-state/get-intents)
+            loc-error (intent-resolve/validate-location-static
+                       intents object-str interface {:navigation? navigation?})]
+        (when (= :parametric-path (:type loc-error))
+          {:intents intents :loc-error loc-error}))
+      (catch Exception _ nil))))
+
+(defn- unfilled-location-issue
+  "sl-ltlf: the `:svo/unfilled-location-params` issue — its own type, no
+   did-you-mean (the intent is right; the frame is), :severity :error
+   directly, def-site the intent's own."
+  [intents object-str interface loc-error]
+  (cond-> {:type :svo/unfilled-location-params
+           :object object-str
+           :interface interface
+           :severity :error
+           :params (:params loc-error)
+           :location-path (:path loc-error)
+           :message (:message loc-error)}
+    (intent-site intents object-str)
+    (assoc :def-site (intent-site intents object-str))))
+
+(defn- zero-index-issue
+  "sl-zg4q (Chair, section G): an intent ref with a zero index (`[0]`,
+   `[-0]`) names no member, so it is a planning error at :error — ALWAYS
+   on, like sl-v3ef's unfilled parameter: no :unknown-object / :all :off
+   silences it, and no glossary needs to be loaded to see it (the parser
+   refuses it). `arg` names the frame arg the ref sat in, when not O."
+  [s interface arg]
+  (when (string? s)
+    (let [{:keys [error]} (intent-resolve/parse-intent-ref s)]
+      (when (= :intent/zero-index (:type error))
+        (cond-> {:type :svo/unknown-object
+                 :object s
+                 :interface interface
+                 :severity :error
+                 :message (:message error)}
+          arg (assoc :arg arg))))))
+
+(defn- kindless-arg-issues
+  "The always-on zero-index check over the frame args that declare no
+   :arg-kinds entry — plain captures, where a ref is a ref (the drag
+   TARGET). :value / :matcher args are literals or patterns, read by
+   their own checks."
+  [glossary interface-type {:keys [verb frame args]} interface]
+  (let [kinds (when (and interface-type verb frame)
+                (get-in glossary [:verbs interface-type verb :frames frame :arg-kinds]))]
+    (keep (fn [[arg v]]
+            (when-not (contains? kinds arg)
+              (zero-index-issue v interface arg)))
+          args)))
+
 (defn- validate-object
   "Validate object (locator) against intent glossary.
 
@@ -459,8 +521,15 @@
    plumbing is the bindings lint's job). :key slots validate against the
    framework-owned closed set UNCONDITIONALLY — see validate-key-object.
 
+   `navigation?` (sl-ltlf): the frame NAVIGATES to its :location object (the
+   :navigate verb), so a bare ref to a PARAMETRIC location (`/article/:slug`)
+   is the `:svo/unfilled-location-params` error — nothing fills the
+   parameter at plan time (no capture-fed spelling until the data plane);
+   navigation to such a region is by affordance. The region assertion
+   (`:be :at`) passes it: region-match reads the pattern segment-wise.
+
    Returns issue map or nil if valid."
-  [object-str interface enforcement kind location-refs? raw-level]
+  [object-str interface enforcement kind location-refs? raw-level navigation?]
   (when (and object-str (string? object-str))
     (cond
       ;; :text — content-only slot, nothing to validate statically.
@@ -478,6 +547,21 @@
         (raw-locator-issue object-str interface
                            (try (intent-state/get-intents) (catch Exception _ nil))))
 
+      ;; sl-zg4q: a zero index is ALWAYS a planning error on an intent
+      ;; slot — checked before the gate, like sl-v3ef below.
+      (and (= kind :intent) (zero-index-issue object-str interface nil))
+      (zero-index-issue object-str interface nil)
+
+      ;; sl-v3ef: the unfilled-parameter error is ALWAYS on — no leniency
+      ;; knob (:unknown-object / :all :off) can silence it: tomorrow's
+      ;; glossary cannot fill a parameter, and the run would fail at the
+      ;; step. Checked before the gate; every other location issue stays
+      ;; behind it.
+      (and (= enforcement :off) (= kind :location) location-refs?
+           (parametric-location-error object-str interface navigation?))
+      (let [{:keys [intents loc-error]} (parametric-location-error object-str interface navigation?)]
+        (unfilled-location-issue intents object-str interface loc-error))
+
       (= enforcement :off)
       nil
 
@@ -490,8 +574,19 @@
           (try
             (let [intents (intent-state/get-intents)
                   loc-error (intent-resolve/validate-location-static
-                             intents object-str interface)]
-              (when loc-error
+                             intents object-str interface
+                             {:navigation? navigation?})]
+              (cond
+                (nil? loc-error) nil
+
+                ;; sl-ltlf: a located, parametric ref on the navigate frame
+                ;; (`unfilled-location-issue`; reached here only when the
+                ;; enforcement gate let it through — sl-v3ef checks it
+                ;; before the gate too)
+                (= :parametric-path (:type loc-error))
+                (unfilled-location-issue intents object-str interface loc-error)
+
+                :else
                 ;; Did-you-mean (sl-q81m): suggest the nearest LOCATED intent —
                 ;; suggesting an unlocated one would just be a second error.
                 ;; Fires for all three static location error types (sl-s04n
@@ -631,7 +726,11 @@
                         (validate-object object effective-type object-enforcement
                                          (object-kind glossary effective-type svo)
                                          (location-refs-frame? glossary effective-type svo)
-                                         raw-level)])]
+                                         raw-level
+                                         ;; sl-ltlf: only the navigate verb
+                                         ;; needs a parametric path filled.
+                                         (= :navigate verb))])
+         issues (into issues (kindless-arg-issues glossary effective-type svo interface))]
      {:valid? (empty? issues)
       :issues (vec issues)})))
 
@@ -1117,6 +1216,9 @@
     :svo/provisioning-failed (format-provisioning-failed issue)
     :svo/unknown-object (format-unknown-object issue)
     :svo/raw-locator-disallowed (format-raw-locator-disallowed issue)
+    ;; sl-ltlf: navigation to a parametric region — the message, the step's
+    ;; site, and the intent's def-site ("Declared at:").
+    :svo/unfilled-location-params (format-shape-issue issue)
     :svo/ref-shaped-location-literal (format-message-only issue)
     :svo/invalid-key-literal (format-message-only issue)
     :svo/unknown-key (format-message-only issue)

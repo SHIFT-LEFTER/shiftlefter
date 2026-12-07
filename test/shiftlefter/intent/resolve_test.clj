@@ -34,10 +34,11 @@
       (is (:ok result))
       (is (= 999 (:index (only-seg result))))))
 
-  (testing "Index 0 (parses; rejected as a HARD error at resolution)"
+  (testing "Index 0 is refused at parse (sl-zg4q, Chair section G — a deliberate change of this pin:
+            it parsed and was refused only at the look, where `should not see` read it as absence)"
     (let [result (resolve/parse-intent-ref "Test.item[0]")]
-      (is (:ok result))
-      (is (= 0 (:index (only-seg result)))))))
+      (is (nil? (:ok result)))
+      (is (= :intent/zero-index (-> result :error :type))))))
 
 (deftest parse-reference-with-negative-index
   (testing "Index -1 (last)"
@@ -329,6 +330,104 @@
                                             "http://localhost:9092/")))
           "trailing slash on base-url is trimmed"))))
 
+(defn- parametric-fixture-intents []
+  ;; sl-ltlf: Article at a parametric path, Docs under a splat, Feed literal.
+  (let [dir (create-temp-intents-dir
+             {"article.edn"
+              (pr-str {:intent "Article"
+                       :location {:web {:path "/article/:slug"}}
+                       :elements {:title {:bindings {:web {:css "h1"}}}}})
+              "docs.edn"
+              (pr-str {:intent "Docs"
+                       :location {:web {:path "/docs/*"}}
+                       :elements {:body {:bindings {:web {:css "main"}}}}})
+              "feed.edn"
+              (pr-str {:intent "Feed"
+                       :location {:web {:path "/feed"}}
+                       :elements {:title {:bindings {:web {:css "h1"}}}}})
+              ;; sl-xk4v: the same two shapes written with a trailing slash.
+              "guides.edn"
+              (pr-str {:intent "Guides"
+                       :location {:web {:path "/guides/*/"}}
+                       :elements {:body {:bindings {:web {:css "main"}}}}})
+              "post.edn"
+              (pr-str {:intent "Post"
+                       :location {:web {:path "/post/:slug/"}}
+                       :elements {:title {:bindings {:web {:css "h1"}}}}})})]
+    (try
+      (:ok (loader/load-all-intents (str dir)))
+      (finally
+        (cleanup-temp-dir dir)))))
+
+(deftest resolve-location-parametric-path-is-verbatim
+  (testing "sl-ltlf: the 4-arity is byte-identical on a parametric path — base + the pattern,
+            which is exactly what the region assertion hands region-match"
+    (let [intents (parametric-fixture-intents)]
+      (is (= "http://h/article/:slug"
+             (:ok (resolve/resolve-location intents "Article" :web "http://h"))))
+      (is (= "http://h/docs/*"
+             (:ok (resolve/resolve-location intents "Docs" :web "http://h/")))))))
+
+(deftest resolve-location-with-params-fills-the-pattern
+  (let [intents (parametric-fixture-intents)]
+    (testing "the rider: :name segments filled from a keyword-keyed map, VERBATIM (confirmed call b)"
+      (is (= "http://h/article/How-to-7e5c5b7e"
+             (:ok (resolve/resolve-location-with-params
+                   intents "Article" :web "http://h" {:slug "How-to-7e5c5b7e"}))))
+      (is (= "http://h/article/a b"
+             (:ok (resolve/resolve-location-with-params
+                   intents "Article" :web "http://h/" {:slug "a b"})))
+          "no percent-encoding — the caller's job, and the base-url's trailing slash is still trimmed")
+      (is (= "http://h/article/42"
+             (:ok (resolve/resolve-location-with-params intents "Article" :web "http://h" {:slug 42})))
+          "non-strings go through str"))
+    (testing "an unfilled :name is :intent/unfilled-path-params naming it"
+      (let [{:keys [error]} (resolve/resolve-location-with-params intents "Article" :web "http://h" {})]
+        (is (= :intent/unfilled-path-params (:type error)))
+        (is (= [:slug] (:missing error)))
+        (is (= "/article/:slug" (:path error)))
+        (is (= "Article" (:intent error)))
+        (is (re-find #"unfilled parameter :slug" (:message error)))))
+    (testing "a literal path passes through the same join; extra params are ignored"
+      (is (= "http://h/feed"
+             (:ok (resolve/resolve-location-with-params intents "Feed" :web "http://h" {:slug "x"})))))
+    (testing "a trailing splat takes :* when given, else is dropped (the region root)"
+      (is (= "http://h/docs/guide/intro"
+             (:ok (resolve/resolve-location-with-params intents "Docs" :web "http://h" {:* "guide/intro"}))))
+      (is (= "http://h/docs"
+             (:ok (resolve/resolve-location-with-params intents "Docs" :web "http://h" {})))))
+    (testing "sl-xk4v: a slash-terminated splat fills like a bare one, its trailing slash kept"
+      (is (= "http://h/guides/guide/"
+             (:ok (resolve/resolve-location-with-params intents "Guides" :web "http://h" {:* "guide"}))))
+      (is (= "http://h/guides/"
+             (:ok (resolve/resolve-location-with-params intents "Guides" :web "http://h" {})))))
+    (testing "sl-xk4v: a :name parameter before a trailing slash"
+      (is (= "http://h/post/hello/"
+             (:ok (resolve/resolve-location-with-params intents "Post" :web "http://h" {:slug "hello"})))))
+    (testing "the 4-arity's errors come through unchanged"
+      (is (= :intent/unknown-intent
+             (-> (resolve/resolve-location-with-params intents "Nope" :web "http://h" {}) :error :type)))
+      (is (= :intent/missing-base-url
+             (-> (resolve/resolve-location-with-params intents "Article" :web nil {:slug "x"}) :error :type))))))
+
+(deftest validate-location-static-navigation-opt
+  (let [intents (parametric-fixture-intents)]
+    (testing "without the opt a parametric path is a valid location (the region assertion's read)"
+      (is (nil? (resolve/validate-location-static intents "Article" :web)))
+      (is (nil? (resolve/validate-location-static intents "Article" :web {:navigation? false}))))
+    (testing "with {:navigation? true} it is :parametric-path, naming the parameter and the affordance route"
+      (let [e (resolve/validate-location-static intents "Article" :web {:navigation? true})]
+        (is (= :parametric-path (:type e)))
+        (is (= [:slug] (:params e)))
+        (is (= "/article/:slug" (:path e)))
+        (is (re-find #"has parameter :slug that nothing fills" (:message e)))
+        (is (re-find #"by affordance" (:message e)))
+        (is (re-find #"'should be on Article' still asserts the region" (:message e))))
+      (is (re-find #"ends in a splat" (:message (resolve/validate-location-static intents "Docs" :web {:navigation? true})))))
+    (testing "a literal path is valid either way; the older failures come first"
+      (is (nil? (resolve/validate-location-static intents "Feed" :web {:navigation? true})))
+      (is (= :unknown-intent (:type (resolve/validate-location-static intents "Nope" :web {:navigation? true})))))))
+
 (deftest resolve-location-errors
   (let [intents (location-fixture-intents)]
     (testing "unknown intent"
@@ -384,3 +483,65 @@
   (is (= :intent/invalid-reference
          (-> (resolve/parse-intent-ref "Reset.SmsCode") :error :type))
       "an element still starts lowercase"))
+
+;; -----------------------------------------------------------------------------
+;; Two collection levels — the promised depth (sl-w4eq), static half
+;; -----------------------------------------------------------------------------
+
+(deftest two-level-path-validates-statically
+  (let [dir (create-temp-intents-dir
+             {"user_management.edn"
+              (pr-str {:intent "UserManagement" :elements {}
+                       :collections {:accounts {:intent "Account" :selector {:web {:css ".account"}} :cardinality :many}}})
+              "account.edn"
+              (pr-str {:intent "Account" :elements {:username {:bindings {:web {:css ".username"}}}}
+                       :collections {:logins {:intent "Login" :selector {:web {:css ".login"}} :cardinality :many}}})
+              "login.edn"
+              (pr-str {:intent "Login" :elements {:ip {:bindings {:web {:css ".ip"}}}} :collections {}})})]
+    (try
+      (let [{:keys [ok errors]} (loader/load-all-intents (str dir))
+            check (fn [s] (resolve/validate-path-static ok (:ok (resolve/parse-intent-ref s)) :web))]
+        (is (nil? errors) "the three-intent glossary loads clean")
+        (testing "an index under an index, then an element — and a post-index element — validate"
+          (is (nil? (check "UserManagement.accounts[-1].logins[-1].ip")))
+          (is (nil? (check "UserManagement.accounts[1].logins[*]")))
+          (is (nil? (check "UserManagement.accounts[3].username"))))
+        (testing "an element at the inner level cannot be descended through either"
+          (is (= :element-has-children (:type (check "UserManagement.accounts[1].logins[1].ip.x"))))))
+      (finally
+        (cleanup-temp-dir dir)))))
+
+(deftest an-index-too-large-for-a-long-is-refused-never-read-as-no-index
+  ;; sl-nemg (b), Astra's sl-r4eg (Warden 0.5.8): parse-long answered nil,
+  ;; the value an OMITTED index has, so a count took the whole collection.
+  (doseq [ref ["Page.row[99999999999999999999]"
+               "Page.row[-99999999999999999999]"
+               "Page.row[9223372036854775808]"
+               "Feed.post[99999999999999999999].author"]]
+    (testing ref
+      (let [{:keys [error ok]} (resolve/parse-intent-ref ref)]
+        (is (nil? ok))
+        (is (= :intent/invalid-reference (:type error)))
+        (is (re-find #"an index must fit" (:message error))))))
+  (testing "the largest long still parses"
+    (is (= 9223372036854775807
+           (-> (resolve/parse-intent-ref "Page.row[9223372036854775807]") :ok :path first :index)))))
+
+(deftest a-zero-index-is-refused-at-parse-never-read-at-the-look
+  ;; sl-zg4q (Chair, section G): [0] names no member; every spelling that
+  ;; reads as zero is a malformed reference, so the dry run refuses it.
+  (doseq [[ref written] [["Feed.post[0]" "0"]
+                         ["Feed.post[-0]" "-0"]
+                         ["Feed.post[00]" "00"]
+                         ["Feed.post[0].author" "0"]
+                         ["Feed.post[2].tag[0]" "0"]]]
+    (testing ref
+      (let [{:keys [error ok]} (resolve/parse-intent-ref ref)]
+        (is (nil? ok))
+        (is (= :intent/zero-index (:type error)))
+        (is (= (str ref ": index [" written "] is invalid — intent indices are "
+                    "1-based: [1] is the first, [-1] the last")
+               (:message error))))))
+  (testing "[1] and [-1] still parse, and carry no spelling"
+    (is (= [{:name "post" :index 1}] (-> (resolve/parse-intent-ref "Feed.post[1]") :ok :path)))
+    (is (= [{:name "post" :index -1}] (-> (resolve/parse-intent-ref "Feed.post[-1]") :ok :path)))))

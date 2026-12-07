@@ -19,7 +19,10 @@
 
 (def ^:private interfaces
   {:web {:type :web :adapter :etaoin :shared-impl? false}
-   :sms {:type :sms :adapter :sms-mock :shared-impl? true}})
+   :sms {:type :sms :adapter :sms-mock :shared-impl? true}
+   ;; sl-xh38: attaches to one running app
+   :app {:type :web :adapter :playwright
+         :config {:cdp-endpoint "http://127.0.0.1:9333"}}})
 
 (deftest plan-schedule-reasons-test
   (testing "no gate, no facet"
@@ -40,6 +43,14 @@
     (is (= {:serial? true :reason :shared-impl}
            (schedule/plan-schedule
             (plan {:steps [(step :sms :alice)]}) interfaces))))
+  (testing ":cdp-attach — any target on an interface with :cdp-endpoint (sl-xh38)"
+    (is (= {:serial? true :reason :cdp-attach}
+           (schedule/plan-schedule
+            (plan {:steps [(step :web :alice) (step :app :alice)]}) interfaces)))
+    (is (nil? (schedule/plan-schedule
+               (plan {:steps [(step :web :alice)]})
+               (assoc-in interfaces [:web :config] {:headless true})))
+        "a :config without the key launches, and is free to run on the pool"))
   (testing "steps without :interface never gate"
     (is (nil? (schedule/plan-schedule
                (plan {:steps [{:step {} :binding {}}]}) interfaces)))))
@@ -52,6 +63,14 @@
                    :steps [(step :web :alice :wears "gabriel-chrome")
                            (step :sms :alice)]})
             interfaces))))
+  (testing ":costume wins over :cdp-attach, which wins over :shared-impl"
+    (is (= {:serial? true :reason :costume}
+           (schedule/plan-schedule
+            (plan {:steps [(step :app :alice) (step :web :bob :wears "gabriel-chrome")]})
+            interfaces)))
+    (is (= {:serial? true :reason :cdp-attach}
+           (schedule/plan-schedule
+            (plan {:steps [(step :sms :alice) (step :app :alice)]}) interfaces))))
   (testing ":costume wins over :shared-impl"
     (is (= {:serial? true :reason :costume}
            (schedule/plan-schedule
@@ -81,9 +100,10 @@
                 (plan {:tags ["@serial"] :steps [(step :web :alice)]})
                 (plan {:steps [(step :web :a :wears "c1")]})
                 (plan {:steps [(step :web :b :wears "c2")]})
-                (plan {:steps [(step :sms :alice)]})]
+                (plan {:steps [(step :sms :alice)]})
+                (plan {:steps [(step :app :alice)]})]
                interfaces)]
-    (is (= {:costume 2 :shared-impl 1} (schedule/auto-serial-counts plans))
+    (is (= {:costume 2 :shared-impl 1 :cdp-attach 1} (schedule/auto-serial-counts plans))
         "@serial (:tag) is user intent, not an auto gate — excluded")
     (is (= {} (schedule/auto-serial-counts
                [(plan {:steps [(step :web :alice)]})])))))

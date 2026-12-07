@@ -239,17 +239,21 @@
 ;; expand-pickle Context Validation Tests (Task 2.6)
 ;; -----------------------------------------------------------------------------
 
-(deftest test-expand-pickle-outline-context-error
-  (testing "Macro in Scenario Outline → error"
+(deftest test-expand-pickle-outline-row-expands
+  (testing "sl-7wye6: a macro call in a Scenario Outline row expands like any other"
     (let [pickle {:pickle/row-location {:line 9 :column 3}
                   :pickle/steps [{:step/text "login as alice +"
+                                  :step/location {:line 3 :column 5}
                                   :step/arguments []}]}
-          result (macros/expand-pickle {:enabled? true} pickle {})]
-      (is (= 1 (count (:errors result))))
-      (is (= :macro/scenario-outline-not-supported
-             (-> result :errors first :type)))
-      (is (= "login as alice"
-             (-> result :errors first :macro-key))))))
+          reg {"login as alice" {:macro/key "login as alice"
+                                 :macro/definition {:file "test.ini" :location {:line 1 :column 1}}
+                                 :macro/steps [{:step/keyword "Given" :step/text "I do something" :step/location {:line 2 :column 1}}]}}
+          result (macros/expand-pickle {:enabled? true} pickle reg)]
+      (is (empty? (:errors result)))
+      (is (= ["login as alice +" "I do something"]
+             (mapv :step/text (-> result :pickle :pickle/steps))))
+      (is (= {:line 9 :column 3} (-> result :pickle :pickle/row-location))
+          "the row's own location is kept"))))
 
 (deftest test-expand-pickle-docstring-argument-error
   (testing "Macro with DocString → error"
@@ -304,13 +308,13 @@
       (is (empty? (:errors result))))))
 
 (deftest test-expand-pickle-multiple-errors
-  (testing "Multiple macro calls in outline → multiple errors"
+  (testing "Several bad calls in one outline row → one error each, none for the outline itself"
     (let [pickle {:pickle/row-location {:line 9 :column 3}
                   :pickle/steps [{:step/text "login as alice +"}
                                  {:step/text "navigate to dashboard +"}]}
           result (macros/expand-pickle {:enabled? true} pickle {})]
       (is (= 2 (count (:errors result))))
-      (is (every? #(= :macro/scenario-outline-not-supported (:type %))
+      (is (every? #(= :macro/undefined (:type %))
                   (:errors result))))))
 
 (deftest test-expand-pickle-empty-arguments-ok
@@ -339,12 +343,13 @@
 ;; Acceptance Criteria (Task 2.6)
 ;; -----------------------------------------------------------------------------
 
-(deftest test-acceptance-criteria-outline-error
-  (testing "Task 2.6 AC: outline context error"
+(deftest test-outline-row-keeps-the-argument-refusal
+  (testing "sl-7wye6: in an outline row a call with a DocString is still refused, for that reason"
     (let [pickle {:pickle/row-location {:line 9 :column 3}
-                  :pickle/steps [{:step/text "login as alice +" :step/arguments []}]}]
-      (is (= :macro/scenario-outline-not-supported
-             (-> (macros/expand-pickle {:enabled? true} pickle {}) :errors first :type))))))
+                  :pickle/steps [{:step/text "login as alice +"
+                                  :step/arguments {:content "x" :mediaType "text/plain"}}]}]
+      (is (= [:macro/argument-not-supported]
+             (->> (macros/expand-pickle {:enabled? true} pickle {}) :errors (mapv :type)))))))
 
 (deftest test-acceptance-criteria-argument-error
   (testing "Task 2.6 AC: argument error"

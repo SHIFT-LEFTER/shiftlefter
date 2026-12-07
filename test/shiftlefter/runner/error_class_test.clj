@@ -453,3 +453,74 @@
                (set (keys (:counts summary))))
             "--edn counts: no :unobserved, no :error, no :halted on a clean run")
         (is (not (contains? summary :halted)))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-192q: a change whose costume connection dropped is unobserved
+;; -----------------------------------------------------------------------------
+
+(def ^:private dropped-steps-src
+  "(ns dropped-steps
+     (:require [shiftlefter.browser.protocol :as bp]
+               [shiftlefter.costume.browser :as cbrowser]
+               [shiftlefter.stepengine.registry :refer [defstep]]))
+   (defn- dead [] #_{:clj-kondo/ignore [:missing-protocol-method]}
+     (reify bp/IBrowser
+       (click! [_ _] (throw (ex-info \"invalid session id\" {:type :etaoin/http-error
+                                                            :response {:value {:error \"invalid session id\"}}})))))
+   (defstep #\"a costume click whose connection drops\" []
+     (bp/click! (cbrowser/make-costume-browser (dead) :finance (fn [_] (dead))) {:css \"#pay\"})
+     nil)")
+
+(deftest a-change-whose-costume-connection-dropped-is-unobserved-and-exits-4
+  ;; Tower on J1/J2 (sl-192q): after a laptop sleep the run says "couldn't
+  ;; observe", not "your app failed".
+  (with-temp-project
+    (fn [dir]
+      (spit-file dir "shiftlefter.edn" (pr-str {:runner {:step-paths []}}))
+      (spit-file dir "steps/dropped.clj" dropped-steps-src)
+      (let [fpath (spit-file dir "features/f.feature"
+                             (feature ["Pay" "a costume click whose connection drops"]))
+            {:keys [result]} (run-captured (base-opts dir fpath))
+            scenario (-> result :result :scenarios first)
+            step (-> scenario :steps first)]
+        (is (= 4 (:exit-code result)))
+        (is (= :error (:status scenario)))
+        (is (= :observation (-> step :error :error/class)))
+        (is (= 1 (:unobserved (:counts result))))
+        (is (= 0 (:failed (:counts result))) "not a product failure")))))
+
+(deftest every-run-ends-through-the-costume-run-end
+  ;; sl-8j8g: the runner's finally releases what the run wore, on every
+  ;; exit path, once per run (the daemon runs many in one JVM).
+  (require 'shiftlefter.costume)
+  (with-temp-project
+    (fn [dir]
+      (let [fpath (project! dir :feature (feature ["Ok" "a passing thing"]))
+            calls (atom 0)]
+        (with-redefs-fn {(resolve 'shiftlefter.costume/end-run!) (fn [] (swap! calls inc) nil)}
+          (fn []
+            (run-captured (base-opts dir fpath))
+            (run-captured (assoc (base-opts dir fpath) :dry-run true))))
+        (is (= 2 @calls))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-ktzu: a token in a step's ex-data never costs the verdict
+;; -----------------------------------------------------------------------------
+
+(deftest a-step-whose-ex-data-prints-a-script-end-keeps-its-verdict
+  ;; Warden A32: the HTML island guard threw, the run exited 3, no HTML was
+  ;; written and the verdict (1 failed) was lost.
+  (with-temp-project
+    (fn [dir]
+      (spit-file dir "shiftlefter.edn" (pr-str {:runner {:step-paths []}}))
+      (spit-file dir "steps/hostile.clj"
+                 "(ns hostile-steps (:require [shiftlefter.stepengine.registry :refer [defstep]]))
+                  (defstep #\"a step whose data ends the script\" []
+                    (throw (ex-info \"designed\" {:got (keyword \"x<\" \"script\") :nan ##NaN :inf ##Inf})))")
+      (let [fpath (spit-file dir "features/f.feature" (feature ["Hostile" "a step whose data ends the script"]))
+            html (str (fs/path dir "r.html"))
+            {:keys [result]} (run-captured (assoc (base-opts dir fpath) :html html))]
+        (is (= 1 (:exit-code result)) "the verdict, not a reporter crash")
+        (is (fs/exists? html) "the report is written")
+        (let [doc (slurp html)]
+          (is (= 2 (count (re-seq #"</script" doc))) "the data never ends a script element"))))))

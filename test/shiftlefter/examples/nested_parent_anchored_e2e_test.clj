@@ -47,7 +47,7 @@
 ;; -----------------------------------------------------------------------------
 
 (defn- parent-anchored-assertions
-  "Shared by the etaoin validator and the playwright × strategy variants
+  "Shared by the etaoin validator and the playwright × `:members` variants
    (sl-tnx) — same assertions, same live DOM, whichever backend resolves."
   [browser resolve]
   (testing "the same ProductCard resolves under three different wrappers"
@@ -83,11 +83,11 @@
 (deftest ^:e2e parent-anchored-resolution-playwright
   (if-not h/live-playwright?
     (is true "skipped — SHIFTLEFTER_LIVE_PLAYWRIGHT not set")
-    (doseq [pruning [:fast :safe]]
-      (testing (str "pruning strategy " pruning)
+    (doseq [members [:found :current]]
+      (testing (str ":members " members)
         (h/run-against
          {:intents-dir intents-dir :pages [:catalog] :path "/catalog"
-          :adapter :playwright :pruning pruning}
+          :adapter :playwright :members members}
          (fn [browser _intents resolve]
            (parent-anchored-assertions browser resolve)))))))
 

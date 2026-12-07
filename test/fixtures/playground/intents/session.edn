@@ -1,0 +1,5 @@
+;; Session — self-rooted component (§7.2).
+{:intent "Session"
+ :root {:web {:css "[data-testid='session']"}}
+ :elements {:user  {:bindings {:web {:css "[data-testid='user']"}}}
+            :since {:bindings {:web {:css "[data-testid='since']"}}}}}

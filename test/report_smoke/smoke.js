@@ -38,7 +38,43 @@ function runOne(f) {
         const headerText = header ? header.textContent.replace(/\s+/g, " ").trim().slice(0, 200) : "(no header)";
         const badges = Array.from(doc.querySelectorAll("[class*='badge'], [class*='st-']")).slice(0, 6)
           .map((b) => `${b.className}:"${b.textContent.trim().slice(0, 30)}"`);
-        resolve({ f, errors, appLen, headerText, badges, childCount: app ? app.children.length : -1 });
+        // sl-ne6x: every scenario row's class + status word + its step
+        // status words, so the Clojure side can pin the rendered verdict
+        // vocabulary (FAILED vs ERROR) and not only "it rendered".
+        const rows = Array.from(doc.querySelectorAll("details.scenario")).map((d) => {
+          const word = d.querySelector(".status-word");
+          const steps = Array.from(d.querySelectorAll("li.step .step-status")).map((s) => s.textContent.trim());
+          return `${d.className}:"${word ? word.textContent.trim() : ""}"[${steps.join(",")}]`;
+        });
+        // sl-j2c3: the Warnings section's title and each line under its
+        // kind heading, so the Clojure side can pin that lints are drawn.
+        const warnings = Array.from(doc.querySelectorAll("section.warnings h2, section.warnings h3, section.warnings li"))
+          .map((n) => `${n.tagName.toLowerCase()}:"${n.textContent.replace(/\s+/g, " ").trim()}"`);
+        // sl-nh14: the matrix section's session types and grid column
+        // heads, as rendered, so the Clojure side can pin namespaced names.
+        const matrix = Array.from(doc.querySelectorAll(".matrix-session-type, table th"))
+          .map((n) => n.textContent.replace(/\s+/g, " ").trim());
+        // sl-pr19: each gap line under the matrix summary, as rendered.
+        const gaps = Array.from(doc.querySelectorAll(".matrix-gap")).map((n) => n.textContent.trim());
+        // sl-g58b: every grid row as drawn — its name, then each cell's
+        // checks (class and rendered text), so the Clojure side pins what
+        // the grid SHOWS, not that strings exist in report.js.
+        const flat = (n) => n.textContent.replace(/\s+/g, " ").trim();
+        const grid = Array.from(doc.querySelectorAll("table.matrix-grid tbody tr")).map((tr) => {
+          const name = tr.querySelector(".matrix-name");
+          const cells = Array.from(tr.querySelectorAll("td.matrix-cell")).map((td) =>
+            Array.from(td.querySelectorAll(".matrix-check"))
+              .map((c) => `${c.className.replace("matrix-check ", "")}{${flat(c)}}`)
+              .join("+") || "-");
+          return `${name ? flat(name) : "?"}=[${cells.join(" / ")}]`;
+        });
+        // sl-g58b: each session line, as drawn.
+        const sessions = Array.from(doc.querySelectorAll(".matrix-sessions li")).map(flat);
+        // sl-gv9l (a): the derived-denials heading and its note (a
+        // skipped or not-run record's one line), as rendered.
+        const matrixNote = Array.from(doc.querySelectorAll("section.matrix h2, section.matrix .matrix-note"))
+          .map((n) => n.textContent.replace(/\s+/g, " ").trim());
+        resolve({ f, errors, appLen, headerText, badges, rows, warnings, matrix, gaps, grid, sessions, matrixNote, childCount: app ? app.children.length : -1 });
       }, 50);
     });
   });
@@ -53,6 +89,13 @@ function runOne(f) {
     console.log(`${ok ? "OK  " : "FAIL"} ${r.f}: #app=${r.appLen} chars/${r.childCount} children, errors=${r.errors.length}`);
     console.log(`      header="${r.headerText}"`);
     if (r.badges && r.badges.length) console.log("      badges: " + r.badges.join(" | "));
+    if (r.rows && r.rows.length) console.log("      rows: " + r.rows.join(" | "));
+    if (r.warnings && r.warnings.length) console.log("      warnings: " + r.warnings.join(" | "));
+    if (r.matrix && r.matrix.length) console.log("      matrix: " + r.matrix.join(" | "));
+    if (r.gaps && r.gaps.length) console.log("      gaps: " + r.gaps.join(" | "));
+    if (r.grid && r.grid.length) console.log("      grid: " + r.grid.join(" | "));
+    if (r.sessions && r.sessions.length) console.log("      sessions: " + r.sessions.join(" | "));
+    if (r.matrixNote && r.matrixNote.length) console.log("      matrix-note: " + r.matrixNote.join(" | "));
     for (const e of r.errors) console.log("      " + e.split("\n").slice(0, 3).join(" // ").slice(0, 400));
   }
   console.log(`\n${files.length} files, ${bad} bad`);

@@ -9,10 +9,12 @@
    Or run just the integration tests:
 
      SHIFTLEFTER_LIVE_WEBDRIVER=1 ./bin/kaocha --focus :integration"
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [shiftlefter.webdriver.etaoin.session :as session]
             [shiftlefter.browser.protocol :as bp]
             [shiftlefter.browser.locators :as locators]
+            [shiftlefter.demo.fixture.login]
+            [shiftlefter.demo.fixture.server :as fixture-server]
             [shiftlefter.repl :as repl]
             [shiftlefter.stepengine.registry :as registry]))
 
@@ -28,6 +30,38 @@
   "WebDriver URL for integration tests."
   (or (System/getenv "SHIFTLEFTER_WEBDRIVER_URL")
       "http://127.0.0.1:9515"))
+
+;; -----------------------------------------------------------------------------
+;; Bundled fixture server (zero external network, sl-1dx8)
+;; -----------------------------------------------------------------------------
+;; The full-browser-workflow test used to open example.com and pin "exactly
+;; one <h1>"; example.com dropped its <h1> (sl-8mfn) and the pin went red.
+;; It now opens the bundled fixture server's /login page on 127.0.0.1 at an
+;; OS-assigned port. What /login actually renders (demo.fixture.login):
+;; <title>Login</title>, one <h1>, two <input>s (username, password), one
+;; <button>, and NO <a> at all — so the link pin is `zero`, which also
+;; exercises element-count's empty path.
+
+(def ^:private fixture-base-url (atom nil))
+
+(defn- fixture-url
+  "Absolute URL of a fixture page: (fixture-url \"/login\")."
+  [path]
+  (str @fixture-base-url path))
+
+(defn- fixture-server-fixture [f]
+  (if live-webdriver?
+    (let [{:keys [server port]} (fixture-server/start-server
+                                 (fixture-server/build-handler {:pages [:login]}))]
+      (try
+        (reset! fixture-base-url (str "http://127.0.0.1:" port))
+        (f)
+        (finally
+          (fixture-server/stop-server server)
+          (reset! fixture-base-url nil))))
+    (f)))
+
+(use-fixtures :once fixture-server-fixture)
 
 ;; -----------------------------------------------------------------------------
 ;; Etaoin Browser Implementation (for integration tests)
@@ -164,6 +198,10 @@
     this)
 
   ;; --- Frames ---
+  (list-windows [this] (bp/list-windows this {}))
+  (list-windows [_ _opts] [])
+  (switch-to-window! [this _handle] this)
+  (switch-to-window-at! [this _rule] this)
   (switch-to-frame! [this locator]
     (require '[etaoin.api :as eta])
     ((resolve 'etaoin.api/switch-frame) driver (:q locator))
@@ -182,7 +220,12 @@
   ;; Smoke test doesn't exercise §8.1 pruning — mirror query-all (boundary
   ;; ignored). The real fused filter is covered by the example-05 e2e.
   (query-all-pruned [this scope locator _boundary-css]
-    (bp/query-all this scope locator)))
+    (bp/query-all this scope locator))
+
+  ;; Identity read (sl-37b2): the smoke stub declares nothing, so this is
+  ;; never reached; the honest answer if it were.
+  (computed-identity [_this _target _declared] {:outcome :absent})
+  (type! [this _locator _text] this))
 
 ;; -----------------------------------------------------------------------------
 ;; Integration Tests
@@ -200,16 +243,18 @@
                 etaoin-driver (:etaoin-driver create-result)
                 browser (->EtaoinBrowser etaoin-driver)]
             (try
-              ;; Navigate
-              (bp/open-to! browser "https://example.com")
+              ;; Navigate to the bundled fixture server's login page
+              (bp/open-to! browser (fixture-url "/login"))
 
-              ;; Query - example.com has exactly 1 h1
+              ;; Query - /login renders exactly one <h1> and two <input>s
               (let [h1-count (bp/element-count browser (locators/resolve-locator {:css "h1"}))]
-                (is (= 1 h1-count) "example.com should have exactly 1 h1"))
+                (is (= 1 h1-count) "/login should have exactly 1 h1"))
+              (let [input-count (bp/element-count browser (locators/resolve-locator {:css "input"}))]
+                (is (= 2 input-count) "/login should have exactly 2 inputs (username, password)"))
 
-              ;; Query links
+              ;; Query links - /login has none; element-count must say zero, not fail
               (let [link-count (bp/element-count browser (locators/resolve-locator {:css "a"}))]
-                (is (pos? link-count) "example.com should have at least 1 link"))
+                (is (zero? link-count) "/login has no links"))
 
               (finally
                 ;; Always cleanup

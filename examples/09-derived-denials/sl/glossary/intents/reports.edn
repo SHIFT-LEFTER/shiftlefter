@@ -1,0 +1,11 @@
+;; The landmark is the report TABLE, not the heading: the refused version of
+;; this page keeps the heading and shows the access error beside it. Under
+;; the Chair's 11-22 ruling (sl-i5a2), a landmark the refused page also shows
+;; makes the visit unclassified ("the page's landmark and refusal
+;; :denied/inline were both showing"), so a landmark must be content only
+;; the let-in page has.
+{:intent "Reports"
+ :location {:web {:path "/access/reports"}}
+ :landmark :table
+ :elements {:heading {:bindings {:web {:css "#reports-heading"}}}
+            :table   {:bindings {:web {:css "#reports-table"}}}}}

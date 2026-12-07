@@ -103,6 +103,22 @@ text — `:shape "Order (?<orderNumber>[A-Z0-9-]+)"` — so a step reads
 `captures Checkout.confirmation` and the regex lives with the element, not in
 the scenario. See [Test Across Interfaces](across-interfaces.md#passing-a-value-between-interfaces-a-declared-shape-and-a-token).
 
+An element can also declare its **identity** beside its binding — the
+accessibility role and accessible name you expect, `:role "button"` and
+`:name "Place order"` (either key alone is fine). The binding finds the
+control; the declared pair is read live on every resolution, on both browser
+backends, and a mismatch or a missing value is reported as a warn-level
+finding while the step still acts. When a read cannot complete, the
+occurrence is reported as unverified, never assumed. This is the pairing
+[Choosing web locators](LOCATORS.md) asks for; `:identity-drift` in the
+`:enforcement` block governs it: `:warn` by default, `:error` to fail the
+step instead (the read polls within the step's deadline, then the step fails
+as an assertion and the op never runs; a read that cannot be made retries
+the same way, then fails the step as unobserved — the scenario reads ERROR
+and the run exits 4, since nothing about the app was shown wrong),
+`:off` to skip the read. `:all :error` and `:all :off` reach it; a named key
+wins.
+
 ## When you actually write a step definition
 
 Writing your own Clojure `defstep` is **not the normal path** — for ordinary web and
@@ -261,6 +277,13 @@ Built-in steps ride the same ladder, so one `:timing` entry in config slows or
 tightens the whole suite coherently — and every timeout report names the rung
 that decided it. `(step/timing ctx)` returns the resolved budget if a step needs
 to read it without polling.
+
+The Playwright backend's own auto-wait rides it too: inside a step, every
+Locator call is given the step's remaining budget as its timeout (an action's
+single attempt gets the resolved deadline), so a read on an element that never
+appears fails at the step's deadline, not after Playwright's 30 s default. A
+driver call outside any step — the REPL, a bare adapter call — keeps the
+driver's default.
 
 One forward note, same shape as the ctx-writes note above: declared operation
 classes (a `defstep` stating "I am an oracle / a mutation / a negation" and the

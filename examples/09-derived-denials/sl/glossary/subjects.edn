@@ -1,0 +1,13 @@
+;; Subjects — the three user types of the access fixture (sl-93gh).
+;;
+;; The session says how a browser becomes each type on :web. The matrix logs
+;; in once per TYPE, as one named person: uma for user, ada for admin.
+{:subjects
+ {:guest {:desc "Not logged in."
+          :session {:web {:auth :none}}}
+  :user  {:desc "Logged in, the ordinary role."
+          :instances [:uma]
+          :session {:web {:auth {:macro ":user/uma logs in"}}}}
+  :admin {:desc "Logged in, the admin role."
+          :instances [:ada]
+          :session {:web {:auth {:macro ":admin/ada logs in"}}}}}}

@@ -305,6 +305,52 @@ lib_sig() {
     done | sort
 }
 
+# Environment signature (sl-cqtk). A JVM's environment is a start-time
+# snapshot, so the daemon can only ever see the environment it spawned with;
+# spawn_daemon records a sha-256 of the sorted environment (the DIGEST only —
+# never the environment, it holds secrets) beside lib-sig, and read_daemon
+# compares a fresh one on every call: a difference is staleness, and the next
+# IDLE call respawns the daemon with the new environment. This retires the old
+# "any SHIFTLEFTER_* forces cold" special case — every variable counts now.
+# Excluded is per-terminal / per-pane / per-call noise that must not respawn
+# it — two panes (a person and an agent, or two agents) alternating calls in
+# one project would otherwise each find the daemon stale (sl-27gf). By name:
+#   PWD OLDPWD                          the cwd already travels per dispatch
+#   SHLVL _                             shell depth; the last argv word
+#   COLUMNS LINES                       terminal geometry
+#   WINDOWID STY                        X11 window; screen session
+#   KITTY_PID KITTY_LISTEN_ON           Kitty's per-instance pid and socket
+#   WEZTERM_UNIX_SOCKET                 WezTerm's per-instance socket
+#   SL_USER_CWD                         our own per-call export above, the cwd again
+# And by PATTERN, so a terminal not named here is covered by its family:
+#   *_SESSION_ID                        TERM_/ITERM_/CLAUDE_CODE_SESSION_ID, …
+#   TERM_SESSION*                       Terminal.app's session ids
+#   *_WINDOW_ID                         KITTY_WINDOW_ID, …
+#   *_PANE*                             TMUX_PANE, WEZTERM_PANE, …  (TMUX itself
+#                                       counts: stable per server)
+#   *_SURFACE_ID                        GHOSTTY_SURFACE_ID
+#   VSCODE_*IPC*                        VS Code's per-window sockets
+# The trade: a project's own FOO_SESSION_ID no longer respawns the daemon
+# either. Credentials do not match (AWS_SESSION_TOKEN counts).
+# Everything else counts — PATH, HOME, TERM, LANG/LC_*, SSH_*, NO_COLOR, the
+# TWILIO_* and SHIFTLEFTER_* families, a project's own CONDUIT_SEED.
+# NUL-delimited end to end so a value holding a newline cannot split or collide.
+ENV_SIG_EXCLUDE='^(PWD|OLDPWD|SHLVL|_|COLUMNS|LINES|WINDOWID|STY|KITTY_PID|KITTY_LISTEN_ON|WEZTERM_UNIX_SOCKET|SL_USER_CWD|[A-Z0-9_]*_SESSION_ID|TERM_SESSION[A-Z0-9_]*|[A-Z0-9_]*_WINDOW_ID|[A-Z0-9_]*_PANE[A-Z0-9_]*|[A-Z0-9_]*_SURFACE_ID|VSCODE_[A-Z0-9_]*IPC[A-Z0-9_]*)='
+
+sha_hex() {
+    if command -v shasum >/dev/null 2>&1; then shasum -a 256 | cut -d' ' -f1
+    elif command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1
+    else cksum | cut -d' ' -f1
+    fi
+}
+
+env_sig() {
+    local kv
+    env -0 | while IFS= read -r -d '' kv; do
+        [[ "$kv" =~ $ENV_SIG_EXCLUDE ]] || printf '%s\0' "$kv"
+    done | LC_ALL=C sort -z | sha_hex
+}
+
 # Nearest ancestor of $1 containing sl/shiftlefter.edn (the single discovered
 # config layout, sl-fcjm) OR .git (a .git *file* counts — that's a linked
 # worktree). MUST match shiftlefter.project-context/instance-root exactly:
@@ -367,6 +413,11 @@ read_daemon() {
     if [[ -n "$cur_canon" && -n "$rec_canon" && "$cur_canon" != "$rec_canon" ]]; then
         return 3
     fi
+    # Environment change (sl-cqtk): the signature the daemon spawned with vs
+    # this shell's. A daemon with no env-sig file (pre-cqtk) reads stale once.
+    local rec_esig
+    rec_esig="$(cat "$(dirname "$edn")/env-sig" 2>/dev/null || true)"
+    [[ -n "$rec_esig" && "$rec_esig" == "$(env_sig)" ]] || return 3
     return 0
 }
 
@@ -423,6 +474,10 @@ spawn_daemon() {
         # Record the sl/lib set this daemon spawns with (sl-5ee5); read_daemon
         # bounces on any later difference. Written empty when there are no libs.
         lib_sig "$LIB_DIR" > "$sdir/lib-sig"
+        # Record the environment signature (sl-cqtk) from THIS process, right
+        # before the nohup that inherits this same environment — after every
+        # export bin/sl itself makes (SL_USER_CWD, excluded from the digest).
+        env_sig > "$sdir/env-sig"
         local cds
         if [[ -n "$LIB_CP" ]]; then
             # Lib classpath: -cp mode, no CDS (archive keyed to plain -jar).
@@ -452,7 +507,7 @@ is_bare_help() {
 }
 
 # Commands that must run cold (COLD-DENYLIST, by category — see design doc):
-# interactive (repl), process-owning (costume init), the daemon controls
+# interactive (repl), process-owning (costume init/launch), the daemon controls
 # themselves, and the full test suite (verify --ci). Everything else warms.
 is_cold_command() {
     case "${1:-}" in
@@ -466,7 +521,9 @@ is_cold_command() {
                              # trivially yes, staleness unanswerable) and must not
                              # depend on the warm path it may be diagnosing (sl-afsp)
     esac
-    [[ "${1:-}" == "costume" && "${2:-}" == "init" ]] && return 0
+    # costume init/launch open a Chrome a person keeps using after the command
+    # exits; a warm daemon would make it the daemon's child (sl-3j7c).
+    [[ "${1:-}" == "costume" && ( "${2:-}" == "init" || "${2:-}" == "launch" ) ]] && return 0
     if [[ "${1:-}" == "verify" ]]; then
         local a
         for a in "$@"; do [[ "$a" == "--ci" ]] && return 0; done
@@ -474,15 +531,52 @@ is_cold_command() {
     return 1
 }
 
+# Stale daemon (read_daemon code 3; sl-cqtk). Ask it to stop ONLY IF IDLE: one
+# client round-trip evaluates daemon/stop-if-idle! — a tryLock on the run lock,
+# never the blocking stop `sl daemon stop` sends (which used to land on an
+# in-flight run ~2 s after a rebuild in another terminal). The invocation's
+# argv rides behind the sentinel so a busy daemon rejects THIS call in its
+# ordinary shape (--edn honored). Client rc map:
+#   0  idle, the daemon is stopping (it deletes its own daemon.edn) -> make sure
+#      the pid is gone (signal escalation is safe: it said idle), respawn;
+#   2  busy -> the rejection already streamed; EXIT 2 HERE. Never `return 1`:
+#      a cold run beside the busy warm one is a second run against the same
+#      project, the thing the one-run lock exists to prevent;
+#   69 the daemon vanished between kill -0 and the round-trip -> dead: clean
+#      the breadcrumb, respawn;
+#   anything else (3 = the daemon threw) -> exit with it, never cold.
+# No staleness check ever stops a busy daemon.
+stop_stale_daemon() {
+    local java_cmd="$1" root="$2"; shift 2
+    local edn="$root/.shiftlefter/daemon.edn" rc
+    "$java_cmd" -cp "$JAR_FILE" shiftlefter.client.NreplClient "$D_PORT" "$USER_CWD" \
+        --sl-internal-stop-if-idle "$@"
+    rc=$?
+    case $rc in
+        0)
+            if ! wait_pid_gone "$D_PID" 20; then
+                kill "$D_PID" 2>/dev/null || true
+                if ! wait_pid_gone "$D_PID" 30; then
+                    kill -9 "$D_PID" 2>/dev/null || true
+                    wait_pid_gone "$D_PID" 20 || true
+                fi
+            fi
+            rm -f "$edn" ;;
+        69) rm -f "$edn" ;;
+        *)  exit "$rc" ;;
+    esac
+}
+
 # Ensure a usable warm daemon for $root, spawning/bouncing as needed. Sets D_PORT.
 # Returns 0 if a warm port is ready, 1 if the caller should fall back to cold.
+# Exits 2 itself when the daemon is stale AND busy (stop_stale_daemon).
 ensure_warm_port() {
     local java_cmd="$1" root="$2"; shift 2
     local edn="$root/.shiftlefter/daemon.edn"
     read_daemon "$edn"; local st=$?
     case $st in
         0) return 0 ;;                              # usable — D_PORT already set
-        3) do_daemon_stop "$java_cmd" >/dev/null 2>&1 ;;  # stale — stop then respawn
+        3) stop_stale_daemon "$java_cmd" "$root" "$@" ;;  # stale — stop if idle, then respawn
         2) rm -f "$edn" ;;                          # dead — clean the breadcrumb
     esac
     is_bare_help "$@" && return 1                   # never spawn just to print usage
@@ -500,7 +594,8 @@ ensure_warm_port() {
 maybe_route_warm() {
     local java_cmd="$1"; shift
     [[ "$SL_NO_DAEMON_FLAG" == 1 || -n "${SL_NO_DAEMON:-}" ]] && return 0
-    env | grep -q '^SHIFTLEFTER_' && return 0  # daemon env is frozen at spawn; don't lie
+    # (The old "any SHIFTLEFTER_* forces cold" rule lived here; the environment
+    # signature in read_daemon subsumes it — sl-cqtk.)
     is_cold_command "$@" && return 0
     # One root resolution, one truth: the global INSTANCE_ROOT (computed before
     # dispatch) is this same lookup; lib discovery and warm routing must agree.
@@ -533,6 +628,17 @@ do_daemon_status() {
     cat "$edn"
     echo
     if [[ "$live" == "alive" ]]; then
+        # Environment match (sl-cqtk): the recorded signature vs this shell's,
+        # pure bash — the compare stays wrapper-owned (doctor only reports presence).
+        local rec_esig
+        rec_esig="$(cat "$root/.shiftlefter/env-sig" 2>/dev/null || true)"
+        if [[ -z "$rec_esig" ]]; then
+            echo "environment: unrecorded (daemon predates env-sig; the next idle call respawns it)"
+        elif [[ "$rec_esig" == "$(env_sig)" ]]; then
+            echo "environment: matches this shell"
+        else
+            echo "environment: differs from this shell (the next idle call respawns the daemon with yours)"
+        fi
         port="$(edn_num "$edn" port)"
         java_cmd="$(find_java)"
         if [[ -n "$java_cmd" && -n "$port" && -n "$JAR_FILE" && -f "$JAR_FILE" ]]; then

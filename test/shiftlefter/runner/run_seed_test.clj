@@ -100,24 +100,45 @@
           (is (= 7 (:run/seed (first (summaries out)))))))
       (finally (fs/delete-tree dir)))))
 
-(deftest invalid-config-seed-inerts-with-warning
+(defn- run-with-config-seed
+  "A console run (stderr carries the error or the seed line) of the basic
+   feature with `seed` written as [:runner :seed] — its EDN text verbatim."
+  [seed-text]
   (let [dir (str (fs/create-temp-dir {:prefix "sl-run-seed-test-"}))]
     (try
-      (spit-file dir "shiftlefter.edn" (pr-str {:runner {:step-paths []
-                                                         :seed -8}}))
-      (let [{:keys [out err]} (run-captured
-                               {:paths basic :step-paths step-paths :edn true
-                                :config-path (str (fs/path dir "shiftlefter.edn"))})
-            sd (:run/seed (first (summaries out)))]
-        (is (pos-int? sd))
-        (is (not= -8 sd) "invalid config seed never becomes the run's seed")
-        ;; stderr warn is suppressed under --edn; verify it on a console run
-        (let [{:keys [err]} (run-captured
-                             {:paths basic :step-paths step-paths
-                              :config-path (str (fs/path dir "shiftlefter.edn"))})]
-          (is (str/includes? err "ignoring invalid [:runner :seed]")))
-        (is (string? err)))
+      (spit-file dir "shiftlefter.edn" (str "{:runner {:step-paths [] :seed " seed-text "}}"))
+      (run-captured {:paths basic :step-paths step-paths
+                     :config-path (str (fs/path dir "shiftlefter.edn"))})
       (finally (fs/delete-tree dir)))))
+
+(deftest an-invalid-config-seed-is-a-planning-error
+  ;; sl-ct0v (the Chair 11-24, superseding sl-08f7's warn-and-ignore): a
+  ;; fat-fingered seed while reproducing a run must never quietly run with
+  ;; another seed
+  (doseq [bad ["-8" "0" "1.5" "\"42\"" "9223372036854775808"]]
+    (testing bad
+      (let [{:keys [result err]} (run-with-config-seed bad)]
+        (is (= 2 (:exit-code result)) err)
+        (is (str/includes? err "Config error: [:runner :seed] must be a positive integer, got: ") err)
+        (is (not (str/includes? err "run seed:")) "no run, so no seed line"))))
+  (testing "the whole range the runner can print is accepted: 1 to Long/MAX_VALUE"
+    (doseq [ok ["1" (str Long/MAX_VALUE)]]
+      (let [{:keys [result err]} (run-with-config-seed ok)]
+        (is (= 0 (:exit-code result)) err)
+        (is (str/includes? err (str "run seed: " ok)))))))
+
+(deftest a-seed-the-runner-printed-is-accepted-back
+  ;; Tower 11-24: the rule is exactly the printed range — a run's own
+  ;; `run seed:` line, written into the config, reproduces that seed
+  (let [{:keys [err]} (run-captured {:paths basic :step-paths step-paths})
+        printed (second (re-find #"run seed: (\d+)" err))]
+    (is (some? printed) err)
+    (doseq [_ (range 20)
+            :let [{e :err} (run-captured {:paths basic :step-paths step-paths})
+                  p (second (re-find #"run seed: (\d+)" e))]]
+      (let [{:keys [result err]} (run-with-config-seed p)]
+        (is (= 0 (:exit-code result)) err)
+        (is (str/includes? err (str "run seed: " p)) "the same seed, back")))))
 
 (deftest dry-run-summary-carries-seed
   (testing "dry-run is an invocation too — :run/seed present"

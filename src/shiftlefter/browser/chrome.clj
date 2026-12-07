@@ -196,8 +196,8 @@
 
    Examples:
    ```clojure
-   ;; Chrome running with debug port 9222
-   (probe-cdp 9222)
+   ;; Chrome running with debug port 51234
+   (probe-cdp 51234)
    ;; => {:status :alive
    ;;     :version {:Browser \"Chrome/120.0.6099.129\"
    ;;               :Protocol-Version \"1.3\"
@@ -206,12 +206,12 @@
    ;;               :WebKit-Version \"...\"
    ;;               :webSocketDebuggerUrl \"ws://...\"}}
 
-   ;; Nothing on port 9222
-   (probe-cdp 9222)
+   ;; Nothing on port 51234
+   (probe-cdp 51234)
    ;; => {:status :dead}
 
    ;; With custom timeout
-   (probe-cdp 9222 {:timeout-ms 500})
+   (probe-cdp 51234 {:timeout-ms 500})
    ```"
   ([port]
    (probe-cdp port {}))
@@ -402,12 +402,16 @@
    the CDP endpoint to become ready.
 
    Required options:
-   - `:port` — debug port (e.g., 9222)
+   - `:port` — debug port (e.g., 51234)
    - `:user-data-dir` — path to Chrome profile directory
 
    Optional:
    - `:chrome-path` — explicit path to Chrome binary (default: auto-detect)
    - `:cdp-timeout-ms` — timeout waiting for CDP ready (default: 10000)
+   - `:extra-args` — INTERNAL (sl-3j7c): arguments appended after the
+     wardrobe's own four, e.g. `[\"--headless=new\"]` for the live tests'
+     headless costumes. Not reachable from config or the CLI; the user-facing
+     flag sets are sl-n4wb, which replaces this.
 
    Returns:
    - Success: `{:pid <long> :port <int> :process <Process>}`
@@ -415,15 +419,15 @@
 
    Examples:
    ```clojure
-   (launch! {:port 9222
+   (launch! {:port 51234
              :user-data-dir \"/tmp/test-profile\"})
-   ;; => {:pid 12345 :port 9222 :process #object[Process ...]}
+   ;; => {:pid 12345 :port 51234 :process #object[Process ...]}
 
    ;; CDP endpoint is now reachable
-   (probe-cdp 9222)
+   (probe-cdp 51234)
    ;; => {:status :alive ...}
    ```"
-  [{:keys [port user-data-dir chrome-path cdp-timeout-ms]
+  [{:keys [port user-data-dir chrome-path cdp-timeout-ms extra-args]
     :or {cdp-timeout-ms default-cdp-ready-timeout-ms}}]
   (let [;; Find Chrome binary
         binary (if chrome-path
@@ -437,10 +441,16 @@
       ;; Build args and launch
       (let [args (build-chrome-args {:port port
                                      :user-data-dir user-data-dir})
-            cmd (into [binary] args)]
+            cmd (into (into [binary] args) extra-args)]
         (try
           (let [builder (ProcessBuilder. ^java.util.List cmd)
                 _ (.redirectErrorStream builder true)
+                ;; sl-3j7c: Chrome's output goes nowhere rather than into a
+                ;; pipe nothing reads. A costume's Chrome outlives the
+                ;; command that launched it (init, launch); a pipe would
+                ;; tie it to that JVM (writes after the JVM exits) and, read
+                ;; by nobody, could fill and block Chrome.
+                _ (.redirectOutput builder java.lang.ProcessBuilder$Redirect/DISCARD)
                 process (.start builder)
                 pid (get-pid process)
                 ready-result (wait-for-cdp-ready port cdp-timeout-ms)]
@@ -456,6 +466,46 @@
             (chrome-launch-failed-error
              (str "Failed to start Chrome: " (ex-message e))
              {:cmd cmd})))))))
+
+;; -----------------------------------------------------------------------------
+;; Clean shutdown over CDP (sl-3j7c)
+;; -----------------------------------------------------------------------------
+
+(defn send-browser-close!
+  "Ask the Chrome serving `port` to shut itself down, through its own
+   DevTools websocket (CDP `Browser.close`) — the clean path, which lets
+   Chrome flush its cookies to disk. A kill does not: measured in the
+   sl-3j7c spike, a SIGTERM one second after a write lost the cookie.
+
+   Returns {:ok :sent} or {:error {:message ...}}. Does not wait for the
+   process to exit; the caller does, by pid."
+  [port]
+  (let [{:keys [status version]} (probe-cdp port)
+        ws-url (:webSocketDebuggerUrl version)]
+    (if-not (and (= :alive status) ws-url)
+      {:error {:message (str "no DevTools endpoint on port " port)}}
+      (try
+        (let [client (java.net.http.HttpClient/newHttpClient)
+              done (promise)
+              listener (reify java.net.http.WebSocket$Listener
+                         (onText [_ ws _data _last]
+                           (deliver done :answered)
+                           (.request ^java.net.http.WebSocket ws 1)
+                           nil)
+                         (onClose [_ _ws _code _reason]
+                           (deliver done :closed)
+                           nil)
+                         (onError [_ _ws _err]
+                           (deliver done :error)))
+              ws (.join (.buildAsync (.newWebSocketBuilder client)
+                                     (java.net.URI/create ws-url) listener))]
+          (.join (.sendText ^java.net.http.WebSocket ws "{\"id\":1,\"method\":\"Browser.close\"}" true))
+          ;; Chrome answers, or drops the socket as it exits; either is fine.
+          (deref done 2000 :no-answer)
+          (try (.abort ^java.net.http.WebSocket ws) (catch Exception _ nil))
+          {:ok :sent})
+        (catch Exception e
+          {:error {:message (str "Browser.close on port " port " failed: " (ex-message e))}})))))
 
 ;; -----------------------------------------------------------------------------
 ;; Process Management
@@ -534,7 +584,7 @@
 
    Examples:
    ```clojure
-   (port-listener-pids 9223)
+   (port-listener-pids 51235)
    ;; => [30906]
    ```"
   [port]
@@ -557,31 +607,36 @@
 ;; Port Allocation
 ;; -----------------------------------------------------------------------------
 
-(def ^:private default-start-port
-  "Default starting port for CDP debug port allocation."
-  9222)
-
-(def ^:private max-port-search-range
-  "Maximum number of ports to try before giving up."
-  100)
+(def ^:private max-port-tries
+  "How many OS-assigned ports to try before giving up."
+  10)
 
 (defn- no-port-available-error
   "Build a :persistent/no-port-available error."
-  [start-port end-port]
+  [tries]
   {:errors [{:type :persistent/no-port-available
-             :message (str "No available port found in range " start-port "-" end-port)
-             :data {:start-port start-port
-                    :end-port end-port}}]})
+             :message (str "No free debug port found: " tries " port(s) the OS"
+                           " assigned all answered as a Chrome debug endpoint")
+             :data {:tries tries}}]})
+
+(defn- os-free-port
+  "A port the OS says is free on 127.0.0.1 right now (bind port 0, read
+   it, close). Redefinable seam for tests."
+  []
+  (with-open [s (java.net.ServerSocket. 0 0 (java.net.InetAddress/getByName "127.0.0.1"))]
+    (.getLocalPort s)))
 
 (defn allocate-port
-  "Find an available debug port for Chrome.
+  "Find a debug port for a costume's Chrome (sl-mg0j).
 
-   Probes ports starting from `:start-port` (default 9222) until finding
-   one that doesn't respond to CDP probe (i.e., not in use by Chrome).
+   Asks the OS for a free port, and keeps it only if nothing answers a CDP
+   probe there; up to `:max-tries` ports (default 10). It never starts at
+   Chrome's well-known 9222: that is the port a developer's own Chrome
+   opened for debugging takes, and a costume must never collide with or be
+   mistaken for one. The port is recorded in the costume's meta for life.
 
    Options:
-   - `:start-port` — first port to try (default: 9222)
-   - `:max-range` — maximum ports to try (default: 100)
+   - `:max-tries` — OS-assigned ports to try (default: 10)
 
    Returns:
    - Success: port number (integer)
@@ -589,28 +644,16 @@
 
    Examples:
    ```clojure
-   ;; Nothing running on 9222
    (allocate-port)
-   ;; => 9222
-
-   ;; 9222 in use by another Chrome
-   (allocate-port)
-   ;; => 9223
-
-   ;; Custom start port
-   (allocate-port {:start-port 9300})
-   ;; => 9300
+   ;; => 51234
    ```"
   ([]
    (allocate-port {}))
-  ([{:keys [start-port max-range]
-     :or {start-port default-start-port
-          max-range max-port-search-range}}]
-   (let [end-port (+ start-port max-range)]
-     (loop [port start-port]
-       (if (>= port end-port)
-         (no-port-available-error start-port (dec end-port))
-         (let [result (probe-cdp port {:timeout-ms 100})]
-           (if (= :dead (:status result))
-             port
-             (recur (inc port)))))))))
+  ([{:keys [max-tries] :or {max-tries max-port-tries}}]
+   (loop [i 0]
+     (if (>= i max-tries)
+       (no-port-available-error max-tries)
+       (let [port (os-free-port)]
+         (if (= :dead (:status (probe-cdp port {:timeout-ms 100})))
+           port
+           (recur (inc i))))))))

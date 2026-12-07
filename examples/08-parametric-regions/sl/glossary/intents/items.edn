@@ -1,0 +1,11 @@
+;; Items — the list page. A LITERAL region: one path, no parameters, so
+;; `should be on Items` compares the path exactly as it always has.
+;;
+;; It mounts ItemLink self-rooted (no :selector, falls back to ItemLink's own
+;; :root), so Items.item[7].link is the seventh link — the affordance that
+;; leads to item 7's page.
+{:intent "Items"
+ :location {:web {:path "/playground/items"}}
+ :root {:web {:css "[data-testid='items']"}}
+ :elements {}
+ :collections {:item {:intent "ItemLink" :cardinality :many}}}

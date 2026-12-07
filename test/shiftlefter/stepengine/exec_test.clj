@@ -8,6 +8,7 @@
             [shiftlefter.sms.adapter-hooks :as sms-hooks]
             [shiftlefter.step :as step]
             [shiftlefter.stepengine.exec.cleanup :as exec-cleanup]
+            [shiftlefter.stepengine.exec.step-loop :as step-loop]
             [shiftlefter.test-helpers.adapter-registry :as mock]))
 
 ;; -----------------------------------------------------------------------------
@@ -435,6 +436,40 @@
       (is (= :pending (:status result)))
       ;; The wrapper rollup sees [:pending :skipped], which is :pending
       (is (= :pending (-> result :steps first :status))))))
+
+;; sl-xi1qu: a call line reads passed only when every child ran and passed.
+
+(deftest test-wrapper-after-a-failed-step-is-skipped
+  (testing "a macro call after a failed step never ran: its line is skipped, not passed"
+    (let [ran (atom false)
+          plan (make-plan [(make-bound-step (fn [] (throw (Exception. "fail"))) 0 [])
+                           (make-bound-wrapper "snack" 1)
+                           (make-bound-expanded "snack" 0 "child" (fn [] (reset! ran true) nil) 0)])
+          result (exec/execute-scenario plan {})]
+      (is (not @ran))
+      (is (= :failed (:status result)) "the scenario's verdict is unchanged")
+      (is (= [:failed :skipped :skipped] (mapv :status (:steps result)))))))
+
+(deftest test-wrapper-rule
+  (let [rule #'step-loop/wrapper-status]
+    (testing "every declared child ran and passed"
+      (is (= :passed (rule 2 [:passed :passed]))))
+    (testing "failed, then pending, win as before"
+      (is (= :failed (rule 2 [:passed :failed])))
+      (is (= :failed (rule 2 [:pending :failed])))
+      (is (= :pending (rule 2 [:pending :skipped]))))
+    (testing "children that did not all run"
+      (is (= :skipped (rule 2 [:skipped :skipped])))
+      (is (= :skipped (rule 2 [:passed :skipped]))))
+    (testing "child results missing: none at all, or fewer than the macro declares"
+      (is (= :skipped (rule 2 [])))
+      (is (= :skipped (rule 2 [:passed]))))))
+
+(deftest test-wrapper-without-its-child-results-is-skipped
+  (testing "a call line at the end of the results, its children absent, is not passed"
+    (let [roll #'step-loop/rollup-wrapper-statuses
+          call {:step (make-wrapper-step "snack" 2) :status :passed}]
+      (is (= [:skipped] (mapv :status (roll [call])))))))
 
 (deftest test-multiple-wrappers-independent
   (testing "Multiple wrappers roll up independently"
@@ -1883,6 +1918,27 @@
   "Stand-in for a CostumeBrowser impl returned by connect-costume!."
   {:type :costume-browser :session "costume-session" :costume :finance})
 
+(deftest test-wears-attaches-through-the-interfaces-adapter
+  ;; sl-3j7c (answers sl-bbqb): provisioning hands the costume connect the
+  ;; INTERFACE's adapter, its :config and the run's registry — before, the
+  ;; attach was WebDriver's whatever the interface declared.
+  (let [seen (atom nil)
+        registry (mock/registry {:web {:impl {:browser-type :spawned} :events (atom [])}})
+        interfaces {:web {:type :web :adapter :playwright :config {:members :found}}}
+        bound-step (make-bound-step-with-svo
+                    (fn [ctx] ctx) 1 []
+                    {:subject :alice :verb :navigate :interface :web :wears :finance})]
+    (with-redefs [costume/connect-costume! (fn [name opts]
+                                             (reset! seen [name opts])
+                                             {:status :connected :costume name
+                                              :port 9300 :pid 1 :browser fake-costume-browser})]
+      (exec/execute-scenario (make-plan [bound-step]) {} {:interfaces interfaces
+                                                          :adapter-registry registry})
+      (is (= :finance (first @seen)))
+      (is (= {:adapter :playwright :config {:members :found}}
+             (select-keys (second @seen) [:adapter :config])))
+      (is (some? (:registry (second @seen))) "the run's registry rides along"))))
+
 (deftest test-wears-attaches-to-costume-not-fresh-spawn
   (testing "Subject :wears a costume → provisioned via connect-costume!, not the adapter factory"
     (let [connect-called (atom nil)
@@ -1896,7 +1952,7 @@
                        1 []
                        {:subject :alice :verb :navigate :interface :web :wears :finance})
           plan (make-plan [bound-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                (reset! connect-called name)
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1 :browser fake-costume-browser})]
@@ -1921,7 +1977,7 @@
                        1 []
                        {:subject :alice :verb :navigate :interface :web :wears :finance})
           plan (make-plan [bound-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1 :browser fake-costume-browser})]
         (let [result (exec/execute-suite [plan] {:interfaces interfaces
@@ -1950,7 +2006,7 @@
                        1 []
                        {:subject :alice :verb :navigate :interface :web :wears :finance})
           plan (make-plan [bound-step])]
-      (with-redefs [costume/connect-costume! (fn [_name]
+      (with-redefs [costume/connect-costume! (fn [_name & _]
                                                {:error {:type :costume/not-found
                                                         :message "no such costume"}})]
         (let [result (exec/execute-scenario plan {} {:interfaces interfaces
@@ -1978,7 +2034,7 @@
                      (fn [ctx] ctx) 1 []
                      {:subject :bob :verb :navigate :interface :web :wears :finance})
           plan (make-plan [alice-step bob-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                (swap! connect-calls inc)
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1 :browser fake-costume-browser})]
@@ -2007,7 +2063,7 @@
                      (fn [ctx] (swap! steps-ran inc) ctx) 1 []
                      {:subject :bob :verb :navigate :interface :web :wears :finance})
           plan (make-plan [alice-step bob-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                (swap! connect-calls inc)
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1 :browser fake-costume-browser})]
@@ -2022,6 +2078,78 @@
           ;; position). The sl-xbm pre-pass rejects before ANY attach.
           (is (= 0 @connect-calls) "Rejected before any wearer attaches"))))))
 
+;; -----------------------------------------------------------------------------
+;; One user per endpoint (sl-xh38)
+;;
+;; An interface whose :config has :cdp-endpoint attaches to ONE running app.
+;; A second subject on it would be a second connection to the same app
+;; window, so it is refused, on the lazy path and the eager one.
+;; -----------------------------------------------------------------------------
+
+(defn- attached-world
+  "A mock registry whose :web factory counts its calls, and an :app
+   interface with `config`."
+  [creates config]
+  {:registry (mock/registry {:web {:factory (fn [_config]
+                                              (swap! creates inc)
+                                              {:ok {:browser-type :attached}})}})
+   :interfaces (mock/interfaces {:app {:adapter :web :type :web :config config}})})
+
+(deftest test-second-user-on-a-cdp-endpoint-interface-fails-cleanly
+  (doseq [provisioning [nil :eager]]
+    (testing (str "provisioning " (pr-str provisioning))
+      (let [creates (atom 0)
+            steps-ran (atom [])
+            {:keys [registry interfaces]}
+            (attached-world creates {:cdp-endpoint "http://127.0.0.1:9333"})
+            step-for (fn [subject]
+                       (make-bound-step-with-svo
+                        (fn [ctx] (swap! steps-ran conj subject) ctx) 1 []
+                        {:subject subject :verb :click :interface :app}))
+            plan (make-plan [(step-for :alice) (step-for :alice) (step-for :bob)])
+            result (exec/execute-scenario plan {} (cond-> {:interfaces interfaces
+                                                           :adapter-registry registry}
+                                                    provisioning (assoc :provisioning provisioning)))
+            err (->> result :steps (keep :error) first)]
+        (is (= :error (:status result)))
+        (is (= :svo/provisioning-failed (:type err)))
+        (is (= :cdp/already-attached (:reason err)))
+        (is (= :app (:interface err)))
+        (is (re-find #"subject :bob uses interface :app" (:message err)))
+        (is (re-find #"http://127\.0\.0\.1:9333" (:message err)) "it names the endpoint")
+        (is (re-find #"already used by :alice" (:message err)))
+        (is (re-find #"one user per endpoint" (:message err)))
+        (is (= 1 @creates) "one connection: bob never attaches")
+        (is (= (if provisioning [] [:alice :alice]) @steps-ran)
+            "lazy: alice's two steps ran on her one connection; eager: nothing ran")))))
+
+(deftest test-shared-impl-does-not-hand-a-second-user-the-first-ones-connection
+  (let [creates (atom 0)
+        {:keys [registry]} (attached-world creates nil)
+        interfaces (mock/interfaces {:app {:adapter :web :type :web :shared-impl? true
+                                           :config {:cdp-endpoint "http://127.0.0.1:9333"}}})
+        step-for (fn [subject]
+                   (make-bound-step-with-svo
+                    (fn [ctx] ctx) 1 []
+                    {:subject subject :verb :click :interface :app}))
+        result (exec/execute-scenario (make-plan [(step-for :alice) (step-for :bob)]) {}
+                                      {:interfaces interfaces :adapter-registry registry})]
+    (is (= :cdp/already-attached (->> result :steps (keep :error) first :reason)))
+    (is (= 1 @creates))))
+
+(deftest test-two-users-on-a-launching-interface-are-not-refused
+  (testing "no :cdp-endpoint: each subject gets its own browser, as before"
+    (let [creates (atom 0)
+          {:keys [registry interfaces]} (attached-world creates {:headless true})
+          step-for (fn [subject]
+                     (make-bound-step-with-svo
+                      (fn [ctx] ctx) 1 []
+                      {:subject subject :verb :click :interface :app}))
+          result (exec/execute-scenario (make-plan [(step-for :alice) (step-for :bob)]) {}
+                                        {:interfaces interfaces :adapter-registry registry})]
+      (is (= :passed (:status result)))
+      (is (= 2 @creates)))))
+
 (deftest test-distinct-costumes-two-subjects-both-attach
   (testing "Two subjects wearing DIFFERENT costumes both provision (no false positive)"
     (let [connected (atom #{})
@@ -2034,7 +2162,7 @@
                      (fn [ctx] ctx) 1 []
                      {:subject :bob :verb :navigate :interface :web :wears :personal})
           plan (make-plan [alice-step bob-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                (swap! connected conj name)
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1
@@ -2061,7 +2189,7 @@
                      (fn [ctx] (swap! steps-ran inc) ctx) 1 []
                      {:subject :bob :verb :navigate :interface :mobile :wears :finance})
           plan (make-plan [alice-step bob-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                (swap! connect-calls inc)
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1 :browser fake-costume-browser})]
@@ -2089,7 +2217,7 @@
                         (fn [ctx] ctx) 1 []
                         {:subject :alice :verb :navigate :interface :mobile :wears :finance})
           plan (make-plan [web-step mobile-step])]
-      (with-redefs [costume/connect-costume! (fn [name]
+      (with-redefs [costume/connect-costume! (fn [name & _]
                                                (swap! connect-calls inc)
                                                {:status :connected :costume name
                                                 :port 9300 :pid 1 :browser fake-costume-browser})]
@@ -2157,6 +2285,25 @@
         (is (= :svo/provisioning-failed (:type err)))
         (is (= :adapter/impl-protocol-mismatch (:reason err)))
         (is (= [:shiftlefter.browser.protocol/IBrowser] (:missing-protocols err)))))))
+
+(deftest an-impl-key-mismatch-cleans-up-what-the-factory-made
+  ;; sl-bznf (b), Warden B07: the mismatch discarded the factory's result
+  ;; (a live browser) with no clean-up call.
+  (let [cleaned    (atom [])
+        made       {:browser (reify bp/IBrowser) :driver :live-driver}
+        registry   (mock/registry
+                    {:webwrap {:impl-key :missing
+                               :impl     made
+                               :cleanup  (fn [handle] (swap! cleaned conj handle) {:ok :closed})
+                               :provides [:shiftlefter.browser.protocol/IBrowser]}})
+        interfaces (mock/interfaces {:web {:adapter :webwrap}})
+        bound-step (make-bound-step-with-svo
+                    (fn [ctx] ctx) 1 []
+                    {:subject :alice :verb :navigate :interface :web})
+        result     (exec/execute-scenario (make-plan [bound-step]) {}
+                                          {:interfaces interfaces :adapter-registry registry})]
+    (is (= :adapter/impl-protocol-mismatch (-> result :steps first :error :reason)))
+    (is (= [made] @cleaned) "the whole factory result is cleaned up, once")))
 
 (deftest test-cleanup-receives-handle-not-impl
   (testing "full cycle: provision unwraps, cleanup receives the wrapper (carrying the driver)"

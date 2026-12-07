@@ -1,0 +1,13 @@
+;; :invite is rendered for user and admin and DISABLED for user (ruling S16):
+;; the `:denied/disabled` row in expectations.edn. :archive is rendered for
+;; both with aria-disabled="true" and no native disabled state — the control
+;; the two browser backends read differently (sl-d5c4); not declared in
+;; expectations.edn, a live test declares it to pin today's divergence.
+{:intent "Members"
+ :location {:web {:path "/access/members"}}
+ :landmark :welcome
+ :elements {:welcome    {:bindings {:web {:css "#members-welcome"}}}
+            :audit      {:bindings {:web {:css "#members-audit"}}}
+            :invite     {:bindings {:web {:css "#members-invite"}}}
+            :archive    {:bindings {:web {:css "#members-archive"}}}
+            :startDraft {:bindings {:web {:css "#members-start-draft"}}}}}

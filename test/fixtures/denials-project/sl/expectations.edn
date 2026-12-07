@@ -1,0 +1,24 @@
+;; sl-lqhv fixture expectations, re-based on the declared allowed set
+;; (sl-xl0c): the fail-closed default, one graded per-subject default, the
+;; page-keyed :allowed (a set, a set, :any) — and, since sl-ilq3 (S18), a
+;; CONTROL line (Nav.admin-link, shown to the logged-in types) with the
+;; :element default refusing it to everyone else, plus one hand-written
+;; element row for a control :allowed does not list (never corroborated).
+;; Reports has a door but no :allowed line — UNMEASURED on purpose.
+{:expectations/version 1
+ :default  {:expect :denied/redirect :element :denied/absent}
+ :defaults {:member {:expect :denied/forbidden}}
+ :denial-classes
+ {:denied/redirect  {:desc "bounced to Login"
+                     :signatures {:web {:url-not :region :region-visible "Login"}}}
+  :denied/forbidden {:desc "the forbidden page"
+                     :signatures {:web {:region-visible "Forbidden"}}}
+  :denied/absent    {:desc "affordance not rendered"
+                     :signatures {:web {:element-absent true}}}}
+ :allowed
+ {"Admin"          #{:admin}
+  "Dashboard"      #{:admin :member}
+  "Login"          :any
+  "Nav.admin-link" #{:admin :member}}
+ :cells
+ [{:element "Nav.dashboard-link" :subject :guest :expect :denied/absent}]}

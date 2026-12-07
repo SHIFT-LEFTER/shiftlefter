@@ -1,0 +1,6 @@
+;; Shelf — the same Tile under two wrappers with identical inner markup; each
+;; collection supplies its own :selector (the example-06 ProductCard case).
+{:intent "Shelf"
+ :elements {}
+ :collections {:top    {:intent "Tile" :selector {:web {:css ".top-shelf .t-item"}}    :cardinality :many}
+               :bottom {:intent "Tile" :selector {:web {:css ".bottom-shelf .b-item"}} :cardinality :many}}}

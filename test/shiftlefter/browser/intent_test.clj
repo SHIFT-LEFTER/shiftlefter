@@ -287,10 +287,10 @@
 ;; `quoted` → Tweet's root "TWEET"; FBT's `item` carries :selector "FBTSEL".
 (def ^:private boundaried-intents
   (assoc nested-intents
-         :boundaries {"Bookmarks"   {:web "TWEET"}
-                      "Tweet"       {:web "TWEET"}
-                      "FBT"         {:web "FBTSEL"}
-                      "ProductCard" {:web ""}}))
+         :boundaries {"Bookmarks"   {:web [{:q {:css "TWEET"}}]}
+                      "Tweet"       {:web [{:q {:css "TWEET"}}]}
+                      "FBT"         {:web [{:q {:css "FBTSEL"}}]}
+                      "ProductCard" {:web []}}))
 
 (defn- recording-browser
   "IBrowser stub that records every call as {:op :scope :css :boundary} into
@@ -327,8 +327,8 @@
           pruned (filterv #(= :query-all-pruned (:op %)) @calls)]
       (is (= {:el :author} result))
       ;; tweet (within Bookmarks), quoted (within Tweet), author (within Tweet):
-      (is (= ["TWEET" "TWEET" "TWEET"] (mapv :boundary pruned))
-          "boundary is the resolved-within component's collection union")
+      (is (= (repeat 3 [{:q {:css "TWEET"}}]) (mapv :boundary pruned))
+          "boundary is the resolved-within component's collection set")
       (is (= [:quoted] (->> @calls (filter #(= "AUTHOR" (:css %))) (map :scope)
                             (map :el)))
           "author is sought inside the quoted instance (tweet[2].quoted)"))))
@@ -360,23 +360,282 @@
       (is (= {:el :p0} result))
       ;; FBT.item uses FBT's boundary ("FBTSEL"); price is an element of
       ;; ProductCard, which declares no collections → blank boundary.
-      (is (= "FBTSEL" (:boundary (first (filter #(= "FBTSEL" (:css %)) @calls)))))
-      (is (= "" (:boundary price-call))
+      (is (= [{:q {:css "FBTSEL"}}] (:boundary (first (filter #(= "FBTSEL" (:css %)) @calls)))))
+      (is (= [] (:boundary price-call))
           "ProductCard has no collections → nothing to prune"))))
 
-(deftest element-binding-must-be-css-under-active-boundary
-  (testing "when the component declares collections, a non-CSS (XPath) element
-            binding is a loud error, not a silent mis-prune"
+(deftest xpath-element-binding-resolves-under-an-active-boundary
+  (testing "sl-8c3l: when the component declares collections, an XPath element
+            binding goes through the pruned query like any other — the adapter
+            receives the XPath locator and the boundary set; no locator rule"
     (let [xpath-intents
-          {:lookup {["Tweet" "author"] {:bindings {:web {:xpath "//author"}}}}
+          {:lookup {["Tweet" "author"] {:bindings {:web {:xpath ".//author"}}}}
            :regions {"Tweet" {:root {:web {:css "TWEET"}}
                               :collections {:quoted {:intent "Tweet"}}
                               :elements #{"author"}}}
-           :boundaries {"Tweet" {:web "TWEET"}}}
-          route (fn [scope css]
-                  (cond
-                    (and (= scope :document) (= css "TWEET")) [{:el :t0}]
-                    :else []))
-          result (bi/resolve-target (routed-browser route) xpath-intents
-                                    "Tweet.author" :web)]
-      (is (= :intent/element-binding-not-css (-> result :errors first :type))))))
+           :boundaries {"Tweet" {:web [{:q {:css "TWEET"}}]}}}
+          calls (atom [])
+          browser #_{:clj-kondo/ignore [:missing-protocol-method]}
+          (reify bp/IBrowser
+                    (query-all [_ scope locator]
+                      (swap! calls conj {:op :query-all :scope scope :locator locator})
+                      (if (= {:css "TWEET"} (:q locator)) [{:el :t0}] []))
+                    (query-all-pruned [_ scope locator boundaries]
+                      (swap! calls conj {:op :query-all-pruned :scope scope
+                                         :locator locator :boundary boundaries})
+                      (if (= {:xpath ".//author"} (:q locator)) [{:el :author}] [])))
+          result (bi/resolve-target browser xpath-intents "Tweet.author" :web)]
+      (is (= {:el :author} result))
+      (is (= [{:op :query-all-pruned :scope {:el :t0}
+               :locator {:q {:xpath ".//author"}} :boundary [{:q {:css "TWEET"}}]}]
+             (filterv #(= :query-all-pruned (:op %)) @calls))
+          "the XPath candidate and the boundary set reach the adapter in one pruned call"))))
+
+(deftest xpath-boundary-is-threaded-like-any-other
+  (testing "sl-8c3l: a collection declared with an XPath selector is a boundary
+            member like a CSS one — mixed kinds in one set"
+    (let [mixed-intents
+          {:lookup {["Thread" "author"] {:bindings {:web {:css ".author"}}}}
+           :regions {"Thread" {:collections {:posts {:intent "Post" :selector {:web {:xpath ".//article"}}}
+                                             :ads {:intent "Ad" :selector {:web {:css ".ad"}}}}
+                               :elements #{"author"}}}
+           :boundaries {"Thread" {:web [{:q {:xpath ".//article"}} {:q {:css ".ad"}}]}}}
+          calls (atom [])
+          browser #_{:clj-kondo/ignore [:missing-protocol-method]}
+          (reify bp/IBrowser
+                    (query-all-pruned [_ _scope _locator boundaries]
+                      (swap! calls conj boundaries)
+                      [{:el :a}]))
+          result (bi/resolve-target browser mixed-intents "Thread.author" :web)]
+      (is (= {:el :a} result))
+      (is (= [[{:q {:xpath ".//article"}} {:q {:css ".ad"}}]] @calls)))))
+
+(deftest a-selector-the-browser-cannot-parse-is-a-locator-diagnostic-with-def-site
+  (testing "sl-8c3l pin 3: the adapter's :browser/locator-invalid (the same
+            shape on both backends) comes back as :intent/locator-invalid
+            naming the ref, the part and its def-site"
+    (let [intents
+          {:lookup {["Thread" "author"] {:bindings {:web {:xpath "//span[@class="}}}}
+           :regions {"Thread" {:collections {:posts {:intent "Post" :selector {:web {:css ".post"}}}}
+                               :elements #{"author"}}}
+           :boundaries {"Thread" {:web [{:q {:css ".post"}}]}}
+           :def-sites {"Thread" {:file "sl/glossary/intents/thread.edn" :line 1
+                                 :elements {"author" 7}}}}
+          browser #_{:clj-kondo/ignore [:missing-protocol-method]}
+          (reify bp/IBrowser
+                    (query-all-pruned [_ _scope _locator _boundaries]
+                      (throw (ex-info "invalid xpath" {:type :browser/locator-invalid
+                                                       :kind :xpath :value "//span[@class="
+                                                       :message "SyntaxError: The string '//span[@class=' is not a valid XPath expression."
+                                                       :location "stub"}))))
+          result (bi/resolve-target browser intents "Thread.author" :web)
+          err (-> result :errors first)]
+      (is (= :intent/locator-invalid (:type err)))
+      (is (= {:file "sl/glossary/intents/thread.edn" :line 7} (-> err :data :def-site)))
+      (is (= "author" (-> err :data :element)))
+      (is (re-find #"thread\.edn:7" (:message err)))
+      (is (re-find #"not a valid XPath" (:message err))))))
+
+(deftest a-kind-the-pruning-script-cannot-take-is-a-diagnostic-with-def-site
+  (testing "sl-nldc: the adapter's :browser/locator-unsupported (an intents map
+            the loader never checked) comes back naming the ref, the element
+            and its def-site, not as a bare adapter error"
+    (let [intents
+          {:lookup {["Thread" "more"] {:bindings {:web "text=Load more"}}}
+           :regions {"Thread" {:collections {:posts {:intent "Post" :selector {:web {:css ".post"}}}}
+                               :elements #{"more"}}}
+           :boundaries {"Thread" {:web [{:q {:css ".post"}}]}}
+           :def-sites {"Thread" {:file "sl/glossary/intents/thread.edn" :line 1
+                                 :elements {"more" 9}}}}
+          browser #_{:clj-kondo/ignore [:missing-protocol-method]}
+          (reify bp/IBrowser
+            (query-all-pruned [_ _scope locator _boundaries]
+              (throw (ex-info "pruning cannot use this locator"
+                              {:type :browser/locator-unsupported :locator locator}))))
+          result (bi/resolve-target browser intents "Thread.more" :web)
+          err (-> result :errors first)]
+      (is (= :intent/element-locator-unsupported (:type err)) (pr-str result))
+      (is (= {:file "sl/glossary/intents/thread.edn" :line 9} (-> err :data :def-site)))
+      (is (re-find #"Thread\.more" (:message err)))
+      (is (re-find #"thread\.edn:9" (:message err))))))
+
+(deftest a-shape-only-element-is-a-named-error-at-the-step
+  (testing "sl-b6dg: resolving an element whose :web binding is empty (a
+            :shape for capture steps only) names the ref and its def-site
+            instead of the locator layer's bare 'no valid selector key'"
+    (let [intents {:lookup {["Url" "token"] {:bindings {:web {}} :shape {:source "t=(\\w+)"}}}
+                   :regions {"Url" {:elements #{"token"}}}
+                   :boundaries {}
+                   :def-sites {"Url" {:file "sl/glossary/intents/url.edn" :line 1 :elements {"token" 3}}}}
+          browser #_{:clj-kondo/ignore [:missing-protocol-method]} (reify bp/IBrowser)
+          err (-> (bi/resolve-target browser intents "Url.token" :web) :errors first)]
+      (is (= :intent/shape-only-element (:type err)))
+      (is (re-find #"Url\.token has no web locator" (:message err)))
+      (is (re-find #"url\.edn:3" (:message err))))))
+
+;; -----------------------------------------------------------------------------
+;; Two collection levels — the promised depth (sl-w4eq)
+;; -----------------------------------------------------------------------------
+;;
+;; Thread (rooted) -> post[] (self-rooted Post) -> comment[] (parent-anchored
+;; Comment, located by the post's :selector) -> author / body. An indexed
+;; instance that is itself a collection root, then an index and an element
+;; inside it: the depth sl-w4eq pins. The live half is the locator playground's
+;; self-check on both backends; here the resolver's walk is asserted without a
+;; browser. Deeper than two is incidental and deliberately NOT asserted.
+
+(def ^:private thread-intents
+  {:lookup {["Post" "author"]    {:bindings {:web {:css "PAUTHOR"}}}
+            ["Comment" "author"] {:bindings {:web {:css "CAUTHOR"}}}
+            ["Comment" "body"]   {:bindings {:web {:css "CBODY"}}}}
+   :regions
+   {"Thread"  {:root {:web {:css "THREAD"}}
+               :collections {:post {:intent "Post" :cardinality :many}}
+               :elements #{}}
+    "Post"    {:root {:web {:css "POST"}}
+               :collections {:comment {:intent "Comment"
+                                       :selector {:web {:css "COMMENT"}}
+                                       :cardinality :many}}
+               :elements #{"author"}}
+    "Comment" {:collections {} :elements #{"author" "body"}}}})
+
+(def ^:private thread-route
+  "THREAD -> post [p0 p1]; p0's comments [c00 c01 c02], p1's [c10]."
+  (fn [scope css]
+    (cond
+      (and (= scope :document) (= css "THREAD")) [{:el :thread}]
+      (and (= scope {:el :thread}) (= css "POST")) [{:el :p0} {:el :p1}]
+      (and (= scope {:el :p0}) (= css "COMMENT")) [{:el :c00} {:el :c01} {:el :c02}]
+      (and (= scope {:el :p1}) (= css "COMMENT")) [{:el :c10}]
+      (and (= scope {:el :c00}) (= css "CAUTHOR")) [{:el :a00}]
+      (and (= scope {:el :c01}) (= css "CAUTHOR")) [{:el :a01}]
+      (and (= scope {:el :c02}) (= css "CAUTHOR")) [{:el :a02}]
+      (and (= scope {:el :c10}) (= css "CAUTHOR")) [{:el :a10}]
+      (and (= scope {:el :c02}) (= css "CBODY")) [{:el :b02}]
+      :else [])))
+
+(defn- thread-resolve [ref]
+  (bi/resolve-target (routed-browser thread-route) thread-intents ref :web))
+
+(deftest two-level-index-under-index
+  (testing "Thread.post[1].comment[-1].author — a negative index at the INNER hop, scoped to the chosen post"
+    (is (= {:el :a02} (thread-resolve "Thread.post[1].comment[-1].author"))))
+  (testing "Thread.post[-1].comment[1].author — a negative index at the OUTER hop"
+    (is (= {:el :a10} (thread-resolve "Thread.post[-1].comment[1].author"))))
+  (testing "Thread.post[1].comment[3].body — a different post-index element under the inner index"
+    (is (= {:el :b02} (thread-resolve "Thread.post[1].comment[3].body")))))
+
+(deftest two-level-wildcard-under-index
+  (testing "Thread.post[1].comment[*].author fans out over the chosen post's comments only"
+    (is (= [{:el :a00} {:el :a01} {:el :a02}]
+           (thread-resolve "Thread.post[1].comment[*].author"))))
+  (testing "Thread.post[2].comment[*] (terminal) is the second post's instance sequence"
+    (is (= [{:el :c10}] (thread-resolve "Thread.post[2].comment[*]")))))
+
+(deftest two-level-inner-out-of-range-is-loud
+  (testing "an out-of-range index at the inner hop reports the INNER count, never the outer"
+    (let [e (-> (thread-resolve "Thread.post[2].comment[2].author") :errors first)]
+      (is (= :intent/index-out-of-range (:type e)))
+      (is (= 1 (:count (:data e))))
+      (is (= 2 (:index (:data e)))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-jmks (Tower's condition 3): the count frames and the all? path still
+;; take EVERY match — strictness is the single-element steps' alone
+;; -----------------------------------------------------------------------------
+
+(deftest the-all-path-still-counts-every-match
+  (testing "a bare flat reference read for a count stays the pure query — the
+            adapter's element-count counts every match of it (strict_lookup_test)"
+    (let [calls (atom [])
+          result (bi/resolve-target (stub-browser matches calls) intents "Region.tweet" :web {:terminal-all? true})]
+      (is (= {:q {:css ".tweet"}} result))
+      (is (empty? @calls))))
+  (testing "an indexed [*] reference is every match, no ambiguity error"
+    (let [calls (atom [])
+          result (bi/resolve-target (stub-browser matches calls) intents "Region.tweet[*]" :web)]
+      (is (= matches result))
+      (is (= 1 (count @calls)))))
+  (testing "and the flat single-element path is still pure — the check is the adapters'"
+    (let [calls (atom [])
+          result (bi/resolve-target (stub-browser matches calls) intents "Region.tweet" :web)]
+      (is (= {:q {:css ".tweet"}} result))
+      (is (empty? @calls)))))
+
+;; -----------------------------------------------------------------------------
+;; sl-3hdd / sl-ww3a: a `[*]` address is a SET — every match of the rest of the
+;; address in every instance, flattened in page order
+;; -----------------------------------------------------------------------------
+;;
+;; Thread.post[*] over UNEVEN instances. Badges: p0 1, p1 0, p2 2. Comments:
+;; p0 [c00], p1 none, p2 [c20 c21], one author each. Every post has one author.
+
+(def ^:private uneven-intents
+  {:lookup {["Post" "badge"]     {:bindings {:web {:css "BADGE"}}}
+            ["Post" "author"]    {:bindings {:web {:css "PAUTHOR"}}}
+            ["Comment" "author"] {:bindings {:web {:css "CAUTHOR"}}}
+            ["Comment" "body"]   {:bindings {:web {:css "CBODY"}}}}
+   :regions
+   {"Thread"  {:root {:web {:css "THREAD"}}
+               :collections {:post {:intent "Post" :cardinality :many}}
+               :elements #{}}
+    "Post"    {:root {:web {:css "POST"}}
+               :collections {:comment {:intent "Comment"
+                                       :selector {:web {:css "COMMENT"}}
+                                       :cardinality :many}}
+               :elements #{"badge" "author"}}
+    "Comment" {:collections {} :elements #{"author" "body"}}}})
+
+(def ^:private uneven-route
+  (fn [scope css]
+    (cond
+      (and (= scope :document) (= css "THREAD")) [{:el :thread}]
+      (and (= scope {:el :thread}) (= css "POST")) [{:el :p0} {:el :p1} {:el :p2}]
+      (and (= scope {:el :p0}) (= css "BADGE")) [{:el :b00}]
+      (and (= scope {:el :p2}) (= css "BADGE")) [{:el :b20} {:el :b21}]
+      (and (= scope {:el :p0}) (= css "PAUTHOR")) [{:el :pa0}]
+      (and (= scope {:el :p1}) (= css "PAUTHOR")) [{:el :pa1}]
+      (and (= scope {:el :p2}) (= css "PAUTHOR")) [{:el :pa2}]
+      (and (= scope {:el :p0}) (= css "COMMENT")) [{:el :c00}]
+      (and (= scope {:el :p2}) (= css "COMMENT")) [{:el :c20} {:el :c21}]
+      (and (= scope {:el :c00}) (= css "CAUTHOR")) [{:el :ca00}]
+      (and (= scope {:el :c20}) (= css "CAUTHOR")) [{:el :ca20}]
+      (and (= scope {:el :c21}) (= css "CAUTHOR")) [{:el :ca21}]
+      :else [])))
+
+(defn- uneven-resolve
+  ([ref] (uneven-resolve ref {}))
+  ([ref opts]
+   (bi/resolve-target (routed-browser uneven-route) uneven-intents ref :web opts)))
+
+(deftest a-star-address-is-the-flat-set-of-every-match
+  (testing "Thread.post[*].badge over 1/0/2 badges is the three badges, not three instances"
+    (is (= [{:el :b00} {:el :b20} {:el :b21}] (uneven-resolve "Thread.post[*].badge")))
+    (is (= [{:el :b00} {:el :b20} {:el :b21}]
+           (uneven-resolve "Thread.post[*].badge" {:terminal-all? true}))
+        "the count frames read the same set — never a vector of vectors"))
+  (testing "an element every instance holds once is one per instance, as before"
+    (is (= [{:el :pa0} {:el :pa1} {:el :pa2}] (uneven-resolve "Thread.post[*].author"))))
+  (testing "an indexed hop after [*]: an instance without it contributes nothing"
+    (is (= [{:el :c21}] (uneven-resolve "Thread.post[*].comment[2]")))
+    (is (= [{:el :ca21}] (uneven-resolve "Thread.post[*].comment[2].author")))
+    (is (= [{:el :ca00} {:el :ca20}] (uneven-resolve "Thread.post[*].comment[1].author"))))
+  (testing "an element no instance holds is the empty set, not an absence error"
+    (is (= [] (uneven-resolve "Thread.post[*].comment[3]"))))
+  (testing "a terminal bare collection after [*] is every instance's members"
+    (is (= [{:el :c00} {:el :c20} {:el :c21}]
+           (uneven-resolve "Thread.post[*].comment" {:terminal-all? true})))))
+
+(deftest a-reference-error-in-any-instance-is-the-whole-address
+  (testing "an un-indexed hop over two comments is ambiguous — loud, never dropped,
+            though another instance resolves and a third is empty"
+    (let [e (-> (uneven-resolve "Thread.post[*].comment.author") :errors first)]
+      (is (= :intent/ambiguous-collection (:type e))))))
+
+(deftest a-star-over-no-instances-is-empty
+  (let [route (fn [scope css]
+                (cond
+                  (and (= scope :document) (= css "THREAD")) [{:el :thread}]
+                  :else []))]
+    (is (= [] (bi/resolve-target (routed-browser route) uneven-intents
+                                 "Thread.post[*].badge" :web)))))

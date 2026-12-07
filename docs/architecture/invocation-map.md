@@ -69,9 +69,10 @@ the run's own discovery/parse/bind stages rather than a second reader.
 
 ## Lanes
 
-Every branch of the dispatch `cond` (`core.clj:918-1033`; **18 branches**
-at the 2026-09-03 re-stamp — the `run --dry-run` + `--html`/`--junit-xml`
-refusal arm retired for 0.5.6; freshness-guarded by the test suite), one row
+Every branch of the dispatch `cond` (`core.clj:918-1033`; **19 branches**
+at the 2026-11-24 re-stamp — the `-n`/`--dry-run`-on-a-verb-but-`run`
+refusal arm added for 0.5.8 (sl-kp3v), after the `run --dry-run` +
+`--html`/`--junit-xml` refusal arm retired for 0.5.6; freshness-guarded by the test suite), one row
 each — sub-verb rows (`run --dry-run`, `costume …`, `daemon …`) expand a
 branch. "Enters at" is the branch's command fn; codes marked ✓ were
 produced by a live run.
@@ -88,10 +89,12 @@ produced by a live run.
 | `orient` | `orient.clj:185` | projection (no corpus bind) | orientation card — the project WITHOUT the features: what was checked, what was not, and `sl run --dry-run` named as the gate for features (sl-a55s); `--edn` full projection | 0 ✓ · 1 projection load failure · 2 ambiguous config |
 | `glossary` | `resolution.clj:531` | projection + corpus bind (usage markers; `duplicates` section skips the corpus) | listing with provenance + usage markers; `--edn` | 0 listed/no-project ✓ · 1 load failure · 2 bad section/ambiguous config |
 | `explain` | `resolution.clj:943` | projection + corpus bind; `{…}` arg → locator reverse index only | per-kind resolution + usage; owners for a locator | 0 found ✓ · 1 miss ✓ · 2 malformed ✓ |
-| `costume init` | core.clj:719 | wardrobe + real Chrome launch | profile dir + live browser for one-time login | 0 · 1 launch failure · 2 usage (code-read; not live-run — launches a real browser) |
-| `costume relaunch` | core.clj:733 | wardrobe + Chrome relaunch | relaunched browser on the costume profile | as init (code-read) |
-| `costume list` | core.clj:751 | wardrobe read | costume table + liveness | 0 ✓ |
-| `costume destroy` | core.clj:772 | wardrobe delete (refuses while live unless `--force`) | removal confirmation | 0 · 1 refused/failed · 2 usage (code-read) |
+| `costume init` | core.clj:746 | wardrobe + real Chrome launch (cold) | profile dir + live browser for one-time login, recorded as opened by hand (sl-3j7c) | 0 · 1 launch failure · 2 usage (code-read; not live-run — launches a real browser) |
+| `costume launch` | core.clj:762 | wardrobe + Chrome launch (cold; was `relaunch`, sl-3j7c) | the costume's browser on its profile, nothing attached, recorded as opened by hand | as init (code-read) |
+| `costume close` | core.clj:779 | identity check + CDP `Browser.close` (sl-3j7c; never a kill) | closed confirmation | 0 · 1 refused (worn, not ours, unverifiable) or timed out · 2 usage |
+| `costume hand-over` | core.clj:793 | identity check + custody record only (sl-3j7c, Chair ruling 2026-11-19); the browser is untouched | handed-over confirmation; runs then wear it with no flag | 0 · 1 refused (not running, worn, not ours, unverifiable) · 2 usage |
+| `costume list` | core.clj:806 | wardrobe read | costume table + liveness + who opened / wears it | 0 ✓ |
+| `costume destroy` | core.clj:832 | wardrobe delete (refuses while live unless `--force`) | removal confirmation | 0 · 1 refused/failed · 2 usage (code-read) |
 | `doctor` | `doctor.clj:629` | probe registry (machine pre-flight; no feature corpus) | probe table; `--list`; `--edn` | 0 all ok · 1 issues found ✓ |
 | `init` | `init/init-cmd` init.clj:206 (branch core.clj:1021) | scaffold write: `sl/` config + glossary + starter feature; AGENTS.md only on `--write-agents` (marker-guarded; the default prints the offer); bails touch-nothing if `sl/shiftlefter.edn` exists, except the explicit `--write-agents` ask still lands | one line per artifact; AGENTS.md offer or outcome | 0 scaffolded AND 0 bailed (code-read; deliberately absent from `--help` until system-wide distribution, sl-f1ir) |
 | `daemon serve` | `daemon-cmd` core.clj:810 | long-lived JVM serving `dispatch` over the wire (auto-spawned by `bin/sl`) | socket + port file | blocks; lifecycle codes on the client side |
@@ -100,6 +103,7 @@ produced by a live run.
 | `repl` | dispatch returns the `:repl` sentinel (core.clj:1017) — `-main` starts the REPL | blocks; no exit code by design (`dispatch` docstring) | interactive session / nREPL | n/a |
 | `--version` | core.clj:962 | immediate | version string | 0 ✓ |
 | `--help` | core.clj:929 | immediate | usage text | 0 |
+| `-n`/`--dry-run` on any verb but `run` | core.clj `dispatch` (sl-kp3v) | immediate, before any command code | one stderr line: a dry run is `sl run`'s only | 2 |
 | *(parse error)* | core.clj:922 | immediate | errors on stderr | 2 — a typo'd flag never executed anything |
 | *(unknown command)* | core.clj:1019 | immediate | hint on stderr, stdout clean | 2 ✓ |
 

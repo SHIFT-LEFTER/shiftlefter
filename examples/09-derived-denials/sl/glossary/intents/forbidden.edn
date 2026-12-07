@@ -1,0 +1,4 @@
+{:intent "Forbidden"
+ :location {:web {:path "/access/forbidden"}}
+ :landmark :heading
+ :elements {:heading {:bindings {:web {:css "#forbidden-heading"}}}}}

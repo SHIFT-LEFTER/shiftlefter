@@ -31,12 +31,22 @@
             [shiftlefter.attachments :as attachments]
             [shiftlefter.gherkin.api :as api]
             [shiftlefter.gherkin.io :as io]
+            [shiftlefter.costume :as costume]
+            [shiftlefter.costume.custody :as costume-custody]
             [shiftlefter.costume.wardrobe :as wardrobe]
+            [shiftlefter.interrupt :as interrupt]
             [shiftlefter.project-context :as project-context]
             [shiftlefter.config :as config]
+            [shiftlefter.denials.executor :as executor]
+            [shiftlefter.denials.expectations :as expectations]
+            [shiftlefter.denials.plan-view :as plan-view]
+            [shiftlefter.denials.planner :as planner]
+            [shiftlefter.denials.record :as record]
+            [shiftlefter.denials.result-view :as result-view]
             [shiftlefter.runner.discover :as discover]
             [shiftlefter.events :as events]
             [shiftlefter.runner.hooks :as hooks]
+            [shiftlefter.runner.project-checks :as project-checks]
             [shiftlefter.intent.state :as intent-state]
             [shiftlefter.runner.report.console :as console]
             [shiftlefter.runner.report.edn :as report-edn]
@@ -177,6 +187,9 @@
    never 130 (outside the contract), never 0 (it is not the measurement
    asked for), not 3 (nothing crashed): the scenarios that ran keep their
    verdicts, the rest were held, so the run as asked was not measured.
+   So is a run with a scenario its thread's interrupt stopped mid-step
+   (sl-900i: held `:interrupted`, never FAILED): that scenario was not
+   measured either.
 
    XPASS (sl-190x, Chair 09-17): a @blocked scenario that PASSED is exit
    1 — a stale claim about the app is a wrong test, still a failing
@@ -187,6 +200,7 @@
   (let [{:keys [failed pending error unobserved xpass]} (:counts exec-result)]
     (cond
       (= :aborted (get-in exec-result [:halted :reason])) 4
+      (some #(= :interrupted (get-in % [:held :reason])) (:scenarios exec-result)) 4
       (or (pos? (or error 0)) (pos? (or unobserved 0))) 4
       (pos? (or xpass 0)) 1
       (pos? (or failed 0)) 1
@@ -269,18 +283,28 @@
 
 (defn- resolve-capture
   "Resolve the capture policy (sl-3q9r): the --capture flag wins AS A
-   WHOLE VALUE, else the config mirror [:runner :capture]. Config-side
-   entries with an invalid policy VALUE (e.g. a future :scenario-end read
-   by this version) are split out to warn-and-inert — forward compat, the
-   lint-config ruling; strictness lives at the CLI (tools.cli) and the
-   programmatic boundary (capture-opt-error, exit 2).
+   WHOLE VALUE, else the config mirror [:runner :capture]. Every value is
+   already checked: the CLI by tools.cli, the programmatic boundary by
+   capture-opt-error, and a config-file value by normalize (sl-ct0v, the
+   Chair 11-24, superseding sl-3q9r's warn-and-inert — a bad value is a
+   planning error, exit 2).
 
-   Returns {:policy {kind policy} :invalid {kind bad-value}}."
+   Returns {:policy {kind policy}}."
   [opts config]
-  (let [raw (or (:capture opts) (config/capture-policy config))
-        valid? #(contains? #{:never :on-failure :every-step} %)]
-    {:policy (into {} (filter (comp valid? val)) raw)
-     :invalid (into {} (remove (comp valid? val)) raw)}))
+  {:policy (or (:capture opts) (config/capture-policy config) {})})
+
+(defn- resolve-step-delay
+  "Resolve the pause after each step in ms (sl-pc58): the --step-delay flag
+   wins AS A WHOLE VALUE (0 included: `--step-delay 0ms` turns a configured
+   pace off for one run), else the config mirror [:runner :step-delay-ms],
+   default 0. Returns the pause when positive, else nil (unpaced). A dry
+   run runs no step, so it is never paced. Both inputs are already checked:
+   the CLI by tools.cli, the programmatic boundary by step-delay-opt-error,
+   a config-file value by normalize (::step-delay-ms, exit 2)."
+  [opts config]
+  (let [ms (or (:step-delay-ms opts) (config/step-delay-ms config))]
+    (when (and (pos? ms) (not (:dry-run opts)))
+      ms)))
 
 (defn- capture-warn-pass!
   "The capture warn channel (sl-3q9r, Chair-ratified): one stderr line per
@@ -289,14 +313,14 @@
    suppressed under --edn (the warns ride :diagnostics :capture-lints
    instead, the config-lint pattern). Never an error, never exit-code.
 
-   Checks, in order: invalid config policy values (warn + inert),
-   capture-active-with-no-results-dir (warn + capture disabled), and
+   Checks, in order: capture-active-with-no-results-dir (warn + capture
+   disabled), and
    configured active kinds contributed by ZERO adapters in the group's
    LIVE registry (post-:start, so custom adapters count — a typo'd kind
    must not be a silent no-op, the vacuity-witness class).
 
    Returns the NEWLY-warned lint maps for this group's diagnostics."
-  [opts {:keys [policy invalid]} group-root]
+  [opts {:keys [policy]} group-root]
   (let [state (or (:capture-warn-state opts) (atom #{}))
         edn? (:edn opts)
         active? (capture/capture-active? policy)
@@ -309,15 +333,6 @@
                   lint))]
     (vec
      (concat
-      (keep (fn [[kind bad]]
-              (warn! [:invalid-value kind]
-                     (str "Capture warning: policy for " kind " has invalid"
-                          " value " (pr-str bad) " — ignoring the kind"
-                          " (must be never|on-failure|every-step)")
-                     {:type :capture/invalid-policy-value
-                      :kind kind
-                      :message (str "invalid capture policy value " (pr-str bad))}))
-            invalid)
       (when (and active? (nil? group-root))
         (keep identity
               [(warn! [:no-results-dir]
@@ -407,9 +422,8 @@
   "nil when the :capture execute! opt is valid (absent, or a map of
    keyword kind -> #{:never :on-failure :every-step}), else a structured
    error map (sl-3q9r). CLI input is already validated by tools.cli; this
-   is the strict programmatic boundary. Config-FILE values are deliberately
-   NOT gated here — a bad config policy value warns and inerts at
-   resolve-capture (forward compat, the lint-config ruling)."
+   is the strict programmatic boundary. A config-FILE value is normalize's
+   (:config/invalid-value, sl-ct0v)."
   [opts]
   (let [c (:capture opts)]
     (when (and (some? c)
@@ -428,6 +442,17 @@
       {:type :seed/invalid
        :message (str "Invalid :seed " (pr-str sd)
                      " — must be a positive integer")})))
+
+(defn- step-delay-opt-error
+  "nil when the :step-delay-ms execute! opt is valid (absent or a
+   non-negative integer, sl-pc58), else a structured error map (the
+   max-parallel-error pattern)."
+  [opts]
+  (let [d (:step-delay-ms opts)]
+    (when (and (some? d) (not (nat-int? d)))
+      {:type :step-delay/invalid
+       :message (str "Invalid :step-delay-ms " (pr-str d)
+                     " — must be a non-negative integer (milliseconds)")})))
 
 (defn- generate-run-seed
   "A fresh run seed: positive 64-bit long, decimal-printed everywhere
@@ -559,6 +584,10 @@
              ;; D2: the JUnit reporter mirrors exit code — pending is <skipped> when
              ;; allowed (exit 0), <failure> when strict (exit 1).
              :allow-pending? (config/allow-pending? config)}
+      ;; sl-pc58: a paced run says so — the HTML header's meta line and
+      ;; the JUnit properties read it. Absent when unpaced (golden-safe).
+      (:run-step-delay-ms opts)
+      (assoc :step-delay-ms (:run-step-delay-ms opts))
       filtered-count
       (assoc :selection {:selected selected-count
                          :filtered-out filtered-count
@@ -593,7 +622,12 @@
                            :run-ctx run-ctx
                            :diagnostics diagnostics
                            :summary summary})
-        (report-html/write-planning-failure! html-path run-ctx diagnostics summary)))))
+        (do
+          ;; sl-gv9l (a): kept, so a not-run matrix record can be added to
+          ;; THIS page after the group loop without losing its diagnostics.
+          (some-> (:html-planning-page opts)
+                  (reset! {:run-ctx run-ctx :diagnostics diagnostics :summary summary}))
+          (report-html/write-planning-failure! html-path run-ctx diagnostics summary))))))
 
 (defn- emit-lifecycle!
   "Fan one lifecycle `moment` out to both planes.
@@ -667,30 +701,6 @@
         (println (str "Config warning: " message
                       (when config-path (str " [" config-path "]"))))))))
 
-(defn- adapter-availability-errors
-  "Probe every configured interface's adapter for classpath availability
-   (sl-gcdu). An adapter that is supported-but-not-bundled (registry declares
-   `:requires-class`, e.g. :playwright) with its dependency absent is a
-   dead-end config: it would load clean and only fail per-scenario at
-   provisioning. Returns a vector of `:config/adapter-not-bundled` errors
-   (empty when all adapters are available), sorted by interface name for
-   stable output.
-
-   Shape-safe (sl-a7sx, Warden W-B2): a non-map :interfaces or a non-map
-   entry is normalize's error to name (:config/invalid-interface(s)); this
-   probe returns [] for them instead of throwing on the destructure."
-  [config]
-  (let [interfaces (config/get-interfaces config)]
-    (if-not (map? interfaces)
-      []
-      (->> interfaces
-           (sort-by (comp name key))
-           (into []
-                 (keep (fn [[iface-name iface-cfg]]
-                         (when (map? iface-cfg)
-                           (adapters/adapter-unavailable-error
-                            iface-name (:adapter iface-cfg))))))))))
-
 (defn- load-config-stage
   "Stage 1: Load configuration.
    Returns [:continue {:config ... :step-paths ... :allow-pending? ...}]
@@ -718,11 +728,46 @@
             ;; iterates :interfaces — the old eager into-arg order ran the
             ;; adapter probe first, which crashed on a non-map value before
             ;; :config/invalid-interfaces was ever consumed.
-            config-errs (into (vec (:errors (config/normalize config)))
-                              (adapter-availability-errors config))
+            config-errs (into (vec (:errors (config/normalize
+                                             config
+                                             ;; sl-djlc: the bundled adapters'
+                                             ;; declared :config keys
+                                             {:adapter-config-keys
+                                              (adapters/config-keys-by-adapter)
+                                              ;; sl-0jjj: what each reads
+                                              ;; from :adapter-opts
+                                              :adapter-opts
+                                              (adapters/adapter-opts-by-adapter)})))
+                              ;; sl-j2c3: the projection calls the same
+                              ;; fn in the same place (parity rule 1)
+                              (adapters/adapter-availability-errors
+                               (config/get-interfaces config)))
             lints (with-config-def-site (config/lint-config config)
                                         (:config-path project-context))]
         (print-config-lint-notices! opts (:config-path project-context) lints)
+        ;; sl-6q0n (Warden R12): the checks keyed by a bundled adapter's
+        ;; NAME are held back until setup.clj is loaded — a group that
+        ;; declares that name in :adapters supplies its own adapter, which
+        ;; reads its own keys (`held-adapter-errors-stage`). Held only
+        ;; when nothing else stops the run here; with another config error
+        ;; every error is reported now, in normalize's order.
+        (let [;; sl-ev84: a key error names the config file it sits in,
+              ;; as the lint it replaced did (sl-u2r0's def-site)
+              key-error? #(#{:config/unknown-key :config/misplaced-key} (:type %))
+              config-path (:config-path project-context)
+              config-errs (mapv #(cond-> %
+                                   ;; the EDN summary keeps :data, not the
+                                   ;; lint shape's flat :key/:suggested-path
+                                   (and (key-error? %) (nil? (:data %)))
+                                   (assoc :data (select-keys % [:key :suggested-path :found-path]))
+                                   (and config-path (key-error? %))
+                                   (-> (assoc :def-site {:file config-path})
+                                       (update :message str " [" config-path "]")))
+                                config-errs)
+              held (filterv config/adapter-checked config-errs)
+              config-errs (if (some (complement config/adapter-checked) config-errs)
+                            config-errs
+                            [])]
         (if (seq config-errs)
           ;; :diagnostics {:errors ...} is what makes the EDN summary carry
           ;; the error on exit 2 — build-summary ignores :error there.
@@ -739,10 +784,88 @@
                     :stderr-msg #(doseq [{:keys [message]} config-errs]
                                    (println (str "Config error: " message)))})]
           [:continue {:config config
+                      :held-adapter-errors held
                       :step-paths (or (some->> (:step-paths opts)
                                                (project-context/resolve-cli-paths project-context))
                                       (config/get-step-paths config))
-                      :allow-pending? (config/allow-pending? config)}])))))
+                      :allow-pending? (config/allow-pending? config)}]))))))
+
+(defn- report-path-problem
+  "Why a report could not be written at `path`, or nil when it could
+   (sl-ylf1). Read-only — nothing is created. reporter/write-atomically!
+   makes the parent folders and moves a temp file over the target, so the
+   path must not be a folder or an unwritable file, and the nearest
+   existing ancestor must be a writable folder."
+  [^String path]
+  (let [f (java.io.File. path)]
+    (if (.exists f)
+      (cond
+        (.isDirectory f) (str path " is a directory")
+        (not (.canWrite f)) (str path " is not writable")
+        :else nil)
+      (let [ancestor (->> (iterate #(.getParentFile ^java.io.File %) (.getAbsoluteFile f))
+                          rest
+                          (take-while some?)
+                          (some #(when (.exists ^java.io.File %) %)))]
+        (cond
+          (nil? ancestor) nil
+          (not (.isDirectory ^java.io.File ancestor)) (str ancestor " is a file, not a directory")
+          (not (.canWrite ^java.io.File ancestor)) (str ancestor " is not writable")
+          :else nil)))))
+
+(defn- report-path-errors
+  "sl-ylf1 fold-in: one :report/unwritable-path error per configured report
+   (JUnit, HTML) that could not be written where it is declared, naming the
+   report, where it was declared (the flag or the config key), the path and
+   why. Empty when every report can be written."
+  [opts config]
+  (vec
+   (for [[report label flag config-key resolve-path]
+         [[:junit-xml "the JUnit report" "--junit-xml" [:runner :report :junit-xml] resolve-junit-path]
+          [:html "the HTML report" "--html" [:runner :report :html] resolve-html-path]]
+         :let [path (resolve-path opts config)
+               why (when path (report-path-problem path))]
+         :when why
+         :let [source (if (get opts report) :flag :config)]]
+     {:type :report/unwritable-path
+      :report report
+      :path path
+      :source source
+      :message (str label " (" (if (= :flag source) flag (pr-str config-key)) ")"
+                    " cannot be written to " path ": " why)})))
+
+(defn- report-paths-stage
+  "sl-ylf1 fold-in: a report that cannot be written where it is declared is
+   a planning error, exit 2, before setup.clj loads and before any :start —
+   not a passing run that exits 3 with the JVM's 'Not a directory'. Dry
+   runs too (J1): their exit 0 says the real run would work. Returns
+   [:exit result], or nil when every report can be written."
+  [run-id opts config]
+  (let [errs (report-path-errors opts config)]
+    (when (seq errs)
+      [:exit (report-planning-error! run-id opts
+               {:error (first errs)
+                :diagnostics {:errors errs}
+                :stderr-msg #(doseq [{:keys [message]} errs]
+                               (println (str "Report path error: " message)))})])))
+
+(defn- held-adapter-errors-stage
+  "sl-6q0n (Warden R12): report the config errors the config stage held
+   back — those keyed by a bundled adapter's name — once setup.clj is
+   known, dropping every adapter name a setup group declares in :adapters
+   (the project's own adapter, a built-in it replaces included: sl-j2c3).
+   `setups` is the loaded groups, nil without a setup.clj. Returns
+   [:exit result] when any remain (exit 2, the config stage's envelope),
+   else nil."
+  [run-id opts held setups]
+  (let [declared (set (keep :name (mapcat :adapters setups)))
+        errs (config/drop-declared-adapter-errors held declared)]
+    (when (seq errs)
+      [:exit (report-planning-error! run-id opts
+               {:error (first errs)
+                :diagnostics {:errors errs}
+                :stderr-msg #(doseq [{:keys [message]} errs]
+                               (println (str "Config error: " message)))})])))
 
 (defn- loaded-intents
   "The intents stage 1b loaded into the registry, or nil (none configured,
@@ -872,13 +995,15 @@
   (when-not (or (:edn opts) (:dry-run opts))
     (let [counts (schedule/auto-serial-counts plans)
           costume (get counts :costume 0)
+          cdp-attach (get counts :cdp-attach 0)
           shared-impl (get counts :shared-impl 0)
           hook (get counts :hook 0)
-          total (+ costume shared-impl hook)]
+          total (+ costume cdp-attach shared-impl hook)]
       (when (pos? total)
         (binding [*out* *err*]
           (println (str total " scenario(s) auto-serialized: "
-                        costume " costume, " shared-impl " shared-impl, "
+                        costume " costume, " cdp-attach " cdp-attach, "
+                        shared-impl " shared-impl, "
                         hook " hook")))))))
 
 (defn- print-tag-lint-notices!
@@ -1015,7 +1140,11 @@
         [:exit (merge
                 (report-planning-error! run-id opts
                   {:error err
-                   :diagnostics {:errors [err]}
+                   ;; sl-35tc: each file's own error (its :message carries
+                   ;; the cause chain, its :path the file) — the summary
+                   ;; line alone told a program nothing about which file
+                   ;; or why
+                   :diagnostics {:errors (into [err] flat-errs)}
                    :stderr-msg #(do (println "Step load errors:")
                                     (doseq [sub (:errors load-result)]
                                       (println " " (:path sub) "-"
@@ -1077,35 +1206,62 @@
   [plan]
   (remove #(= :synthetic (:status %)) (:plan/steps plan)))
 
+(defn- issue-in-plan?
+  "Does a suite-wide SVO issue sit in this plan? Joined on the step id the
+   collector stamps on every issue's :location (bind/step-location);
+   file + line when an issue carries none."
+  [step-ids uri lines issue]
+  (let [{:keys [step-id] iuri :uri iline :line} (:location issue)]
+    (if step-id
+      (contains? step-ids step-id)
+      (and (= uri iuri) (contains? lines iline)))))
+
 (defn- classify-plans
   "Per-scenario plannability (sl-6wh9), computed from the FIRST bind pass:
    a scenario would exit 2 for a scenario-level reason when its plan is
    not `:plan/runnable?` (an undefined / ambiguous / invalid-arity step or
-   an unresolved instance) or the data-plane static check finds a
-   blocking issue in it (consumed-without-producer) — hooks are attached
-   first because hook :provides declarations count as producers. Warn-
-   or error-level enforcement issues (unknown vocabulary) are NOT here:
-   those are the vocabulary-contract class, the typo the machine must
-   never silence. Returns one map per plan:
-   {:plan p :plannable? bool :undefined n :ambiguous n :binding-issues [...]}
+   an unresolved instance), the data-plane static check finds a blocking
+   issue in it (consumed-without-producer) — hooks are attached first
+   because hook :provides declarations count as producers — or an
+   enforcement issue at :error level sits in one of its steps (an unknown
+   subject, verb or object; a ref that does not resolve). The last class
+   joined at sl-gsua (Chair ruling 2026-10-20, option A): before it, a
+   scenario whose ONLY problem was a vocabulary :error counted as
+   plannable, so under --hold-unplannable it was KEPT, the kept pass
+   raised the same error and the run exited 2 — the flag the hint named
+   did not reach a run. sl-6wh9's rule that the typo is never silenced
+   holds: the held entry names it with its def-site (`:vocabulary-errors`),
+   exactly as :binding-errors are named since sl-8ezu. Returns one map
+   per plan:
+   {:plan p :plannable? bool :undefined n :ambiguous n
+    :binding-issues [...] :vocabulary-errors [...]}
    — :binding-issues is the plan's data-plane lint result, kept rather than
    discarded (sl-8ezu, Warden W1): the first planning exit reports it beside
-   the undefined/SVO issues, and a --hold-unplannable held entry names it."
-  [plans hooks-info]
+   the undefined/SVO issues, and a --hold-unplannable held entry names it;
+   :vocabulary-errors are the plan's own :error-level SVO issues out of the
+   suite-wide `svo-issues` (the first pass's diagnostics)."
+  [plans hooks-info svo-issues]
   (let [hooked (or (:ok (hooks/attach-hooks plans (:registry hooks-info)
                                             (:path hooks-info)))
                    plans)
-        intents (loaded-intents)]
+        intents (loaded-intents)
+        svo-errors (filter #(= :error (:severity %)) svo-issues)]
     (mapv (fn [plan]
             (let [steps (real-steps plan)
                   status-count (fn [s] (count (filter #(= s (:status %)) steps)))
-                  issues (bindings-lint/check-plans [plan] intents)]
+                  issues (bindings-lint/check-plans [plan] intents)
+                  step-ids (into #{} (keep (comp :step/id :step)) (:plan/steps plan))
+                  lines (into #{} (keep (comp :line :step/location :step)) (:plan/steps plan))
+                  uri (get-in plan [:plan/pickle :pickle/source-file])
+                  vocabulary (filterv #(issue-in-plan? step-ids uri lines %) svo-errors)]
               {:plan plan
                :plannable? (and (:plan/runnable? plan)
-                                (not (bindings-lint/blocking? issues)))
+                                (not (bindings-lint/blocking? issues))
+                                (empty? vocabulary))
                :undefined (status-count :undefined)
                :ambiguous (status-count :ambiguous)
-               :binding-issues issues}))
+               :binding-issues issues
+               :vocabulary-errors vocabulary}))
           hooked)))
 
 (defn ref-url
@@ -1140,12 +1296,16 @@
    the data-plane lint errors that held the scenario — `[{:type :def-site}]`
    in step order, :def-site when the issue carries one — because under the
    flag those issues never reach :svo-issues, so the entry is the only EDN
-   surface that can carry their site. Absent when none held it."
-  [{:keys [plan undefined ambiguous binding-issues]}]
+   surface that can carry their site. Absent when none held it.
+   :vocabulary-errors (sl-gsua) is the same shape for the :error-level SVO
+   issues that held it (the typo'd object, the unresolved ref) — never
+   silenced, named where it is held."
+  [{:keys [plan undefined ambiguous binding-issues vocabulary-errors]}]
   (let [pickle (:plan/pickle plan)
-        errors (into [] (comp (filter #(= :error (:severity %)))
-                              (map #(select-keys % [:type :def-site])))
-                     binding-issues)]
+        site-of #(select-keys % [:type :def-site])
+        errors (into [] (comp (filter #(= :error (:severity %))) (map site-of))
+                     binding-issues)
+        vocabulary (mapv site-of vocabulary-errors)]
     (cond-> {:scenario (:pickle/name pickle)
              :feature (:pickle/feature-name pickle)
              :uri (:pickle/source-file pickle)
@@ -1153,6 +1313,7 @@
              :reason :unplannable
              :undefined undefined
              :ambiguous ambiguous}
+      (seq vocabulary) (assoc :vocabulary-errors vocabulary)
       (seq errors) (assoc :binding-errors errors))))
 
 (defn- unshifted-suite-facts
@@ -1200,6 +1361,11 @@
     (write-planning-failure-html! run-id opts config all-pickles diagnostics)
     (when-not (:edn opts)
       (console/print-diagnostics! diagnostics report-opts)
+      ;; sl-gsua (Warden D3): the planning census lists what was HELD too —
+      ;; the @wip/@skip tag holds, and --hold-unplannable's when the kept
+      ;; pass still fails — so the exit-2 page says where every selected
+      ;; scenario went. The EDN summary carries the same :held.
+      (console/print-held-notice! diagnostics report-opts)
       (console/print-unshifted-suite! diagnostics report-opts)
       (console/print-plannability-hint! diagnostics report-opts))
     (when (:edn opts)
@@ -1245,7 +1411,8 @@
   [run-id opts config all-pickles report-opts {:keys [tag-held tag-lints]}]
   (let [first-pass (bind-pass opts config all-pickles)
         classified (when (seq (:plans first-pass))
-                     (classify-plans (:plans first-pass) (:hooks-registry opts)))
+                     (classify-plans (:plans first-pass) (:hooks-registry opts)
+                                     (get-in first-pass [:diagnostics :svo-issues])))
         held (filterv (complement :plannable?) classified)
         kept (filterv :plannable? classified)
         hold? (boolean (and (:hold-unplannable opts) (seq held) (seq kept)))
@@ -1276,10 +1443,15 @@
         (doseq [{:keys [message]} (:glossary-lints diagnostics)]
           (println (str "Glossary warning: " message)))))
     (if-not runnable?
+      ;; sl-gsua (Warden D3): under the flag the census is the KEPT pass's —
+      ;; the held scenarios' issues ride their :held entries, so merging
+      ;; the first pass's lint result for every classified plan would mix
+      ;; the two passes. Without the flag there is one pass; merge it all.
       (planning-failed-exit! run-id opts config all-pickles
                              (merge-bindings-issues
                               diagnostics
-                              (into [] (mapcat :binding-issues) classified))
+                              (into [] (mapcat :binding-issues)
+                                    (if hold? kept classified)))
                              report-opts)
       ;; sl-esq: resolve @hook= names against the loaded registry; an
       ;; unknown name is a planning error naming the tag and its file:line.
@@ -1338,7 +1510,7 @@
    additive :run/reports-not-written vector of KINDS (e.g. [:html
    :junit-xml]); absent otherwise, so report-less dry-run output is
    byte-identical to before."
-  [run-id seed plans diagnostics group-label filtered-count reports-not-written]
+  [run-id seed plans diagnostics group-label filtered-count reports-not-written matrix]
   (cond-> {:run/id run-id
            :run/seed seed
            :run/exit-code 0
@@ -1362,7 +1534,12 @@
     ;; sl-xvae: the machine plan — scenario → step → :step/resolved. Always
     ;; present on a dry-run summary (last, so earlier keys keep their order).
     true
-    (assoc :plan (report-edn/dry-run-plan plans))))
+    (assoc :plan (report-edn/dry-run-plan plans))
+    ;; sl-lqhv: the derived-denials plan, the same data the stderr block
+    ;; renders — additive, present only when sl/expectations.edn exists
+    ;; (after :plan so hook-less, expectation-less output is byte-identical).
+    matrix
+    (assoc :matrix matrix)))
 
 (defn- dry-run-hooks-entries
   "Per-scenario hook firing lists for the dry-run preview (sl-esq AC9):
@@ -1490,20 +1667,27 @@
                           [(get-in plan [:plan/pickle :pickle/id]) i]))
                        plans)
         state (atom {:next 0 :pending {}})]
-    (fn buffered-release! [env]
-      (if-let [idx (index-of (:scenario/id env))]
-        (do
-          (swap! state assoc-in [:pending idx] env)
-          (loop []
-            (let [{:keys [next pending]} @state]
-              (when-let [ready (get pending next)]
-                (swap! state (fn [s]
-                               (-> s
-                                   (update :pending dissoc next)
-                                   (update :next inc))))
-                (release! ready)
-                (recur)))))
-        (release! env)))))
+    ;; sl-jgnx (b): `:held-envelopes` on the fn's metadata — what the
+    ;; buffer holds, in plan order. A pure read of the atom's current value:
+    ;; it never releases, never reorders, and is safe from any thread (the
+    ;; crash recorder runs on the crashing worker), so the crash surfaces
+    ;; can show a scenario that finished but was still waiting its turn.
+    (with-meta
+      (fn buffered-release! [env]
+        (if-let [idx (index-of (:scenario/id env))]
+          (do
+            (swap! state assoc-in [:pending idx] env)
+            (loop []
+              (let [{:keys [next pending]} @state]
+                (when-let [ready (get pending next)]
+                  (swap! state (fn [s]
+                                 (-> s
+                                     (update :pending dissoc next)
+                                     (update :next inc))))
+                  (release! ready)
+                  (recur)))))
+          (release! env)))
+      {:held-envelopes (fn [] (mapv val (sort-by key (:pending @state))))})))
 
 (defn- on-scenario-complete-callback
   "The exec layer's :on-scenario-complete. Fires synchronously as each scenario
@@ -1523,6 +1707,8 @@
       (events/publish! bus (events/make-event :scenario/finished run-id
                                               {:scenario env} extras))
       (release! env))))
+
+(declare run-matrix-in-scope! compute-suite-exit-code print-matrix-block!)
 
 (defn- execute-and-report-stage
   "Stage 8-10: Execute scenarios, report results, return exit code.
@@ -1609,6 +1795,10 @@
                    (if parallel?
                      (make-ordered-release plans direct)
                      direct))]
+    ;; sl-jgnx (b): the crash surfaces can read what the plan-order buffer
+    ;; holds (nil when there is no buffer, clearing an earlier group's).
+    (when-let [surfaces (:crash-surfaces opts)]
+      (swap! surfaces assoc :held-envelopes (:held-envelopes (meta release!))))
     (when parallel?
       (print-auto-serial-notice! opts plans))
     (emit-lifecycle! ctx :run-start
@@ -1635,13 +1825,18 @@
           ;; (sl-vmc5) and single-scenario (nothing to halt) — and, sixth,
           ;; :halt-gate (sl-78u4: the SHARED gate atom under :run scope,
           ;; threaded from run-with-setups!; repl omits it for the same
-          ;; reason). A new engine-consumed exec-opt added here must be
+          ;; reason) — and, seventh, :step-delay-ms (sl-pc58: demo pacing,
+          ;; a watched `sl run`; repl omits it, a person at the REPL steps
+          ;; by hand). A new engine-consumed exec-opt added here must be
           ;; hand-mirrored there — or its omission recorded there — and
           ;; vice versa.
           exec-opts (cond-> {:bus bus :run-id run-id :interfaces (:interfaces config)
                              ;; sl-99u2: global :timing rung, stashed into
                              ;; scenario ctx for step/timing resolution.
                              :timing (:timing config)
+                             ;; sl-37b2: effective :enforcement block, stashed
+                             ;; for the browser resolve path's :identity-drift.
+                             :enforcement (config/get-enforcement config)
                              ;; sl-08f7: the run seed, handed down to user
                              ;; code (hook payloads + step ctx) by the
                              ;; scenario wrapper.
@@ -1656,6 +1851,9 @@
                              ;; config-only, default off.
                              :halt-on-observation-failure
                              (config/halt-on-observation-failure? config)
+                             ;; sl-pc58: the pause after each leaf step that
+                             ;; ran (step_loop pause!); nil = unpaced.
+                             :step-delay-ms (:run-step-delay-ms opts)
                              ;; sl-dgk: report + observe planes fed per-completion.
                              :on-scenario-complete (on-scenario-complete-callback bus run-id release!)
                              ;; sl-io05: a throw escaping the per-scenario
@@ -1685,17 +1883,28 @@
           ;; Reporters have already seen every scenario (live, via the callback)
           ;; by the time this returns.
           exec-result (exec/execute-suite plans exec-opts)
+          ;; Invariant 4: the exit code is a pure function of the execution
+          ;; result (and, in the matrix's scope, of the matrix record);
+          ;; reporting (which already ran) cannot change it.
+          scenario-exit-code (compute-exit-code exec-result allow-pending?)
+          ;; sl-beaw (S23/S24): the derived denials run HERE, after the last
+          ;; scenario and before :run-end, so the record rides the summary
+          ;; every reporter sees and the scope's exit code folds it in.
+          matrix (run-matrix-in-scope! opts config)
           ;; sl-617t (fold-in C1, P1): in a SINGLE-SCOPE run (no setup.clj)
-          ;; the suite's return is where the final writes begin — a cold
-          ;; second strike from here on is a no-op. Under setup.clj the
-          ;; invocation surfaces are still live (the JUnit re-materializes
-          ;; per group end; the TOC is written after the group loop), so
-          ;; run-with-setups! raises the flag before ITS final writes.
+          ;; the final writes begin once the scope's work is done — the
+          ;; suite AND its derived-denials matrix — and from then on a cold
+          ;; second strike is a no-op. sl-zmch: raised AFTER the matrix,
+          ;; not before it, so a second Ctrl-C still reaches the crash row
+          ;; while the matrix runs. Under setup.clj the invocation surfaces
+          ;; are still live (the JUnit re-materializes per group end; the
+          ;; TOC is written after the group loop), so run-with-setups!
+          ;; raises the flag before ITS final writes.
           _ (when (and (abort/requested?) (nil? (:group-label opts)))
               (abort/finalizing!))
-          ;; Invariant 4: the exit code is a pure function of the execution
-          ;; result; reporting (which already ran) cannot change it.
-          exit-code (compute-exit-code exec-result allow-pending?)
+          exit-code (if matrix
+                      (compute-suite-exit-code [scenario-exit-code (record/exit-code matrix)])
+                      scenario-exit-code)
           cleanup-failures (collect-cleanup-failures exec-result)
           diagnostics (cond-> diagnostics
                         (seq cleanup-failures)
@@ -1753,6 +1962,10 @@
                           ;; Chair re-ratified 08-10): presence IS the signal.
                           (pos? dropped) (assoc :dropped-events dropped)
                           (seq held) (assoc :held held)
+                          ;; sl-pc58: a paced run's record says so —
+                          ;; scenario and run wall clocks include the pauses.
+                          (:run-step-delay-ms opts)
+                          (assoc :step-delay-ms (:run-step-delay-ms opts))
                           results-path (assoc :results-path results-path)
                           ;; sl-kowi: the halt record — present only when
                           ;; :halt-on-observation-failure fired.
@@ -1764,8 +1977,18 @@
                           ;; + :group/index; other reporters ignore them.
                           (:multi-group? opts)
                           (assoc :group-label (:group-label opts)
-                                 :group-index (:group-index opts)))]
+                                 :group-index (:group-index opts))
+                          ;; sl-beaw: THE RECORD rides the summary (EDN
+                          ;; :matrix, the HTML island, the JUnit suite, the
+                          ;; console block), and the scenarios' own code
+                          ;; stays readable beside the fold (pin P3).
+                          matrix (assoc :matrix matrix
+                                        :scenario-exit-code scenario-exit-code))]
         (emit-lifecycle! ctx :run-end run-summary nil)
+        ;; --edn: the console reporter is not active, so the block prints
+        ;; here, after the stream's summary form (S23).
+        (when (and matrix (:edn opts))
+          (print-matrix-block! matrix))
         (cond-> {:exit-code exit-code
                  :run-id run-id
                  :status (verdict/exit-code->status exit-code)
@@ -1774,6 +1997,7 @@
                  ;; for the report/observe planes only; programmatic callers keep
                  ;; full fidelity.
                  :result exec-result}
+          matrix (assoc :matrix matrix :scenario-exit-code scenario-exit-code)
           (pos? dropped) (assoc :dropped-events dropped)
           (seq held) (assoc :held held)
           ;; sl-y3wd: where this run's outputs live (also in run-ctx since
@@ -1813,20 +2037,148 @@
     [:none nil]))
 
 (defn- load-hooks-stage
-  "Locate and load hooks.clj sibling-of-config (sl-esq). Returns one of:
+  "Report hooks.clj (sl-esq) from the group-1 project check (sl-aeyv:
+   `project-checks/project-files`, the one call `sl orient` makes too).
+   Returns one of:
    - [:continue nil]                       — no hooks.clj present, no hooks
    - [:continue {:registry [...] :path}]   — loaded successfully
    - [:exit error-result]                  — malformed/duplicate-name, planning error"
-  [run-id opts config]
-  (if-let [hooks-path (hooks/find-hooks-file (:project-context opts))]
-    (let [{:keys [ok error path]} (hooks/load-hooks hooks-path config)]
-      (if error
-        [:exit (report-planning-error! run-id opts
-                 {:error error
-                  :diagnostics {:errors [error]}
-                  :stderr-msg #(println "Hooks error:" (:message error))})]
-        [:continue {:registry ok :path path}]))
-    [:continue nil]))
+  [run-id opts checks]
+  (let [{:keys [ok error path] :as h} (:hooks checks)]
+    (cond
+      (nil? h) [:continue nil]
+      error [:exit (report-planning-error! run-id opts
+                     {:error error
+                      :diagnostics {:errors [error]}
+                      :stderr-msg #(println "Hooks error:" (:message error))})]
+      :else [:continue {:registry ok :path path}])))
+
+;; -----------------------------------------------------------------------------
+;; Derived denials — stage 1, the plan (sl-lqhv)
+;; -----------------------------------------------------------------------------
+
+(declare matrix-relativizer)
+
+(defn- load-expectations-stage
+  "Report expectations.edn (sl-lqhv) from the group-1 project check
+   (sl-aeyv: `project-checks/project-files`, the one call `sl orient` makes
+   too). Returns one of:
+   - [:continue nil]  — no file: no matrix, every surface byte-identical
+   - [:continue {:expectations loaded :glossary g :circumstance c}]
+   - [:exit error-result] — the reader rejected the file, the glossary did
+     not load or loaded with no subject types (sl-p6g1, sl-03z2), an ERROR
+     lint fired (each named with file:line on stderr), the config's
+     :circumstance is malformed, the settle rule, or the plan's own
+     errors. A planning error, exit 2, before any group's :start — on LIVE
+     runs too."
+  [run-id opts checks]
+  (let [{:keys [ok plan error errors kind] :as x} (:expectations checks)]
+    (cond
+      (nil? x) [:continue nil]
+
+      (= :read kind)
+      [:exit (report-planning-error! run-id opts
+               {:error error
+                :diagnostics {:errors [error]}
+                :stderr-msg #(println (expectations/format-issue error :error))})]
+
+      (= :glossary kind)
+      [:exit (report-planning-error! run-id opts
+               {:error error
+                :diagnostics {:errors [error]}
+                :stderr-msg #(println (str "Glossary error: " (:message error)
+                                           (when-let [p (or (:path error) (:file error)
+                                                            (get-in error [:def-site :file]))]
+                                             (str " (" p ")"))))})]
+
+      (seq errors)
+      [:exit (report-planning-error! run-id opts
+               {:error (first errors)
+                :diagnostics {:errors errors}
+                :stderr-msg #(doseq [e errors]
+                               (println (expectations/format-issue e :error)))})]
+
+      :else
+      (do
+        ;; sl-pr19 (Chair 11-21 11:05): every gap known before the run — a
+        ;; costume, a costume layer, a recipe acting as a wearing persona
+        ;; (sl-d7ob b), no login declared — said as soon as it is seen:
+        ;; here, dry run and live, before any browser starts. The exit code
+        ;; does not move.
+        (when-let [gs (seq (:gaps plan))]
+          (binding [*out* *err*]
+            (doseq [g gs]
+              (println (str "derived denials warning: " (plan-view/gap-text g))))))
+        [:continue ok]))))
+
+(defn- matrix-relativizer
+  "Provenance paths in the plan view, config-root-relative when they are
+   under it (`features/guest.feature:6`), else as given."
+  [opts]
+  (let [root (:config-root (:project-context opts))]
+    (fn [p]
+      (or (when (and root p) (attachments/relativize-under root (str p)))
+          p))))
+
+(defn- derived-matrix
+  "The derived-denials PLAN — from the glossaries and the expectations
+   file alone (sl-xl0c, S3/S5: who is allowed is declared; the planner
+   never reads a scenario, so the plan is the same whatever the command
+   line selected — Tower pin P1 on sl-lqhv holds by construction). nil
+   without expectations."
+  [opts config]
+  (when-let [{:keys [expectations glossary circumstance persona-wears]} (:denials opts)]
+    (planner/plan {:glossary glossary
+                   :intents (loaded-intents)
+                   :interfaces (:interfaces config)
+                   :costumes (:costumes config)
+                   :expectations expectations
+                   :circumstance circumstance
+                   :relativize (matrix-relativizer opts)
+                   :persona-wears persona-wears})))
+
+(defn- print-matrix!
+  "The stderr block after the ordinary dry-run plan (R8/R10): leads with
+   the bounds. Prints nothing without a matrix; under `--skip-denials` the
+   one skipped line."
+  [opts matrix]
+  (cond
+    (and (:denials opts) (:skip-denials opts))
+    (binding [*out* *err*] (println result-view/skipped-line))
+
+    matrix
+    (binding [*out* *err*]
+      (doseq [line (plan-view/lines matrix)]
+        (println line)))))
+
+(defn- plan-timing
+  "The timing the matrix would use, per instance in the plan's session
+   rows — the dry-run record's `:timing` (the live one is the executor's)."
+  [config plan]
+  (into {} (map (fn [k] [k (executor/timings {:interfaces (:interfaces config)
+                                              :timing (:timing config)} k)])
+                (distinct (map :interface (:session-rows plan))))))
+
+(defn- matrix-record
+  "THE RECORD for a run that executes nothing of the matrix (sl-beaw, S23):
+   `--skip-denials` → `:skipped`; a dry run → `:planned` from the plan.
+   nil without an expectations file."
+  [opts config plan]
+  (cond
+    (not (:denials opts)) nil
+    (:skip-denials opts) (record/skipped (:matrix-group opts))
+    plan (record/section {:plan plan :group (:matrix-group opts) :timing (plan-timing config plan)})))
+
+(defn- print-matrix-block!
+  "The console block for a record, on stderr. The console reporter prints
+   it itself at run-end; this is the --edn path's print (S23: a person
+   watching an --edn run still sees it)."
+  [section]
+  (when section
+    (binding [*out* *err*]
+      (println)
+      (doseq [line (result-view/lines section)]
+        (println line)))))
 
 (defn- skipped-group-result
   "The result for a setup group that never STARTED because the invocation
@@ -1878,6 +2230,69 @@
     (some #(= 4 %) exit-codes) 4
     (some #(not (zero? %)) exit-codes) 1
     :else 0))
+
+(defn- matrix-scope?
+  "Is this run-scope the one the matrix belongs to? The last selected
+   setup group or the one classic suite (no group at all). Only when the
+   project has an expectations file. sl-llzq: decided by the group's
+   declared INDEX (`:matrix-group-index`, stamped by run-with-setups!) —
+   labels are optional, and every group without one displays as
+   \"<unlabeled>\", so a label comparison ran the matrix in each of them.
+   `:matrix-group` stays the record's display label."
+  [opts]
+  (and (:denials opts)
+       (= (:group-index opts) (:matrix-group-index opts))))
+
+(defn- run-matrix-in-scope!
+  "Derived denials, the run half (sl-5ns1, R10: the cells run LAST; sl-beaw:
+   BEFORE this scope's :run-end, so the record rides the summary every
+   reporter sees). Executes the plan right after the scope's scenarios —
+   inside the last setup group before its `:stop` (Conduit's `:stop` kills
+   the backend), with that group's adapter registry; on the classic path
+   after the one suite. Returns THE RECORD (`record/section`), or the
+   `:skipped` record under `--skip-denials`, or nil when this scope is not
+   the matrix's or the project has no expectations file.
+
+   The running notice goes to stderr on every path (--edn included): the
+   ordinary summary now prints AFTER the matrix, so a watcher would
+   otherwise see a silent pause after the last scenario.
+
+   Pin P1: a throw inside a session is that session's `:aborted` row (the
+   executor's); a throw OUTSIDE any session — before the first, or in the
+   pure summary — is caught HERE as the `:aborted` record, so :run-end
+   still fires with every scenario result and the report files are
+   written. Both are exit 4."
+  [opts config]
+  (when (matrix-scope? opts)
+    (if (:skip-denials opts)
+      (record/skipped (:matrix-group opts))
+      (when-let [plan (:matrix-plan opts)]
+        (let [{:keys [checks sessions]} (record/counts plan)
+              group (:matrix-group opts)]
+          (binding [*out* *err*]
+            (println (str "derived denials: running the matrix (" checks " checks, " sessions
+                          " sessions)…")))
+          (try
+            (let [run (executor/run-matrix! {:plan plan
+                                             :intents (loaded-intents)
+                                             :interfaces (:interfaces config)
+                                             :config config
+                                             :expectations (get-in opts [:denials :expectations])
+                                             :registry (:adapter-registry opts)
+                                             :stepdefs (registry/all-stepdefs)
+                                             :run-seed (:run-seed opts)
+                                             :group-label group
+                                             ;; sl-dej4: a test seam — the
+                                             ;; runner tests pass a scripted
+                                             ;; clock; nil is the JVM's
+                                             :clock (:matrix-clock opts)})]
+              (record/section {:plan plan :run run :group group}))
+            (catch Throwable t
+              ;; R3: an interrupt caught here keeps its flag, so the stop
+              ;; the run was asked for still lands after the reports.
+              (when (interrupt/interrupt? t)
+                (interrupt/restore-flag!))
+              (record/aborted {:plan plan :group group :timing (plan-timing config plan)} t))))))))
 
 (defn- teardown-entry
   "Marker-shaped record of one :stop throw (see teardown-marker ::entry)."
@@ -2055,7 +2470,10 @@
                    ;; today) verifies against the default registry
                    (or (nil? start-result)
                        (s/valid? :shiftlefter.runner.setup/start-result start-result)))
-          (setup/verify-declared-registry decls (:adapter-registry start-result)))]
+          ;; sl-j2c3: what is verified is what the group will run with,
+          ;; the returned registry laid over the defaults
+          (setup/verify-declared-registry
+           decls (setup/live-registry (:adapter-registry start-result))))]
     (cond
       ;; Both :start failure branches ride report-planning-error! like every
       ;; sibling failure path in this fn (parse/filter/compile) — before
@@ -2126,7 +2544,12 @@
             (assoc :group-label label :error err)))
 
       :else
-      (let [{:keys [adapter-registry stop]} start-result
+      (let [{:keys [stop]} start-result
+            ;; sl-j2c3: the registry :start returned is laid over the
+            ;; defaults, by adapter name, whole entry. A built-in it left
+            ;; out is still there; one it names is replaced. This is the
+            ;; ONE place a group's returned registry enters the run.
+            adapter-registry (setup/live-registry (:adapter-registry start-result))
             ;; sl-e0ml part a: dry-run binds against the DECLARED shapes —
             ;; the preview registry is the default overlaid with the group's
             ;; declarations. Live runs keep threading the live registry
@@ -2141,10 +2564,10 @@
                 (report-undeclared-registry! run-id opts label))
             ;; sl-xjx0 (Warden W20): builtin-name overrides that silently
             ;; drop the default entry's runtime keys — warn unless the
-            ;; declaration records the drop as deliberate. Registry
-            ;; MEMBERSHIP (removed defaults included) is owned by the exact
-            ;; bound-adapter check below (sl-kkoh; the removal warn arm was
-            ;; deleted caller-less at sl-k1pv).
+            ;; declaration records the drop as deliberate. An adapter
+            ;; name NO registry carries is the exact bound-adapter check's
+            ;; to report, below (sl-kkoh); a built-in cannot be missing
+            ;; (sl-j2c3).
             _ (when adapter-registry
                 (report-lossy-overrides!
                  run-id opts label
@@ -2234,7 +2657,15 @@
                                    (cond-> (dry-run-edn-summary
                                             run-id (:run-seed opts)
                                             plans diagnostics label filtered-count
-                                            (:dry-run/reports-not-written opts))
+                                            (:dry-run/reports-not-written opts)
+                                            ;; sl-lqhv: in a single-declared-
+                                            ;; group stream this summary IS the
+                                            ;; invocation's one form, so the
+                                            ;; matrix record rides it; a
+                                            ;; declared-multi stream carries it
+                                            ;; on the invocation aggregate.
+                                            (when-not (:multi-group? opts)
+                                              (matrix-record opts config (:matrix-plan opts))))
                                      (:multi-group? opts)
                                      (assoc :group/label label
                                             :group/index group-index))))
@@ -2242,6 +2673,11 @@
                                  :group-label label :plans plans})
 
                               :else
+                              ;; sl-5ns1/sl-beaw: the derived denials run
+                              ;; inside this stage when this is the matrix's
+                              ;; group (the last selected one), before its
+                              ;; :stop and before its :run-end — even when
+                              ;; the group's scenarios failed.
                               (-> (execute-and-report-stage
                                    run-id inner-opts bus config features
                                    all-pickles filtered-count plans diagnostics
@@ -2249,6 +2685,15 @@
                                   (assoc :group-label label))))))))))
               (catch Throwable t
                 {::crashed t}))
+            ;; sl-ylf1: a throw from no scenario (a run-end report write, a
+            ;; stage) has armed nothing, so the record would wait for
+            ;; execute!'s epilogue — after :stop. Arm it here: crash! writes
+            ;; the record and prints its block BEFORE any clean-up (sl-vkrq
+            ;; V1), as a coordinator throw does. A crash a scenario already
+            ;; armed stays the primary record, untouched.
+            _ (when-let [t (::crashed body-result)]
+                (when-not (abort/crashed?)
+                  (abort/crash! t nil)))
             ;; :stop runs even when the body failed or threw — the same
             ;; guarantee the old finally gave.
             stop-error (when stop
@@ -2315,10 +2760,16 @@
    after it a `:skipped` row (the sl-78u4 did-not-run word) carrying
    `:crashed-by`, and the summary is `:status :crashed` with the `:crash`
    record — the same three fields the JUnit sl-crash body carries (plus
-   `:scenario`, which both markers render since sl-n6io)."
+   `:scenario`, which both markers render since sl-n6io).
+
+   `not-run` (sl-gv9l (a), optional) is the derived-denials :not-run record
+   when the matrix's group never reached its scenarios; it rides the
+   summary as `:matrix`, rendered as the page's derived-denials line."
   ([run-id opts config results exit-code halted]
-   (write-invocation-report! run-id opts config results exit-code halted nil))
+   (write-invocation-report! run-id opts config results exit-code halted nil nil))
   ([run-id opts config results exit-code halted crash-info]
+   (write-invocation-report! run-id opts config results exit-code halted crash-info nil))
+  ([run-id opts config results exit-code halted crash-info not-run]
    (when-let [html-path (resolve-html-path opts config)]
      (let [run-dir (some :results-dir results)
            {:keys [record crashed-group never-started]} crash-info
@@ -2366,10 +2817,50 @@
                               ;; invocation-level halt line too.
                               halted (assoc :halted halted)
                               ;; sl-8orx: the crash line, same idiom.
-                              record (assoc :crash record))}]
+                              record (assoc :crash record)
+                              ;; sl-gv9l (a): the matrix's group never reached
+                              ;; its scenarios — the contents page says so.
+                              not-run (assoc :matrix not-run))}]
        (report-html/write-invocation-toc!
         (when run-dir (str (fs/path run-dir "report.html")))
         html-path island)))))
+
+;; sl-foms: the abort marker write rides the crash markers' guard.
+(declare guarded-marker-write!)
+
+(defn- write-not-run-surfaces!
+  "sl-gv9l (a): the derived-denials :not-run record (the matrix's setup
+   group never reached its scenarios) on the report files, beside stderr
+   and --edn:
+   - JUnit: the derived-denials suite, one skipped testcase 'derived
+     denials not run: <why>' (junit/write-not-run-marker!).
+   - HTML, one filtered group: the page at the stable path carries it as
+     the summary's :matrix — the group's planning-failure page when it
+     wrote one (its diagnostics kept), else that page's shape over the
+     group's error (J5: a :start that threw, an abort before :start, left
+     no page at all). A multi-group run's contents page takes it in
+     write-invocation-report!.
+   Each write rides guarded-marker-write!: a failure is one stderr line."
+  [run-id opts config multi? exit-code halted {:keys [result section]}]
+  (let [fallback-ctx (run-start-ctx run-id opts config 0 nil (run-start-timestamp))]
+    (when-let [junit-path (resolve-junit-path opts config)]
+      (guarded-marker-write!
+       "junit"
+       #(report-junit/write-not-run-marker! junit-path (:junit-shared-state opts) section fallback-ctx)))
+    (when-not multi?
+      (when-let [html-path (resolve-html-path opts config)]
+        (guarded-marker-write!
+         "html"
+         #(let [{:keys [run-ctx diagnostics summary]}
+                (or (some-> (:html-planning-page opts) deref)
+                    {:run-ctx fallback-ctx
+                     :diagnostics (when-let [err (:error result)] {:errors [err]})
+                     :summary (cond-> {:run-id run-id
+                                       :exit-code exit-code
+                                       :status (verdict/exit-code->status exit-code)}
+                                halted (assoc :halted halted))})]
+            (report-html/write-planning-failure!
+             html-path run-ctx diagnostics (assoc summary :matrix section))))))))
 
 (defn- run-with-setups!
   "Drive the suite through all setup groups in declared order.
@@ -2419,6 +2910,26 @@
 
       :else
       (let [filtered (setup/filter-setups-by-cli-paths setups (:ok cli-result) setup-base-dir)
+            ;; sl-lqhv: the derived-denials plan is built here, once per
+            ;; invocation, and rides opts: the single-group EDN summary
+            ;; attaches it, the console prints it after the group loop.
+            ;; Dry-run only (stage 1 plans; it executes nothing). It reads
+            ;; no feature file (sl-xl0c): the glossaries and the
+            ;; expectations file are its whole input.
+            matrix-plan (when (and (:denials opts) (not (:skip-denials opts)))
+                          (derived-matrix opts config))
+            ;; sl-5ns1: on a LIVE run the matrix executes inside the LAST
+            ;; selected group, before its :stop (run-matrix-in-scope!); the
+            ;; group is named here so the stage knows it is the one — under
+            ;; --skip-denials too, so the skipped record lands there.
+            opts (cond-> opts
+                   matrix-plan (assoc :matrix-plan matrix-plan)
+                   (:denials opts) (assoc :matrix-group (or (:label (last filtered)) "<unlabeled>")
+                                          ;; sl-llzq: the scheduling key — the
+                                          ;; same declared index run-group! gets
+                                          :matrix-group-index (when (seq filtered)
+                                                                (setup/declared-index (last filtered)
+                                                                                      (dec (count filtered))))))
             ;; Selection preflight (sl-7c7i): parse + tag-filter every
             ;; narrowed group WITHOUT running any :start. Empty selection
             ;; must be a pre-execution planning error (2 is pre-execution
@@ -2454,13 +2965,17 @@
                 ;; the invocation TOC's — per-group stable copies are
                 ;; suppressed and planning-failure pages are stashed for the
                 ;; epilogue. Single remaining group: byte-identical to today.
-                opts (cond-> opts
+                opts (cond-> (assoc opts
+                                    ;; sl-xjx0 (Warden W7): one JUnit state
+                                    ;; for the whole invocation; sl-foms:
+                                    ;; for a single group too, so an abort
+                                    ;; in its :stop can still be written.
+                                    :junit-shared-state
+                                    (atom {:scenarios [] :run-ctx nil}))
                        multi? (assoc :suppress-stable-html-copy true
-                                     :html-failure-stash (atom [])
-                                     ;; sl-xjx0 (Warden W7): one JUnit state
-                                     ;; for the whole invocation.
-                                     :junit-shared-state
-                                     (atom {:scenarios [] :run-ctx nil}))
+                                     :html-failure-stash (atom []))
+                       ;; sl-gv9l (a): the one group's planning page, kept
+                       (not multi?) (assoc :html-planning-page (atom nil))
                        ;; sl-pwbp: the absent-unless-multi gate — group
                        ;; identity keys and the invocation aggregate form
                        ;; exist only when this flag does.
@@ -2538,7 +3053,25 @@
                            (when-let [record (some-> halt-gate deref)]
                              (assoc record :group/label
                                     (some #(when (-> % :result :halted) (:group-label %))
-                                          results))))]
+                                          results))))
+                ;; sl-5ns1 (Tower pin P3b): a live run whose matrix group never
+                ;; reached its scenarios (its :start failed, a planning error,
+                ;; skipped by a halt) ran no matrix — the :not-run record.
+                ;; sl-gv9l (a): it reaches every surface — JUnit and HTML here,
+                ;; stderr / --edn below.
+                not-run (when (and (not dry-run?) (:denials opts))
+                          (let [gi (:matrix-group-index opts)
+                                ;; sl-llzq: found by index — an earlier group with
+                                ;; the same label must not stand in for it
+                                r (some #(when (= gi (:group-index %)) %) results)]
+                            (when-not (:matrix r)
+                              {:result r
+                               :section (record/not-run
+                                         (:matrix-group opts)
+                                         (cond
+                                           (nil? r) :group-did-not-run
+                                           (= :skipped (:status r)) :group-skipped
+                                           :else :group-planning-failed))})))]
             ;; sl-617t (fold-in C1, fit-pass P1): the FINAL invocation-level
             ;; writes begin here — every group has returned and its own
             ;; reports (and the per-group-end JUnit re-materialization) are
@@ -2546,8 +3079,31 @@
             ;; crash marker written now would race these writers and leave
             ;; the 8orx shape (a current, partial file beside exit 3).
             (when (abort/requested?) (abort/finalizing!))
+            ;; sl-foms: the invocation's JUnit says the run was aborted,
+            ;; wherever the abort landed (a group's own :run-end carries it
+            ;; when it cut a suite; between groups, only this write can).
+            (when (and (not dry-run?) (= :aborted (:reason halted)))
+              (when-let [junit-path (resolve-junit-path opts config)]
+                (guarded-marker-write!
+                 "junit"
+                 #(report-junit/write-abort-marker!
+                   junit-path (:junit-shared-state opts) halted
+                   (run-start-ctx run-id opts config 0 nil (run-start-timestamp))))))
+            (when not-run
+              (write-not-run-surfaces! run-id opts config multi? exit-code halted not-run))
             (when (and multi? (not dry-run?))
-              (write-invocation-report! run-id opts config results exit-code halted))
+              (write-invocation-report! run-id opts config results exit-code halted nil
+                                        (:section not-run)))
+            ;; sl-lqhv: the derived-denials plan, once per invocation, AFTER
+            ;; every group's own dry-run block (R6 schedules the cells last).
+            (when (and dry-run? (not (:edn opts)))
+              (print-matrix! opts (:matrix-plan opts)))
+            ;; The :not-run record on stderr and (--edn) as a supplementary
+            ;; form, since no executed summary exists to carry it.
+            (when-let [section (:section not-run)]
+              (if (:edn opts)
+                (report-edn/prn-summary {:run/id run-id :group (:matrix-group opts) :matrix section})
+                (print-matrix-block! section)))
             ;; sl-a7sx W23: the setup path is one invocation = one notice,
             ;; after every group's dry-run line (console mode only).
             (when (and dry-run? (not (:edn opts)))
@@ -2565,6 +3121,12 @@
                 run-id (:run-seed opts) exit-code results
                 {:dry-run? dry-run?
                  :halted halted
+                 ;; sl-pc58: nil unpaced (and always nil on a dry run).
+                 :step-delay-ms (:run-step-delay-ms opts)
+                 ;; sl-lqhv: the derived-denials plan rides the ONE
+                 ;; per-invocation form of a declared-multi stream (the
+                 ;; dry run's record; a live record rides its group's).
+                 :matrix (when dry-run? (matrix-record opts config (:matrix-plan opts)))
                  ;; sl-alha (Warden W32): the invocation's run dir,
                  ;; config-root-relative like the group rows' own
                  ;; :run/results-path; nil (absent) when no group made one.
@@ -2590,6 +3152,92 @@
               (some :results-dir results)
               (assoc :results-dir (some :results-dir results)))))))))
 
+(defn- stack-string
+  "A throwable's stack trace as one string (sl-vkrq F1)."
+  [^Throwable t]
+  (let [sw (java.io.StringWriter.)]
+    (.printStackTrace t (java.io.PrintWriter. sw))
+    (str sw)))
+
+(defn- other-crashes
+  "Every crash of the run EXCEPT `t`, the one the record's headline shows
+   (sl-gvuy): the registry's first crash and its `:also`, minus `t` by
+   identity. The two orders differ — the registry keeps the crash that
+   RECORDED first, the scheduler rethrows the one it TOOK first — so
+   naming 'the others' by identity, not by position, is what keeps every
+   crash on the record exactly once."
+  [^Throwable t {:keys [throwable scenario also]}]
+  (->> (cons {:throwable throwable :scenario scenario} also)
+       (filter :throwable)
+       (remove #(identical? t (:throwable %)))
+       vec))
+
+(defn- headline-scenario
+  "The scenario the rethrown `t` escaped from, when the registry kept it."
+  [^Throwable t {:keys [throwable scenario also]}]
+  (:scenario (first (filter #(identical? t (:throwable %))
+                            (cons {:throwable throwable :scenario scenario} also)))))
+
+(defn- also-crashed-data
+  "Every OTHER crash of the run (sl-gvuy): `[{:exception-class :message
+   :scenario}]`, EDN-native — each worker's crash is on the record, not
+   only the first one."
+  [others]
+  (reporter/scrub
+   (mapv (fn [{:keys [^Throwable throwable scenario]}]
+           (cond-> {:exception-class (.getName (class throwable))
+                    :message (ex-message throwable)}
+             scenario (assoc :scenario scenario)))
+         others)))
+
+(defn- crash-cleanup-data
+  "The crash's cleanup outcomes as EDN-native data (sl-lsg6, Warden 0.5.8):
+   the engine records hook results and errors as they came, and a hook
+   error carries its throw's ex-data, which may hold anything (an
+   #object, a record). Scrubbed here, the one projection both the EDN
+   crash form and the markers read, so the crash form stays readable on
+   exactly the run a CI consumer needs it. Already-EDN data is untouched
+   (`reporter/scrub`'s identity fast path)."
+  [cleanup]
+  (reporter/scrub (vec cleanup)))
+
+(def ^:private crash-key-order
+  "The order a crash record's keys print in. The record's readers match the
+   sl-8orx fields first and the stack LAST (its text carries the
+   exception's own braces); a map of more than eight keys built by `assoc`
+   is a hash map with no order, so the record is rebuilt in this order."
+  [:type :exception-class :message :run-id :scenario :group/label :group/index
+   :in-flight :not-started :cleanup :also-crashed :completed-unreported :stack])
+
+(defn- in-crash-order
+  "`m` as an array map in `crash-key-order`; unknown keys after the known
+   ones, before nothing (the stack stays last)."
+  [m]
+  (let [known (filter #(contains? m %) crash-key-order)
+        stack? (contains? m :stack)
+        known (remove #{:stack} known)
+        others (remove (set crash-key-order) (keys m))
+        ks (concat known others (when stack? [:stack]))]
+    (apply array-map (mapcat (fn [k] [k (get m k)]) ks))))
+
+(defn- held-envelopes
+  "sl-jgnx (b): the envelopes of scenarios that FINISHED before the crash
+   but still sat in the plan-order buffer behind an earlier scenario, so
+   no reporter saw them. A read of the buffer (`make-ordered-release`'s
+   `:held-envelopes`); nil outside a parallel run."
+  [surfaces]
+  (when-let [read (:held-envelopes surfaces)]
+    (not-empty (read))))
+
+(defn- unreported-summary
+  "One finished-before-the-crash scenario as the crash record names it."
+  [env]
+  (let [p (get-in env [:plan :plan/pickle])]
+    {:scenario {:name (:pickle/name p)
+                :source-file (:pickle/source-file p)
+                :line (get-in p [:pickle/location :line])}
+     :status (:status env)}))
+
 (defn- crash-record
   "sl-8orx: the three fields both crash markers carry (JUnit sl-crash body,
    HTML TOC :crash record) so a reader can match the artifacts; the EDN
@@ -2599,11 +3247,29 @@
    callback, a stage, the epilogue), which has no scenario to name. Both
    markers render it (sl-n6io): the JUnit body's `scenario:` line and the
    HTML crash line's 'in scenario' clause."
-  [run-id ^Throwable t scenario]
-  (cond-> {:exception-class (.getName (class t))
-           :message (ex-message t)
-           :run-id run-id}
-    scenario (assoc :scenario scenario)))
+  ([run-id t scenario] (crash-record run-id t scenario nil))
+  ([run-id ^Throwable t scenario held]
+   (let [{:keys [in-flight not-started cleanup] :as crash} (abort/crash-state)
+         others (when crash (other-crashes t crash))]
+     (in-crash-order
+     (cond-> {:exception-class (.getName (class t))
+              :message (ex-message t)
+              :run-id run-id}
+       scenario (assoc :scenario scenario)
+       ;; sl-vkrq V1: every scenario in flight at the crash, with its step
+       ;; (`{:scenario {:name :source-file :line} :steps n :step {:index :text}}`),
+       ;; the plans the gate kept from starting (F2), and — on the
+       ;; epilogue's rewrite — the cleanup outcomes appended. F1: the stack,
+       ;; so the record does not depend on the process that is about to
+       ;; exit — LAST, because its text carries the exception's own braces
+       ;; and the readers match the three sl-8orx fields before it.
+       (some? in-flight) (assoc :in-flight (mapv #(select-keys % [:scenario :steps :step]) in-flight))
+       (some? not-started) (assoc :not-started not-started)
+       (seq cleanup) (assoc :cleanup (crash-cleanup-data cleanup))
+       (seq others) (assoc :also-crashed (also-crashed-data others))
+       ;; sl-jgnx (b): finished before the crash, never reported.
+       (seq held) (assoc :completed-unreported (mapv unreported-summary held))
+       :always (assoc :stack (stack-string t)))))))
 
 (defn- guarded-marker-write!
   "Run one crash-marker write. A marker write can itself fail (reporter
@@ -2632,7 +3298,8 @@
    are write-crash-markers!'s other branch (sl-o26v)."
   [run-id config {:keys [opts filtered multi? crashed-scenario]} completed t]
   (when (and multi? (not (:dry-run opts)))
-    (let [record (crash-record run-id t crashed-scenario)
+    (let [held (held-envelopes (some-> (:crash-surfaces opts) deref))
+          record (crash-record run-id t crashed-scenario held)
           position (count completed)
           crashing (nth filtered position nil)
           group-row (fn [group pos]
@@ -2643,14 +3310,15 @@
                               (fn [i group] (group-row group (+ position 1 i)))
                               (drop (inc position) filtered)))
           fallback-ctx (run-start-ctx run-id opts config 0 nil (run-start-timestamp))
-          toc-record (cond-> record
-                       crashed-group (assoc :group/label (:label crashed-group)
-                                            :group/index (:index crashed-group)))]
+          toc-record (in-crash-order
+                      (cond-> record
+                        crashed-group (assoc :group/label (:label crashed-group)
+                                             :group/index (:index crashed-group))))]
       (when-let [junit-path (resolve-junit-path opts config)]
         (when-let [state (:junit-shared-state opts)]
           (guarded-marker-write!
            "junit"
-           #(report-junit/write-crash-marker! junit-path state record fallback-ctx))))
+           #(report-junit/write-crash-marker! junit-path state record fallback-ctx held))))
       (guarded-marker-write!
        "html"
        #(write-invocation-report! run-id opts config completed 3 nil
@@ -2680,22 +3348,31 @@
                   junit-path junit-state html-path html-primary html-state]
            :as surfaces}
    ^Throwable t]
+  ;; sl-vkrq: the recorder runs on the crashing WORKER's thread, before the
+  ;; coordinator's :on-scenario-crash has stamped the surfaces — the crash
+  ;; registry names the scenario first.
+  (let [crashed-scenario (or crashed-scenario (:scenario (abort/crash-state)))]
   (when (and surfaces (not (:dry-run opts)))
     (if multi?
       (write-crash-artifacts! run-id config {:opts opts :filtered filtered :multi? true
                                              :crashed-scenario crashed-scenario}
                               (or completed []) t)
-      (let [record (cond-> (crash-record run-id t crashed-scenario)
-                     (:group-label opts) (assoc :group/label (:group-label opts)))
+      (let [held (held-envelopes surfaces)
+            record (in-crash-order
+                    (cond-> (crash-record run-id t crashed-scenario held)
+                      (:group-label opts) (assoc :group/label (:group-label opts))))
             fallback-ctx (run-start-ctx run-id opts config 0 nil (run-start-timestamp))]
         (when (and junit-path junit-state)
           (guarded-marker-write!
            "junit"
-           #(report-junit/write-crash-marker! junit-path junit-state record fallback-ctx)))
+           #(report-junit/write-crash-marker! junit-path junit-state record fallback-ctx held)))
         (when (and html-path html-state)
           (guarded-marker-write!
            "html"
-           #(let [state @html-state
+           ;; sl-jgnx (b): a scenario that finished but was held in the
+           ;; plan-order buffer is on the page too, in plan order after
+           ;; what was reported.
+           #(let [state (update @html-state :scenarios (fnil into []) held)
                   scenarios (:scenarios state)
                   counts (frequencies (map :status scenarios))]
               (report-html/write-crash-page!
@@ -2706,7 +3383,50 @@
                 :status :crashed
                 :crash record
                 :counts (merge {:passed 0 :failed 0 :pending 0 :skipped 0}
-                               (select-keys counts [:passed :failed :pending :skipped :error]))}))))))))
+                               (select-keys counts [:passed :failed :pending :skipped :error]))})))))))))
+
+(defn- crash-cleanup-lines
+  "The stderr lines under 'Runner crash:' that say what the crash's
+   cleanup did (sl-vkrq, groom items 4 + 5): one per in-flight scenario —
+   cleaned, failed (the first error named), or still running at exit with
+   its step — and the never-started count. Nothing when no scenario was
+   in flight."
+  [{:keys [cleanup not-started in-flight]} others]
+  (let [where (fn [{:keys [scenario]}]
+                (str (:name scenario)
+                     (when (:source-file scenario)
+                       (str " (" (:source-file scenario) ":" (:line scenario) ")"))))
+        how (fn [{:keys [crashed? stopped? after-step steps ran-to]}]
+              (cond
+                crashed? "the crashed scenario: Afters and capabilities"
+                stopped? (str "stopped after step " after-step " of " steps
+                              "; Afters and capabilities")
+                :else (str "ran to " (name (or ran-to :a-verdict))
+                           " before the stop was seen; Afters and capabilities")))
+        entry-line (fn [{:keys [status steps at-step hook-errors hooks capability-cleanup] :as e}]
+                     (case status
+                       :running (str "  still running at exit: " (where e)
+                                     (when at-step (str " at step " (:index at-step) " of " steps
+                                                        ": " (:text at-step))))
+                       :cleaned (str "  cleaned up: " (where e) " (" (how e) ")")
+                       (str "  cleanup failed: " (where e) " (" (how e) ") — "
+                            (or (:message (first hook-errors))
+                                (some #(when (and (= :after (:phase %)) (= :failed (:status %)))
+                                         (-> % :error :message))
+                                      hooks)
+                                (:error capability-cleanup)
+                                (some #(when (= :close-failed (:action %)) (:error %))
+                                      (:cleaned capability-cleanup))
+                                "see the crash record"))))]
+    (cond-> (into (mapv (fn [{:keys [^Throwable throwable] :as a}]
+                          (str "  also crashed: " (where a) " — "
+                               (.getName (class throwable)) ": " (ex-message throwable)))
+                        others)
+                  (mapv entry-line cleanup))
+      (and (seq in-flight) (empty? cleanup))
+      (conj (str "  " (count in-flight) " scenario(s) were in flight; no cleanup outcome was recorded"))
+      (and (some? not-started) (pos? not-started))
+      (conj (str "  " not-started " scenario(s) never started")))))
 
 (defn- report-crash!
   "execute!'s crash surface: the EDN crash form (under --edn) or the
@@ -2719,11 +3439,30 @@
    stderr line under 'Runner crash:'."
   [run-id opts run-seed ^Throwable t]
   (let [exit-code 3
-        scenario (some-> opts :crash-surfaces deref :crashed-scenario)
-        error (cond-> {:type :runner/crash
+        crash (abort/crash-state)
+        scenario (or (some-> opts :crash-surfaces deref :crashed-scenario)
+                     (when crash (headline-scenario t crash))
+                     (:scenario crash))
+        {:keys [in-flight not-started cleanup]} crash
+        others (when crash (other-crashes t crash))
+        held (held-envelopes (some-> opts :crash-surfaces deref))
+        error (in-crash-order
+               (cond-> {:type :runner/crash
                        :message (ex-message t)
                        :exception-class (.getName (class t))}
-                scenario (assoc :scenario scenario))]
+                scenario (assoc :scenario scenario)
+                ;; sl-vkrq: what was in flight, what never started, and how
+                ;; the cleanup went — the same fields the markers carry.
+                (some? in-flight) (assoc :in-flight (mapv #(select-keys % [:scenario :steps :step]) in-flight))
+                (some? not-started) (assoc :not-started not-started)
+                (seq cleanup) (assoc :cleanup (crash-cleanup-data cleanup))
+                ;; sl-gvuy: every later crash of the run, kept.
+                (seq others) (assoc :also-crashed (also-crashed-data others))
+                ;; sl-jgnx (b): finished before the crash, never reported.
+                (seq held) (assoc :completed-unreported (mapv unreported-summary held))
+                ;; F1: the stack on the in-process result and the EDN form
+                ;; too, last (its text carries the exception's own braces).
+                :always (assoc :stack (stack-string t))))]
     (when (:edn opts)
       (report-edn/prn-summary
        (report-edn/build-summary run-id exit-code nil
@@ -2735,6 +3474,16 @@
         (when scenario
           (println (str "  in scenario: " (:name scenario)
                         " (" (:source-file scenario) ":" (:line scenario) ")")))
+        ;; sl-vkrq: the cleanup outcomes, appended under the crash line.
+        (doseq [line (crash-cleanup-lines crash others)]
+          (println line))
+        ;; sl-jgnx (b): a scenario that finished but was still waiting its
+        ;; turn in the plan-order buffer, which no reporter saw.
+        (doseq [{:keys [scenario status]} (map unreported-summary held)]
+          (println (str "  finished before the crash: " (:name scenario)
+                        (when (:source-file scenario)
+                          (str " (" (:source-file scenario) ":" (:line scenario) ")"))
+                        ": " (some-> status name))))
         (when (:verbose opts)
           (.printStackTrace t *err*))))
     {:exit-code exit-code
@@ -2769,11 +3518,19 @@
    - :html - HTML report output path (sl-muq9); wins over the config
      mirror [:runner :report :html]
    - :dry-run - stop after binding, don't execute
+   - :skip-denials - (sl-beaw, CLI ONLY — never a config mirror) run
+     without the derived-denials matrix: no plan built, no browser opened;
+     the record on every surface says `matrix skipped by filter`. The
+     expectations file is still read and validated (a broken file is a
+     planning error whatever the mode). Inert without the file.
    - :hold-unplannable - (sl-6wh9, CLI ONLY — never a config mirror)
      deselect at planning every scenario that would exit 2 for a
      scenario-level reason (undefined/ambiguous step, consumed-without-
-     producer); the rest runs with its ordinary verdict; held scenarios
-     ride :held + :counts :held on every surface
+     producer, an :error-level vocabulary issue — sl-gsua); the rest runs
+     with its ordinary verdict; held scenarios ride :held + :counts :held
+     on every surface, each entry naming what held it
+   - :take-costumes - (sl-3j7c, CLI ONLY) set of costume names this run may
+     wear although a person opened them; others open by hand are refused
    - :edn - output EDN summary to stdout
    - :verbose - verbose console output
    - :no-color - disable ANSI colors
@@ -2818,10 +3575,23 @@
         bus (events/make-memory-bus)
         report-opts (select-keys opts [:verbose :no-color])
         ;; sl-o26v: the one crash epilogue (see its registration below).
-        markers-written (atom false)
+        ;; sl-vkrq: the markers are written TWICE on a crash — first by the
+        ;; recorder the instant the crash is armed (evidence before any
+        ;; cleanup, V1), then by the epilogue with the cleanup outcomes
+        ;; appended. Same atomic path; the second write only adds.
+        ;; A write happens only when the record CHANGED since the last one
+        ;; (the fingerprint is the crash state minus the throwable): two
+        ;; epilogue calls with nothing new between them — a cold second
+        ;; strike followed by a throw — write once, as before (sl-o26v).
+        written-for (atom ::never)
+        write-markers! (fn [^Throwable t]
+                         (let [fingerprint (some-> (abort/crash-state) (dissoc :throwable))]
+                           (when (not= fingerprint @written-for)
+                             (reset! written-for fingerprint)
+                             (write-crash-markers! run-id @(:crash-surfaces opts) t))))
+        crash-recorder! (fn [{:keys [throwable]}] (write-markers! throwable))
         crash-epilogue! (fn [^Throwable t]
-                          (when (compare-and-set! markers-written false true)
-                            (write-crash-markers! run-id @(:crash-surfaces opts) t))
+                          (write-markers! t)
                           (report-crash! run-id opts @run-seed-state t))]
     (binding [wardrobe/*project-context* project-context]
       (try
@@ -2838,12 +3608,18 @@
         ;; report itself runs on every call because the outer catch must
         ;; return its exit-3 map (D5).
         (abort/register-crash-epilogue! crash-epilogue!)
+        (abort/register-crash-recorder! crash-recorder!)
+        ;; sl-3j7c: the run in flight, for costume custody — a costume open
+        ;; by hand is refused unless named in :take-costumes, and the run's
+        ;; worn-by locks are released in the finally below.
+        (costume-custody/begin-run! run-id (:take-costumes opts))
         ;; sl-yvaz: announce (and, on real runs, clear) a prior run's dirty
         ;; teardown marker before anything else happens.
         (announce-prior-teardown! run-id opts)
         (let [[s1 d1] (if-let [opt-err (or (max-parallel-error opts)
                                            (capture-opt-error opts)
-                                           (seed-opt-error opts))]
+                                           (seed-opt-error opts)
+                                           (step-delay-opt-error opts))]
                         ;; Strict execute!-boundary validation (sl-q9wp,
                         ;; sl-3q9r, sl-08f7): malformed opts ride the
                         ;; planning-error path, like :tag-filter.
@@ -2858,22 +3634,19 @@
                   ;; sl-08f7 final seed resolution: CLI > config > candidate.
                   ;; One seed per invocation — threaded via opts to both
                   ;; pipelines, so every group summary records the same one.
-                  ;; A malformed config seed inerts with a warning (the
-                  ;; bad-config-value posture from resolve-capture), never
-                  ;; silently becomes the run's seed.
+                  ;; A malformed config seed never gets here: since sl-ct0v
+                  ;; (the Chair 11-24) normalize refuses it, exit 2 — a run
+                  ;; reproducing a seed never quietly runs another.
                   cfg-seed (get-in config [:runner :seed])
-                  cfg-seed (if (and (some? cfg-seed)
-                                    (not (and (int? cfg-seed) (pos? cfg-seed))))
-                             (do (when-not (:edn opts)
-                                   (binding [*out* *err*]
-                                     (println (str "Config warning: ignoring invalid"
-                                                   " [:runner :seed] " (pr-str cfg-seed)
-                                                   " — must be a positive integer"))))
-                                 nil)
-                             cfg-seed)
                   opts (assoc opts :run-seed
                               (or (:seed opts) cfg-seed (:run-seed opts)))
                   _ (reset! run-seed-state (:run-seed opts))
+                  ;; sl-pc58: the pace, resolved once (flag > config), nil
+                  ;; when unpaced — the engine, run-ctx and every summary
+                  ;; read this one key.
+                  opts (if-let [d (resolve-step-delay opts config)]
+                         (assoc opts :run-step-delay-ms d)
+                         (dissoc opts :run-step-delay-ms))
                   ;; sl-a7sx (Warden W23): resolve the declared reports
                   ;; (flag OR config) once, here, where the resolved config
                   ;; is first in hand — both pipelines' dry-run branches
@@ -2886,21 +3659,46 @@
                   ;; Stage 1b: load this project's intents glossary into
                   ;; intent-state before any features run, so the browser step
                   ;; path resolves nested addresses against the right glossary.
-                  [s-int d-int] (load-intents-stage run-id opts config)]
+                  ;; sl-ylf1 fold-in: an unwritable report path stops the
+                  ;; run here, exit 2, before setup.clj and any :start.
+                  [s-int d-int] (or (report-paths-stage run-id opts config)
+                                    (load-intents-stage run-id opts config))]
               (if (= :exit s-int) d-int
                 (let [;; Setup-aware branch (sl-dbu): load setup.clj if present.
                       ;; If found, it owns the feature plan — bypass discovery and
                       ;; the single-suite pipeline; loop over groups instead.
                       [s-setup d-setup] (load-setup-stage run-id opts config)
+                      [s-setup d-setup] (if (= :exit s-setup)
+                                          [s-setup d-setup]
+                                          (or (held-adapter-errors-stage
+                                               run-id opts (:held-adapter-errors d1)
+                                               (:setups d-setup))
+                                              [s-setup d-setup]))
                       ;; Hooks registry (sl-esq): loaded once, threaded via opts
                       ;; into BOTH pipelines' compile-suite-stage.
+                      ;; sl-aeyv: the group-1 project check, ONE call —
+                      ;; the same one `sl orient` makes — that the hooks
+                      ;; and expectations stages report from
+                      checks (when-not (= :exit s-setup)
+                               (project-checks/project-files
+                                (:project-context opts) config
+                                {:intents (loaded-intents)
+                                 :relativize (matrix-relativizer opts)}))
                       [s-hooks d-hooks] (when-not (= :exit s-setup)
-                                          (load-hooks-stage run-id opts config))
-                      opts (cond-> opts d-hooks (assoc :hooks-registry d-hooks))]
+                                          (load-hooks-stage run-id opts checks))
+                      opts (cond-> opts d-hooks (assoc :hooks-registry d-hooks))
+                      ;; Expectations (sl-lqhv): read + validated once, before
+                      ;; either pipeline — a broken file is exit 2 before any
+                      ;; :start; the loaded file rides opts as :denials.
+                      [s-exp d-exp] (when-not (or (= :exit s-setup) (= :exit s-hooks))
+                                      (load-expectations-stage run-id opts checks))
+                      opts (cond-> opts d-exp (assoc :denials d-exp))]
                   (cond
                     (= :exit s-setup) d-setup
 
                     (= :exit s-hooks) d-hooks
+
+                    (= :exit s-exp) d-exp
 
                     (= :loaded s-setup)
                     (let [[s4 d4] (load-steps-stage run-id opts step-paths)
@@ -2989,7 +3787,12 @@
                                                    :stderr-msg #(println msg)}))
 
                                               (:dry-run opts)
-                                              (let [exit-code 0]
+                                              (let [exit-code 0
+                                                    ;; sl-lqhv: the derived-denials
+                                                    ;; plan; the same whatever the
+                                                    ;; command line selected.
+                                                    matrix-plan (when-not (:skip-denials opts)
+                                                                  (derived-matrix opts config))]
                                                 (when-not (:edn opts)
                                                   (console/print-warnings! diagnostics report-opts)
                                                   (binding [*out* *err*]
@@ -2997,6 +3800,9 @@
                                                   (console/print-held-notice! diagnostics report-opts)
                                                   (console/print-dry-run-plan! plans report-opts)
                                                   (print-dry-run-hooks! (dry-run-hooks-entries plans))
+                                                  ;; sl-lqhv: the derived-denials
+                                                  ;; plan, after the ordinary one.
+                                                  (print-matrix! opts matrix-plan)
                                                   ;; sl-a7sx W23: the classic pipeline
                                                   ;; is one invocation = one notice.
                                                   (print-dry-run-reports-notice!
@@ -3005,16 +3811,25 @@
                                                   (report-edn/prn-summary
                                                    (dry-run-edn-summary run-id (:run-seed opts)
                                                                         plans diagnostics nil filtered-count
-                                                                        (:dry-run/reports-not-written opts))))
+                                                                        (:dry-run/reports-not-written opts)
+                                                                        (matrix-record opts config matrix-plan))))
                                                 {:exit-code exit-code
                                                  :run-id run-id
                                                  :status :dry-run
                                                  :plans plans})
 
                                               :else
-                                              (execute-and-report-stage run-id opts bus config features
-                                                                        all-pickles filtered-count plans diagnostics
-                                                                        allow-pending? report-opts))))))))))))))))))))
+                                              ;; sl-5ns1/sl-beaw: the derived denials
+                                              ;; run inside the stage after the one
+                                              ;; suite (R10: last), before :run-end.
+                                              (execute-and-report-stage
+                                               run-id
+                                               (cond-> opts
+                                                 (and (:denials opts) (not (:skip-denials opts)))
+                                                 (assoc :matrix-plan (derived-matrix opts config)))
+                                               bus config features
+                                               all-pickles filtered-count plans diagnostics
+                                               allow-pending? report-opts))))))))))))))))))))
         ;; Catch any uncaught exceptions → exit 3, through the one seam.
         (catch Throwable t
           (crash-epilogue! t))
@@ -3024,5 +3839,7 @@
         ;; finally (not per-path closes) so unenumerated future exits are
         ;; covered too. bus-close! drains subscribers before returning (q9wp).
         (finally
+          ;; sl-8j8g: the run's costume attaches go with its locks.
+          (costume/end-run!)
           (abort/end-run!)
           (events/bus-close! bus))))))

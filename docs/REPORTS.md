@@ -19,9 +19,12 @@ common misconception up front: **the EDN summary is not a file** — nothing
 like `summary.edn` lands in the run directory. If you want the record on
 disk, redirect stdout (`sl run … --edn > run.edn`).
 
-**JUnit XML** (`--junit-xml PATH`) writes the lossy interop subset — flat
-testsuites/testcase — for native CI ingestion (GitLab, GitHub, Jenkins).
-Wiring and worked pipelines: [Running ShiftLefter in CI](CI.md).
+Each form is one long line. To open it as a person, pretty-print it with
+[babashka](https://babashka.org), so it folds and diffs:
+
+```bash
+bb -e '(run! clojure.pprint/pprint (clojure.edn/read-string (str "[" (slurp "run.edn") "]")))' > run.pretty.edn
+```
 
 **HTML** (`report.html` in the run directory, plus an optional `--html`
 fixed-path copy) is the self-contained human report; it sits beside the
@@ -36,6 +39,10 @@ family — and from FAILED, a verdict), the header's counts row gains an
 shows the `halted after scenario N (<name>): observation failure` line
 under the run meta. The same words appear on the multi-group invocation
 TOC's rows.
+
+**JUnit XML** (`--junit-xml PATH`) writes the lossy interop subset — flat
+testsuites/testcase — for native CI ingestion (GitLab, GitHub, Jenkins).
+Wiring and worked pipelines: [Running ShiftLefter in CI](CI.md).
 
 ## The machine-record contract
 
@@ -125,6 +132,37 @@ resolved triple and the stepdef's `(file:line)`, with `:pattern-src` shown
 only under `-vv` as a `pattern:` sub-line; without the flag the console
 dry-run output is unchanged.
 
+**The derived-denials record.** A project with `sl/expectations.edn`
+carries its access matrix's result as **`:matrix`** — on a live run, on the
+summary form of the scope the matrix ran in (the last `setup.clj` group, or
+the one classic suite), with `:status :ran`; on a dry run, on the one form
+that carries the plan, with `:status :planned` and the same shape minus the
+run half. That form's `:run/exit-code` folds the matrix's verdict in, and
+**`:run/scenario-exit-code`** beside it is the scenarios' alone (present
+only when the fold could differ), so a consumer tells the halves apart
+without arithmetic; `[:matrix :result :exit-code]` is the matrix's own.
+`--skip-denials` leaves `:matrix {:status :skipped :reason :filter …}`;
+a matrix whose group never reached its checks is a supplementary form
+`{:run/id … :group … :matrix {:status :not-run …}}` after the group forms.
+Every key and every value the record may take is documented in the
+`denials-record` agent-doc topic (`sl agent-doc denials-record`), and a test
+holds that page to the code. Absent without the file.
+
+**Planning errors name their line.** An exit-2 summary carries
+**`:planning`** with `:issues` (the step-binding problems), `:counts`, and
+**`:errors`** — every other planning error as `{:type kw :message "…"}`
+plus, when the error was declared somewhere, **`:def-site`**: `{:file "…"}`
+when only the file is known, `{:file "…" :line N}` when the line is too.
+It is the same site the console prints as the `(file:line)` suffix of the
+error line — an `expectations.edn` cell that names an unknown region, a
+user type with a login and no proving page (its `subjects.edn` entry), a
+costume on an interface that cannot wear one, a config lint — so a program
+points at the offending line without parsing the message. `:def-site` is
+absent, never `nil`, on an error that has no declaration site. `:file` is
+the path as the run named it (the plan's own errors config-root-relative,
+a file's read or lint errors by the path the file was read from), so match
+on its tail.
+
 **Poll counts.** A step whose oracle polled (any `poll-until` — the
 builtin browser and SMS oracles, or your own) carries a **`:poll-counts`**
 digest, `{:attempts N :answered N :threw N :observation-throws N}`, summed
@@ -136,11 +174,31 @@ on every step row, and the console's `--verbose` step line renders
 timeout's error data still carries its own digest as before — the failure
 entry's top-level key is the same four counters for the join-free read.
 
+**Stale retries.** An action step (`clicks`, `fills`, `drags` …) whose
+target was a nested collection member that had left the page between being
+found and being used finds the member again and acts once more. The second
+find is by position, so if the list changed the step acted on whatever was
+at that position then. Such a step carries **`:stale-retry`**, a vector of
+the reference strings it found twice (`["Feed.post[2].like"]`). It is
+absent on every other step. On the `--edn` stream the run's summary carries
+**`:stale-retries`**, one entry per such step whether it passed or failed
+(`{:scenario/name … :scenario/id … :step/id … :step/text … :refs […]}`),
+absent when there were none; a failing step's `:failures` entry carries
+`:stale-retry` as well. The HTML report's data island carries `:stale-retry`
+on the step row; the page does not render it yet, and the JUnit file does
+not carry it. The console says nothing unless the step fails. A verification
+step that looked again shows that in its poll counts, not here. This
+happens on the WebDriver backend and on Playwright under `:members :found`;
+under Playwright's default, `:members :current`, a member is never stale, so
+no step carries the mark
+([INSTALL-TIERS.md](INSTALL-TIERS.md), "The `:members` knob").
+
 **Holds.** A scenario the run did not give an unexcused verdict rides
 the **`:held`** vector — one record for every kind, each entry with the
 scenario's name, feature, file and line plus its **`:reason`**:
 `:unplannable` (`--hold-unplannable`; carries `:undefined`/`:ambiguous`
-and, when a binding error held it, `:binding-errors [{:type … :def-site …}]`),
+and, when a vocabulary or binding error held it, `:vocabulary-errors` /
+`:binding-errors [{:type … :def-site …}]`),
 `:wip` and `:skip` (the reserved tags; carry `:tag` and, when the tag had
 a value, `:note`), `:blocked` (a `@blocked=REF` scenario that ran and
 failed as its tag claims; carries `:tag`, `:ref`, `:ref-url` when

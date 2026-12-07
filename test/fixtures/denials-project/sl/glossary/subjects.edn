@@ -1,0 +1,14 @@
+;; sl-lqhv fixture subjects — the session shapes of R6 as re-shaped by the
+;; stage 2 sitting (S9: the costume is a layer; S10: the session is keyed by
+;; interface). guest is anonymous; member wears a costume that IS its login;
+;; admin runs a macro; bot declares nothing (unprovisionable, counted by name).
+{:subjects
+ {:guest  {:desc "Unauthenticated visitor"
+           :session {:web {:auth :none}}}
+  :member {:desc "Signed-in user"
+           :wears :member
+           :instances [:alice]
+           :session {:web {:auth :costume}}}
+  :admin  {:desc "Administrator"
+           :session {:web {:auth {:macro "admin logs in"}}}}
+  :bot    {:desc "A crawler nobody can provision yet"}}}

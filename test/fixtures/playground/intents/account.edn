@@ -1,0 +1,5 @@
+;; Account — parent-anchored (no :root): the parent supplies `.um .account`.
+;; Owns a second-level collection, so every element binds in CSS.
+{:intent "Account"
+ :elements {:username {:bindings {:web {:css ".username"}}}}
+ :collections {:logins {:intent "Login" :selector {:web {:css ".login"}} :cardinality :many}}}

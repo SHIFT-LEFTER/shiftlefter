@@ -5,11 +5,11 @@
    state — what the run will believe, before the run. Both are thin
    renderers over `project-projection/build-projection`, which resolves
    through the run's own config/glossary/intent/stepdef loaders — never a
-   parallel path. Scope: the projection is plan-time and declaration-fed;
-   it cannot see registry mutations a group's `:start` performs live (the
-   declaration grammar cannot express removal), so a listing can drift
-   from a run whose `:start` removes or replaces entries. Parity holes
-   are chartered as sl-j2c3.
+   parallel path. Scope: the projection is plan-time and declaration-fed.
+   Its adapters are the defaults overlaid with the groups' `:adapters`
+   declarations, and that is what a run has too: a group's `:start`
+   registry is laid over the defaults (a built-in can be replaced, never
+   removed) and is verified against the declaration (sl-j2c3).
 
    Contract: `--edn` output is the stable machine surface. The human
    format is EXPLICITLY UNSTABLE — do not parse it.

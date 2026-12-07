@@ -16,6 +16,7 @@
             [clojure.spec.test.alpha :as stest]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [shiftlefter.adapters.registry :as adapters]
             [shiftlefter.runner.core :as core]
             [shiftlefter.events :as events]
             [shiftlefter.runner.setup :as rsetup]))
@@ -1456,7 +1457,9 @@
             yynw tail row): the playwright group's silence gets ITS OWN
             plan-time lint; the etaoin group stays clean — the once-per-run
             registry-level warn could never see this (the kinds ARE
-            contributed by etaoin in the same registry)"
+            contributed by etaoin in the same registry). Playwright itself
+            has had :console since sl-lam0; the registry here takes it away
+            again, standing for any adapter that lacks a kind another has"
     (with-temp-project
       (fn [dir]
         ;; Shifted mode, BUILTIN vocabulary on both groups (sl-s2oa: two
@@ -1493,6 +1496,8 @@
               (run-captured {:paths []
                              :config-path (str (fs/path dir "shiftlefter.edn"))
                              :capture {:console :on-failure}
+                             :adapter-registry (update-in adapters/default-registry
+                                                          [:playwright :capture] dissoc :console)
                              :dry-run true
                              :edn true})
               forms (read-forms out)
@@ -1611,12 +1616,10 @@
           (is (= [:start :stop] @lifecycle-events)
               ":stop ran after the post-compile planning error"))))))
 
-(deftest unbound-removed-default-is-silent
-  (testing "silent-when-certainly-safe (the sl-kkoh behavior change): a
-            configured interface whose DEFAULT adapter is absent from the
-            live registry, but which no bound scenario touches, draws no
-            warn and no error — the config-referenced removal warn no
-            longer fires at the run seam"
+(deftest a-default-left-out-of-the-returned-registry-is-still-there
+  (testing "sl-j2c3: the registry :start returns is laid over the defaults,
+            so a built-in it leaves out is not removed. An interface on
+            :sms-mock that no scenario touches is silent, as before"
     (with-temp-project
       (fn [dir]
         (reset! lifecycle-events [])
@@ -1624,9 +1627,26 @@
                                                  {:extra-interface? true})
               {:keys [result err]} (run-captured opts)]
           (is (= 0 (:exit-code result)))
-          (is (not (str/includes? err "absent from the"))
-              "no removal warn and no bound-adapter error text")
-          (is (not (str/includes? err "sms-mock"))))))))
+          (is (not (str/includes? err "absent from the")))
+          (is (not (str/includes? err "sms-mock")))))))
+  (testing "and a scenario BOUND to an interface on a built-in the returned
+            registry leaves out plans and runs: before sl-j2c3 this was
+            exit 2, :setup/bound-adapter-missing"
+    (with-temp-project
+      (fn [dir]
+        (reset! lifecycle-events [])
+        (let [opts (write-bound-adapter-project! dir [:other-adapter] {})
+              ;; the touched interface now names a BUILT-IN adapter that
+              ;; the returned registry ([:other-adapter]) does not carry
+              _ (spit-file dir "shiftlefter.edn"
+                           (-> (slurp (str (fs/path dir "shiftlefter.edn")))
+                               (str/replace ":mock-web" ":sms-mock")))
+              {:keys [result out]} (run-captured (assoc opts :edn true))
+              summary (first (filter :run/exit-code (read-forms out)))]
+          (is (= 0 (:exit-code result)))
+          (is (= 0 (:run/exit-code summary)))
+          (is (nil? (:planning summary)))
+          (is (= [:start :stop] @lifecycle-events)))))))
 
 (deftest filtered-out-toucher-is-silent
   (testing "selection-exactness: when the only scenario touching the missing

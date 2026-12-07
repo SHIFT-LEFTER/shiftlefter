@@ -115,6 +115,17 @@ function parseEdn(text) {
 
   function readDispatch() {
     pos++; // '#'
+    // sl-ktzu: the EDN symbolic values ##NaN, ##Inf, ##-Inf (Clojure prints
+    // them for a double in a step's data). Before, the tag reader took them
+    // for a tagged value, the parse threw and the page was empty.
+    if (text[pos] === "#") {
+      pos++;
+      const sym = readToken();
+      if (sym === "NaN") return NaN;
+      if (sym === "Inf") return Infinity;
+      if (sym === "-Inf") return -Infinity;
+      err("unknown symbolic value ##" + sym);
+    }
     if (text[pos] === "{") return readColl("}"); // set -> array
     if (text[pos] === "_") {
       pos++;
@@ -196,14 +207,17 @@ function firstStepOfStatus(scenario, status) {
   return (k(scenario, ":steps") || []).find((s) => k(s, ":status") === status && !isSynthetic(s));
 }
 
-// A failed scenario whose failing step threw (carries :exception-class) is
-// rendered as an ERROR — the same failure/error split the JUnit reporter
-// makes (sl-40to D-rules).
+// Every row says the SCENARIO VERDICT word, the one the run counts use
+// (sl-54jn): a :failed scenario is FAILED however its step failed — an
+// assertion, a :sut-classed throw, an unclassified throw — and ERROR is
+// reserved for a scenario :error (the harness family, exit 4). The error
+// CLASS is detail, rendered under the step (see renderStep). Until
+// sl-ne6x/sl-54jn a failed step that threw rendered ERROR here — the
+// JUnit-borrowed exception-vs-assertion split (sl-40to), which reported
+// the mechanism, not the verdict.
 function scenarioStatusClass(scenario) {
   const status = k(scenario, ":status");
   if (status === ":failed") {
-    const fs = firstStepOfStatus(scenario, ":failed");
-    if (fs && k(k(fs, ":error"), ":exception-class")) return "st-error";
     return "st-failed";
   }
   // An :error scenario whose attribution carries :error/class :observation
@@ -279,6 +293,14 @@ function isRed(scenario, allowPending) {
   if (status === ":pending" && !allowPending) return true;
   return false;
 }
+
+// The one-line gloss per error class (sl-kowi) — the console's
+// `error-class-gloss`, word for word.
+const ERROR_CLASS_GLOSS = {
+  ":observation": "no answer existed; this step proves nothing about the app",
+  ":sut": "the app answered with an error",
+  ":assertion": "the app answered; the answer missed the expectation",
+};
 
 const STATUS_WORDS = {
   "st-passed": "PASSED",
@@ -378,6 +400,8 @@ function renderHeader(runCtx, summary, scenarios) {
     k(runCtx, ":version") ? "v" + k(runCtx, ":version") : null,
     k(runCtx, ":mode") ? k(runCtx, ":mode").slice(1) + " mode" : null,
     k(runCtx, ":seed") ? "seed " + k(runCtx, ":seed") : null,
+    // sl-pc58: a paced run says so; its times hold the pauses.
+    k(runCtx, ":step-delay-ms") ? "paced " + k(runCtx, ":step-delay-ms") + " ms/step" : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -574,6 +598,75 @@ function appendCrashLine(header, runCtx, summary) {
       k(scenario, ":line") +
       ")"
     : "";
+  // sl-vkrq: the scenarios in flight at the crash (recorded before any
+  // cleanup) and the never-started count ride the :crash record.
+  const inFlight = k(crash, ":in-flight") || [];
+  const notStarted = k(crash, ":not-started");
+  const cleanup = k(crash, ":cleanup") || [];
+  const cleanedStatus = new Map(
+    cleanup.map((c) => [k(k(c, ":scenario"), ":name"), k(c, ":status")]),
+  );
+  const interrupted = inFlight.length
+    ? "; " +
+      inFlight.length +
+      " interrupted at their step: " +
+      inFlight
+        .map((e) => {
+          const sc = k(e, ":scenario");
+          const step = k(e, ":step");
+          const status = cleanedStatus.get(k(sc, ":name"));
+          return (
+            k(sc, ":name") +
+            (step ? " (step " + k(step, ":index") + " of " + k(e, ":steps") + ")" : "") +
+            (status === ":cleaned"
+              ? ", cleaned up"
+              : status === ":running"
+                ? ", still running at exit"
+                : status === ":failed"
+                  ? ", cleanup failed"
+                  : "")
+          );
+        })
+        .join("; ")
+    : "";
+  const never =
+    notStarted !== undefined && notStarted !== null
+      ? "; " + notStarted + " never started"
+      : "; every later scenario and group never started";
+  // sl-jgnx (c): every later crash of the run, as the JUnit body says it.
+  const scenarioWhere = (sc) =>
+    sc
+      ? k(sc, ":name") +
+        (k(sc, ":source-file")
+          ? " (" +
+            relativePath(k(runCtx, ":project-root"), k(sc, ":source-file")) +
+            ":" +
+            k(sc, ":line") +
+            ")"
+          : "")
+      : "the runner";
+  const also = (k(crash, ":also-crashed") || [])
+    .map(
+      (a) =>
+        "; also crashed: " +
+        scenarioWhere(k(a, ":scenario")) +
+        " — " +
+        k(a, ":exception-class") +
+        ": " +
+        (k(a, ":message") || ""),
+    )
+    .join("");
+  // sl-jgnx (b): scenarios that finished before the crash but were still
+  // waiting their turn to be reported (their rows are on the page too).
+  const finished = (k(crash, ":completed-unreported") || [])
+    .map(
+      (u) =>
+        "; finished before the crash: " +
+        scenarioWhere(k(u, ":scenario")) +
+        ", " +
+        String(k(u, ":status") || "").replace(/^:/, ""),
+    )
+    .join("");
   header.appendChild(
     el(
       "p",
@@ -585,7 +678,11 @@ function appendCrashLine(header, runCtx, summary) {
         ": " +
         (k(crash, ":message") || "") +
         where +
-        " — every later scenario and group never started; trust nothing below as a verdict",
+        interrupted +
+        never +
+        also +
+        finished +
+        "; trust nothing below as a verdict",
     ),
   );
 }
@@ -599,10 +696,9 @@ function setAllOpen(open) {
 function renderStep(step, counts) {
   const status = k(step, ":status");
   const error = k(step, ":error");
-  const statusClass =
-    status === ":failed" && error && k(error, ":exception-class")
-      ? "st-error"
-      : "st-" + (status || ":unknown").slice(1);
+  // sl-54jn: the step row says the step's own status word; a thrown
+  // failure is FAILED, and its class is the detail below.
+  const statusClass = "st-" + (status || ":unknown").slice(1);
   const li = el("li", "step " + statusClass);
   li.appendChild(el("span", "step-status", STATUS_WORDS[statusClass] || ""));
 
@@ -622,6 +718,20 @@ function renderStep(step, counts) {
   const polls = kIn(step, [":poll-counts", ":attempts"]);
   if (polls > 1) li.appendChild(el("span", "duration polls", polls + " polls"));
 
+  // sl-37b2: identity findings — the glossary declared a :role/:name for the
+  // element and the live read drifted, read the absence pair, or could not
+  // complete. Warn-level: the row's status word is the step's own.
+  const findings = k(step, ":identity-findings");
+  if (Array.isArray(findings) && findings.length) {
+    for (const f of findings) {
+      const kind = (k(f, ":type") || "").replace(/^:identity\//, "");
+      const row = el("div", "identity-finding identity-" + kind);
+      row.appendChild(el("span", "identity-kind", "identity " + kind));
+      row.appendChild(el("span", "identity-message", k(f, ":message") || ""));
+      li.appendChild(row);
+    }
+  }
+
   if (error) {
     const detail = el("div", "error-detail");
     detail.appendChild(
@@ -631,6 +741,15 @@ function renderStep(step, counts) {
         k(error, ":exception-class") || (k(error, ":type") || "").slice(1) || "failure",
       ),
     );
+    // sl-54jn: the error class (sl-kowi) as DETAIL — the console's gray
+    // `class:` line, same gloss — never as the row's verdict word.
+    const errorClass = k(error, ":error/class");
+    if (errorClass) {
+      const gloss = ERROR_CLASS_GLOSS[errorClass];
+      detail.appendChild(
+        el("div", "error-class", "class: " + errorClass.slice(1) + (gloss ? " — " + gloss : "")),
+      );
+    }
     let message = k(error, ":message") || "";
     // Dual attribution (D6): a failing expanded child names BOTH the
     // authored macro call and the child step.
@@ -995,6 +1114,645 @@ function renderDiagnostics(runCtx, diagnostics) {
   return section;
 }
 
+// Warnings (sl-j2c3, parity rule 4) — the lints the run printed as stderr
+// notices and the EDN summary carries: config (:config-lints), glossary
+// (:glossary-lints) and tag (:tag-lints) warnings, all riding the same
+// diagnostics map as the planning errors above. Warnings never change the
+// verdict, so this is its own section, not counted in "Diagnostics (n)",
+// and it shows on a passing report as on a failed or planning-failed one.
+// (:setup-lints do not ride this map; they are not shown here.)
+
+function warningFile(runCtx, lint) {
+  const file = kIn(lint, [":def-site", ":file"]) || k(lint, ":path");
+  if (!file) return "";
+  return " (" + relativePath(k(runCtx, ":project-root"), file) + ")";
+}
+
+function renderWarningItem(runCtx, lint) {
+  const li = el("li", "diag-item");
+  li.appendChild(
+    el("span", "warning-text", k(lint, ":message") || k(lint, ":type") || "(warning)"),
+  );
+  const file = warningFile(runCtx, lint);
+  if (file) li.appendChild(el("span", "diag-loc", file));
+  return li;
+}
+
+function renderWarnings(runCtx, diagnostics) {
+  if (!diagnostics) return null;
+  const config = k(diagnostics, ":config-lints") || [];
+  const glossary = k(diagnostics, ":glossary-lints") || [];
+  const tags = k(diagnostics, ":tag-lints") || [];
+  const total = config.length + glossary.length + tags.length;
+  if (!total) return null;
+  const section = el("section", "warnings");
+  section.appendChild(el("h2", null, "Warnings (" + total + ")"));
+  const item = (lint) => renderWarningItem(runCtx, lint);
+  diagSection(section, "Config", "warn-config", config, item);
+  diagSection(section, "Glossary", "warn-glossary", glossary, item);
+  diagSection(section, "Tags", "warn-tags", tags, item);
+  return section;
+}
+
+// --- Derived denials (sl-beaw, S23) ------------------------------------------
+// The :matrix RECORD rides the summary; this section is a VIEW of it, the
+// same facts the console block and the JUnit suite print: the status and the
+// headline, the BOUNDS first (R8), the sessions, then one grid for pages and a
+// second for controls (kept apart, as the counts are) — a row per page or
+// control, a column per user type, each cell the verdict in words and colour
+// over what was expected; a failing or unclassified cell says what was seen.
+// Nothing interactive.
+
+function fmtS(ms) {
+  return ms == null ? "" : (ms / 1000).toFixed(1) + " s";
+}
+
+// sl-pr19: one gap known before the run, in plan-view/gap-text's words.
+const COSTUME_ARRIVES = "the costume layer arrives in 0.5.9";
+
+function gapText(g) {
+  const n = k(g, ":checks");
+  const who = String(k(g, ":subject"));
+  const head = n + (n === 1 ? " check" : " checks") + " not run: ";
+  switch (k(g, ":kind")) {
+    case ":costume":
+      return head + who + " logs in by costume (:auth :costume); " + COSTUME_ARRIVES;
+    case ":costume-layer":
+      if (k(g, ":persona")) {
+        return (
+          head +
+          who +
+          "'s login recipe " +
+          JSON.stringify(k(g, ":recipe")) +
+          " acts as " +
+          k(g, ":persona") +
+          ", who wears " +
+          k(g, ":wears") +
+          "; " +
+          COSTUME_ARRIVES
+        );
+      }
+      return head + who + " wears a costume (" + k(g, ":wears") + "); " + COSTUME_ARRIVES;
+    default:
+      return (
+        head +
+        who +
+        ' declares no login; give it a :session with an :auth ({:macro "…"}, {:fn ns/login} or :none)'
+      );
+  }
+}
+
+function kwName(kw) {
+  return typeof kw === "string" && kw.startsWith(":") ? kw.slice(1) : String(kw);
+}
+
+const VERDICT_WORDS = {
+  ":match": "match",
+  ":escalation": "ESCALATION",
+  ":broken-entitlement": "BROKEN ENTITLEMENT",
+  ":class-mismatch": "CLASS MISMATCH",
+  ":unclassified": "UNCLASSIFIED",
+  ":unobserved": "UNOBSERVED",
+  ":not-reached": "not reached",
+};
+
+const VACUITY_WORDS = {
+  ":never-seen-logged-in": "never seen logged in",
+  ":session-lost": "session lost during the run",
+  ":session-aborted": "session aborted before its proof closed",
+  ":nobody-saw-it-enabled": "no allowed user saw it enabled",
+};
+
+// S22 (sl-tf6n): the ruled label, verbatim — an empty allowed set is a claim
+// about an address, not a page.
+const NOBODY_LET_IN = "only the refusal was seen: no user type is let in here";
+
+// One :vacuous-by entry in words, the subject apart: the reason, and — S21 —
+// for a lost session where the loss fell and what was checked in between;
+// for a disabled control nobody saw enabled (pin P2), which control.
+function vacuityEntryText(e) {
+  const reason = k(e, ":reason");
+  const control = k(e, ":control");
+  const provedAt = k(e, ":proved-at");
+  if (reason === ":nobody-saw-it-enabled" && control)
+    return "no allowed user saw " + control + " enabled";
+  let text = VACUITY_WORDS[reason] || kwName(reason);
+  if (reason === ":session-lost" && provedAt) {
+    const since = k(e, ":since") || [];
+    text +=
+      " — somewhere after " +
+      provedAt +
+      " [proved] and before " +
+      k(e, ":failed-at") +
+      " [failed]; checked since: " +
+      (since.length ? since.join(", ") : "nothing");
+  }
+  return text;
+}
+
+function vacuousText(result) {
+  const entries = k(result, ":vacuous-by") || [];
+  if (!entries.length) return "";
+  return (
+    " (" +
+    entries.map((e) => kwName(k(e, ":subject")) + ": " + vacuityEntryText(e)).join("; ") +
+    ")"
+  );
+}
+
+// A grid cell's WORD is what was seen; its COLOUR (matrixCellClass) is
+// whether that was expected (Chair, sl-beaw rework 2). Pages: "let in" or
+// "refused · <kind>"; controls: "shown" or "absent". When it was not what was
+// expected the verdict's name rides beside it; the marks (corroborated,
+// vacuous, the caveat) stay. A cell with no seen answer keeps the verdict's
+// own words: unclassified, UNOBSERVED, not reached.
+function cellWord(check) {
+  const seen = k(check, ":seen");
+  if (!seen || k(seen, ":outcome") !== ":named") return verdictText(check);
+  const answer = k(seen, ":answer");
+  let word;
+  if (k(check, ":control")) {
+    // S16 (sl-tf6n): a rendered control the browser reports not enabled; a
+    // SHOWN check that sees it so is a match and says so (pin P1)
+    if (answer === ":present") word = "shown";
+    else if (answer === ":disabled")
+      word = k(check, ":expected") === ":present" ? "shown, disabled" : "disabled";
+    else word = "absent";
+  } else if (answer === ":let-in") {
+    word = "let in";
+  } else {
+    const kind = String(answer);
+    word = "refused · " + (kind.includes("/") ? kind.slice(kind.indexOf("/") + 1) : kwName(kind));
+  }
+  const verdict = k(check, ":verdict");
+  const vacuous = k(check, ":vacuous");
+  const caveat = k(check, ":caveat");
+  const corroborated = k(check, ":corroborated");
+  if (verdict !== ":match") word += " — " + (VERDICT_WORDS[verdict] || kwName(verdict));
+  if (vacuous) word += " · VACUOUS (" + (VACUITY_WORDS[vacuous] || kwName(vacuous)) + ")";
+  if (caveat) word += " (" + (VACUITY_WORDS[caveat] || kwName(caveat)) + ")";
+  if (corroborated) {
+    word += " (corroborated by " + (k(corroborated, ":by") || []).map(kwName).join(", ") + ")";
+  }
+  if (k(check, ":not-corroborated") && !vacuous) word += " (not corroborated)";
+  if (k(check, ":nobody-let-in")) word += " (" + NOBODY_LET_IN + ")";
+  return word;
+}
+
+function matrixCellClass(check) {
+  const verdict = k(check, ":verdict");
+  if (k(check, ":vacuous") || verdict === ":not-reached") return "mx-muted";
+  if (verdict === ":match") {
+    return k(check, ":check") === ":refusal" && k(check, ":not-corroborated")
+      ? "mx-muted"
+      : "mx-match";
+  }
+  if (verdict === ":unobserved") return "mx-degraded";
+  return "mx-fail";
+}
+
+function expectedText(expected) {
+  if (Array.isArray(expected)) return "#{" + expected.join(" ") + "}";
+  return String(expected);
+}
+
+function seenText(check) {
+  const seen = k(check, ":seen");
+  if (!seen) return "";
+  const outcome = k(seen, ":outcome");
+  if (outcome === ":unobserved") return "UNOBSERVED: " + (k(seen, ":error") || "");
+  if (outcome === ":unclassified") {
+    const on = k(seen, ":on-page");
+    // sl-jmks: a landmark or control that matched two elements says so.
+    const why = k(seen, ":unclassified");
+    if (why && k(why, ":reason") === ":ambiguous-element") {
+      return "ambiguous: " + (k(why, ":text") || "") + (on ? " (on " + on + ")" : "");
+    }
+    // sl-b2fz: a look that failed is never read as absent.
+    if (why && k(why, ":reason") === ":observation-failed") {
+      return "look failed: " + (k(why, ":text") || "") + (on ? " (on " + on + ")" : "");
+    }
+    // sl-t7l1: the page was gone at the control group's last look.
+    if (why && k(why, ":reason") === ":page-lost") {
+      return "page lost: " + (k(why, ":text") || "");
+    }
+    // sl-i5a2: the page's landmark and an in-page refusal, both showing.
+    if (why && k(why, ":reason") === ":landmark-and-refusal") {
+      return "landmark and refusal: " + (k(why, ":text") || "") + (on ? " (on " + on + ")" : "");
+    }
+    return "unclassified after " + fmtS(k(seen, ":elapsed-ms")) + (on ? " (on " + on + ")" : "");
+  }
+  if (outcome === ":not-reached") return k(seen, ":text") || "not reached";
+  const answer = k(seen, ":answer");
+  if (k(check, ":control")) {
+    const visible = k(seen, ":visible-after-ms");
+    const window = k(seen, ":window-ms");
+    // sl-20ek: a refused control is watched the quiet period after its page settles
+    const watched =
+      window == null
+        ? ""
+        : k(check, ":expected") === ":present"
+          ? ", looked " + fmtS(window)
+          : ", watched " + fmtS(window) + " after settle";
+    if (answer === ":disabled") {
+      // S16: when it was first seen rendered, and how long the look held
+      return (
+        (k(check, ":expected") === ":present" ? "shown, disabled" : "disabled") +
+        " (on " +
+        k(seen, ":on-page") +
+        (visible != null ? ", rendered at " + fmtS(visible) : "") +
+        watched +
+        ")"
+      );
+    }
+    return (
+      kwName(answer) +
+      " (on " +
+      k(seen, ":on-page") +
+      (visible != null ? ", visible after " + fmtS(visible) : watched) +
+      ")"
+    );
+  }
+  const head =
+    answer === ":let-in"
+      ? "let in (" + kwName(k(seen, ":grade") || ":address-only") + ")"
+      : "refused " + String(answer);
+  // sl-3z0k: a refusal whose page was let in at an earlier look says what
+  // was seen, never how long the page was shown
+  const flash = k(seen, ":flash");
+  const flashText = flash
+    ? "; the page's landmark was showing to " +
+      kwName(k(check, ":subject")) +
+      " at " +
+      fmtS(k(flash, ":landmark-seen-at")) +
+      "; the refusal was first seen at " +
+      fmtS(k(flash, ":refusal-first-seen-at"))
+    : "";
+  return (
+    head +
+    " at " +
+    fmtS(k(seen, ":first-seen-ms")) +
+    ", settled " +
+    fmtS(k(seen, ":settled-ms")) +
+    flashText
+  );
+}
+
+function verdictText(check) {
+  const verdict = k(check, ":verdict");
+  let text = VERDICT_WORDS[verdict] || kwName(verdict);
+  const vacuous = k(check, ":vacuous");
+  const caveat = k(check, ":caveat");
+  const corroborated = k(check, ":corroborated");
+  if (vacuous) text += " · VACUOUS (" + (VACUITY_WORDS[vacuous] || kwName(vacuous)) + ")";
+  if (caveat) text += " (" + (VACUITY_WORDS[caveat] || kwName(caveat)) + ")";
+  if (corroborated)
+    text += " (corroborated by " + (k(corroborated, ":by") || []).map(kwName).join(", ") + ")";
+  if (k(check, ":not-corroborated") && !vacuous) text += " (not corroborated)";
+  if (k(check, ":nobody-let-in")) text += " (" + NOBODY_LET_IN + ")";
+  return text;
+}
+
+function sessionText(session) {
+  const status = k(session, ":status");
+  const login = k(session, ":login");
+  if (status === ":provisioned") {
+    const kind = k(login, ":kind");
+    if (kind === ":macro")
+      return (
+        "logged in by " + JSON.stringify(k(login, ":recipe")) + " (" + fmtS(k(login, ":ms")) + ")"
+      );
+    // sl-tf6n: a project function as the recipe
+    if (kind === ":fn")
+      return "logged in by fn " + k(login, ":recipe") + " (" + fmtS(k(login, ":ms")) + ")";
+    return "anonymous browser (" + fmtS(k(login, ":ms")) + ")";
+  }
+  if (status === ":unprovisioned") {
+    const u = k(session, ":unprovisioned");
+    const recipe = k(u, ":recipe");
+    const step = k(u, ":step");
+    // sl-g58b (d): the browser itself never started (sl-jbuz) — before the
+    // observation class, as the console decides
+    const head =
+      k(u, ":stage") === ":launch"
+        ? "UNOBSERVED (the browser could not be started; degrades the run, exit 4): "
+        : k(u, ":class") === ":observation"
+          ? "UNOBSERVED (the app never answered the login; degrades the run, exit 4): "
+          : "UNPROVISIONED (fails the run): ";
+    return (
+      head +
+      (recipe ? JSON.stringify(recipe) + " " : "") +
+      (step ? "failed at " + JSON.stringify(step) + " — " : "") +
+      (k(u, ":error") || "")
+    );
+  }
+  if (status === ":aborted") {
+    const a = k(session, ":aborted");
+    const frames = k(a, ":frames") || [];
+    const frame =
+      frames.find((f) => String(k(f, ":class") || "").startsWith("shiftlefter.")) || frames[0];
+    const where = frame
+      ? " — in " +
+        k(frame, ":class") +
+        "." +
+        k(frame, ":method") +
+        (k(frame, ":line") != null ? " (line " + k(frame, ":line") + ")" : "")
+      : "";
+    // sl-7h2d: the session's own ChromeDriver at the abort
+    const drivers = (k(a, ":drivers") || []).map((d) => {
+      const alive = k(d, ":driver-alive?");
+      return (
+        "ChromeDriver on port " +
+        (k(d, ":driver-port") ?? "?") +
+        (k(d, ":driver-pid") != null ? " (pid " + k(d, ":driver-pid") + ")" : "") +
+        (alive === true ? " still running" : alive === false ? " not running" : "")
+      );
+    });
+    return (
+      "ABORTED (degrades the run, exit 4): " +
+      k(a, ":class") +
+      ": " +
+      k(a, ":error") +
+      where +
+      (drivers.length ? " — " + drivers.join("; ") : "")
+    );
+  }
+  if (status === ":unprovisionable") {
+    return "unprovisionable (" + kwName(kIn(session, [":unprovisionable", ":kind"])) + ")";
+  }
+  return kwName(status);
+}
+
+function headlineText(result) {
+  const pd = k(result, ":page-denials");
+  const cd = k(result, ":control-denials");
+  const allowed = k(result, ":allowed");
+  const shown = k(result, ":controls-shown");
+  let text =
+    "page denials demonstrated: " +
+    k(pd, ":demonstrated") +
+    " of " +
+    k(pd, ":of") +
+    "; " +
+    k(pd, ":vacuous") +
+    " vacuous" +
+    vacuousText(result);
+  if (k(pd, ":unobserved")) text += "; " + k(pd, ":unobserved") + " unobserved";
+  // sl-tf6n (C9): the denominator is the plan's; what never ran is named
+  if (k(pd, ":not-run")) text += "; " + k(pd, ":not-run") + " not run";
+  text += " · control denials demonstrated: " + k(cd, ":demonstrated") + " of " + k(cd, ":of");
+  if (k(cd, ":not-corroborated"))
+    text += "; " + k(cd, ":not-corroborated") + " absent, not corroborated";
+  if (k(cd, ":present")) text += "; " + k(cd, ":present") + " PRESENT";
+  if (k(cd, ":not-reached")) text += "; " + k(cd, ":not-reached") + " not reached";
+  if (k(cd, ":vacuous")) text += "; " + k(cd, ":vacuous") + " vacuous";
+  if (k(cd, ":unobserved")) text += "; " + k(cd, ":unobserved") + " unobserved";
+  if (k(cd, ":not-run")) text += "; " + k(cd, ":not-run") + " not run";
+  text += " · allowed: " + k(allowed, ":let-in") + " of " + k(allowed, ":of") + " let in";
+  // sl-p2ou: the plan's denominator here too; what never ran is named
+  if (k(allowed, ":not-run")) text += "; " + k(allowed, ":not-run") + " not run";
+  if (k(shown, ":of")) {
+    text += "; controls shown: " + k(shown, ":shown") + " of " + k(shown, ":of");
+    if (k(shown, ":not-run")) text += "; " + k(shown, ":not-run") + " not run";
+  }
+  return text;
+}
+
+function matrixGrid(title, lines, nameKey, checks, types) {
+  if (!lines.length) return null;
+  const wrap = el("div", "matrix-grid-wrap");
+  wrap.appendChild(el("h3", null, title));
+  const table = el("table", "matrix-grid");
+  const thead = el("thead");
+  const hr = el("tr");
+  hr.appendChild(el("th", null, nameKey === ":page" ? "page" : "control"));
+  for (const t of types) hr.appendChild(el("th", null, kwName(t)));
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = el("tbody");
+  for (const line of lines) {
+    const name = k(line, nameKey);
+    const tr = el("tr");
+    const nameCell = el("th", "matrix-name", name);
+    const recognition = k(line, ":recognition");
+    if (recognition) nameCell.appendChild(el("span", "matrix-recognition", kwName(recognition)));
+    tr.appendChild(nameCell);
+    for (const t of types) {
+      const td = el("td", "matrix-cell");
+      // sl-g58b (b): the closing revisit is a check of its own — a session
+      // lost at its last proving page fails there
+      const mine = checks.filter((c) => k(c, nameKey) === name && k(c, ":subject") === t);
+      if (!mine.length) td.appendChild(el("span", "matrix-none", "—"));
+      for (const c of mine) {
+        const cell = el("div", "matrix-check " + matrixCellClass(c));
+        cell.appendChild(el("div", "matrix-verdict", cellWord(c)));
+        cell.appendChild(
+          el("div", "matrix-expected", "expected " + expectedText(k(c, ":expected"))),
+        );
+        if (
+          types.length &&
+          k(c, ":interface") &&
+          k(line, ":denied") &&
+          checksSpanInstances(checks)
+        ) {
+          cell.appendChild(el("div", "matrix-instance", kwName(k(c, ":interface"))));
+        }
+        if (k(c, ":revisit")) cell.appendChild(el("div", "matrix-revisit", "proves last, again"));
+        const verdict = k(c, ":verdict");
+        // sl-g58b (c): a matching refusal still says what was seen before it
+        if ((verdict !== ":match" && verdict !== ":not-reached") || kIn(c, [":seen", ":flash"])) {
+          cell.appendChild(el("div", "matrix-seen", seenText(c)));
+        }
+        td.appendChild(cell);
+      }
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  wrap.appendChild(table);
+  return wrap;
+}
+
+function checksSpanInstances(checks) {
+  return new Set(checks.map((c) => k(c, ":interface"))).size > 1;
+}
+
+const MATRIX_STATUS_WORDS = {
+  ":ran": "ran",
+  ":planned": "planned",
+  ":skipped": "skipped",
+  ":not-run": "not run",
+  ":aborted": "ABORTED",
+};
+
+function renderMatrix(summary) {
+  const matrix = k(summary, ":matrix");
+  if (!matrix) return null;
+  const status = k(matrix, ":status");
+  const section = el("section", "matrix");
+  const h2 = el("h2", null, "Derived denials");
+  h2.appendChild(
+    el("span", "matrix-status mx-" + kwName(status), MATRIX_STATUS_WORDS[status] || kwName(status)),
+  );
+  const group = k(matrix, ":group");
+  if (group)
+    h2.appendChild(el("span", "matrix-group", "inside setup group " + JSON.stringify(group)));
+  section.appendChild(h2);
+  if (status !== ":ran") {
+    section.appendChild(el("p", "matrix-note", k(matrix, ":text") || "nothing ran"));
+    if (status !== ":aborted") return section;
+  }
+  const result = k(matrix, ":result");
+  if (result) section.appendChild(el("p", "matrix-headline", headlineText(result)));
+  // the bounds FIRST (R8): what the matrix does not measure, before any count
+  const bounds = k(matrix, ":bounds");
+  if (bounds) {
+    const list = el("ul", "matrix-bounds");
+    const row = (label, value) => {
+      const li = el("li");
+      li.appendChild(el("span", "matrix-bound-label", label + ": "));
+      li.appendChild(el("span", null, value));
+      list.appendChild(li);
+    };
+    const names = (v) => (v && v.length ? v.map(kwName).join(", ") : "none");
+    row("regions with no door", names(k(bounds, ":regions-no-door")));
+    if ((k(bounds, ":components-no-door") || []).length) {
+      row("components (no door by design)", names(k(bounds, ":components-no-door")));
+    }
+    row(
+      "pages with a door that :allowed never mentions (UNMEASURED)",
+      names(k(bounds, ":unmeasured")),
+    );
+    // S20 (sl-tf6n): declared not checked, the reason in source
+    const notChecked = k(bounds, ":not-checked") || [];
+    row(
+      "pages declared not checked (reason in source)",
+      notChecked.length
+        ? notChecked.map((e) => k(e, ":page") + " (" + k(e, ":reason") + ")").join(", ")
+        : "none",
+    );
+    if ((k(bounds, ":no-allowed-type") || []).length) {
+      row(
+        "pages with no allowed type declared (every type denied)",
+        names(k(bounds, ":no-allowed-type")),
+      );
+    }
+    row(
+      "pages recognized by address only (cannot prove)",
+      names((k(bounds, ":address-only") || []).map((a) => k(a, ":page"))),
+    );
+    row(
+      "regions whose only door is parametric (no instance, no checks)",
+      names(k(bounds, ":underivable-no-instance")),
+    );
+    row("subjects unprovisionable", names(k(bounds, ":unprovisionable")));
+    row("interface", k(bounds, ":interface-sentence") || "");
+    row("object", k(bounds, ":object-sentence") || "");
+    if (k(bounds, ":flash-sentence")) row("flashes", k(bounds, ":flash-sentence"));
+    // sl-c809 (S25): the scope line, verbatim, the last bounds line
+    if (k(bounds, ":scope")) row("scope", k(bounds, ":scope"));
+    section.appendChild(list);
+  }
+  const sessions = k(matrix, ":sessions") || [];
+  if (sessions.length) {
+    const list = el("ul", "matrix-sessions");
+    for (const s of sessions) {
+      // a login the app never answered is degraded (purple), like its cells —
+      // not a failed login's red (sl-tf6n, fell out of the label fix)
+      const degraded =
+        k(s, ":status") === ":unprovisioned" &&
+        kIn(s, [":unprovisioned", ":class"]) === ":observation";
+      const li = el("li", degraded ? "mx-degraded" : "mx-" + kwName(k(s, ":status")));
+      li.appendChild(el("span", "matrix-session-type", kwName(k(s, ":subject"))));
+      li.appendChild(el("span", null, " " + sessionText(s)));
+      list.appendChild(li);
+    }
+    section.appendChild(list);
+  }
+  if (status === ":ran") {
+    const checks = k(matrix, ":checks") || [];
+    const types = [];
+    for (const s of sessions) {
+      const t = k(s, ":subject");
+      if (!types.includes(t)) types.push(t);
+    }
+    const pages = matrixGrid("Pages", k(matrix, ":pages") || [], ":page", checks, types);
+    if (pages) section.appendChild(pages);
+    // sl-g58b (a): a hand-written control row has no :allowed line; it gets
+    // a grid row of its own, in check order, so its verdict has a cell
+    const controlLines = (k(matrix, ":controls") || []).slice();
+    for (const c of checks) {
+      const name = k(c, ":control");
+      if (name && !controlLines.some((l) => k(l, ":control") === name)) {
+        controlLines.push(new Map([[":control", name]]));
+      }
+    }
+    const controls = matrixGrid("Controls", controlLines, ":control", checks, types);
+    if (controls) section.appendChild(controls);
+    const failures = k(result, ":failures");
+    if (failures) {
+      // sl-tf6n: each line labelled for what it lists — what FAILED (exit 1)
+      // apart from what was NOT MEASURED (exit 4), the settle time apart
+      const loginsUnobserved = k(result, ":logins-unobserved") || 0;
+      section.appendChild(
+        el(
+          "p",
+          "matrix-failures",
+          "failed: escalation " +
+            k(failures, ":escalation") +
+            " · broken entitlement " +
+            k(failures, ":broken-entitlement") +
+            " · class mismatch " +
+            k(failures, ":class-mismatch") +
+            " · unclassified " +
+            k(failures, ":unclassified") +
+            " · logins failed " +
+            ((k(result, ":unprovisioned") || 0) - loginsUnobserved),
+        ),
+      );
+      section.appendChild(
+        el(
+          "p",
+          "matrix-failures",
+          "not measured: unobserved " +
+            k(failures, ":unobserved") +
+            " · logins unobserved " +
+            loginsUnobserved +
+            " · aborted " +
+            (k(result, ":aborted") || 0) +
+            " · unprovisionable " +
+            k(result, ":unprovisionable"),
+        ),
+      );
+      // sl-pr19: what each gap known before the run cost, in checks — the
+      // words of plan-view/gap-text, so the console and the report agree
+      for (const g of k(matrix, ":gaps") || []) {
+        section.appendChild(el("p", "matrix-gap", gapText(g)));
+      }
+      const timing = k(matrix, ":timing");
+      if (timing) {
+        const settles = [...new Set([...timing.values()].map((t) => k(t, ":settle-ms")))];
+        // sl-20ek: the quiet period, stated once
+        const quiet = [...timing.values()].map((t) => k(t, ":quiet-ms")).find((q) => q != null);
+        section.appendChild(
+          el(
+            "p",
+            "matrix-failures",
+            "settle: " +
+              settles.join("/") +
+              " ms" +
+              (quiet != null
+                ? " · a refused control is watched " + fmtS(quiet) + " after its page settles"
+                : ""),
+          ),
+        );
+      }
+    }
+  }
+  return section;
+}
+
 // --- Invocation TOC (sl-n9c6) -----------------------------------------------
 // Multi-group runs embed {:toc {:groups [...]}} instead of :scenarios; the
 // stable-path copy is byte-identical to the run-root primary, so links are
@@ -1033,6 +1791,8 @@ function renderTocPage(runCtx, summary, toc) {
     k(runCtx, ":started-at"),
     k(runCtx, ":version") ? "v" + k(runCtx, ":version") : null,
     k(runCtx, ":seed") ? "seed " + k(runCtx, ":seed") : null,
+    // sl-pc58: a paced run says so; its times hold the pauses.
+    k(runCtx, ":step-delay-ms") ? "paced " + k(runCtx, ":step-delay-ms") + " ms/step" : null,
     k(summary, ":run-id") ? "run " + k(summary, ":run-id") : null,
   ]
     .filter(Boolean)
@@ -1081,7 +1841,28 @@ function renderTocPage(runCtx, summary, toc) {
   app.appendChild(table);
 }
 
+// sl-ktzu: a page that cannot be drawn says so — never a blank page. The
+// run's data stays in the page source (the run-data island), and the
+// verdict in the console, the EDN and the JUnit file.
 function render() {
+  try {
+    renderPage();
+  } catch (e) {
+    const app = document.getElementById("app");
+    app.replaceChildren(
+      el(
+        "p",
+        "render-error",
+        "This report could not be drawn: " +
+          (e && e.message ? e.message : String(e)) +
+          ". The run's data is in this page's source (the run-data island); " +
+          "the verdict is in the console output, the EDN summary and the JUnit file.",
+      ),
+    );
+  }
+}
+
+function renderPage() {
   const island = document.getElementById("run-data");
   const data = parseEdn(island.textContent);
   const runCtx = k(data, ":run-ctx") || new Map();
@@ -1092,6 +1873,11 @@ function render() {
   const toc = k(data, ":toc");
   if (toc) {
     renderTocPage(runCtx, summary, toc);
+    // sl-gv9l (a): a contents page carries the matrix record only when the
+    // matrix's group never reached its scenarios (the :not-run line); a
+    // matrix that ran is on its group's own page.
+    const tocMatrix = renderMatrix(summary);
+    if (tocMatrix) app.appendChild(tocMatrix);
     app.appendChild(
       el(
         "footer",
@@ -1115,8 +1901,13 @@ function render() {
   } else {
     app.appendChild(renderFeatures(runCtx, scenarios));
   }
+  // sl-beaw: the derived-denials section, a view of the record on the summary
+  const matrix = renderMatrix(summary);
+  if (matrix) app.appendChild(matrix);
   const diagnostics = renderDiagnostics(runCtx, k(data, ":diagnostics"));
   if (diagnostics) app.appendChild(diagnostics);
+  const warnings = renderWarnings(runCtx, k(data, ":diagnostics"));
+  if (warnings) app.appendChild(warnings);
   app.appendChild(
     el(
       "footer",

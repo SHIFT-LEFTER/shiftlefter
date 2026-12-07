@@ -78,12 +78,13 @@ sl run sl/features/ --hold-unplannable
 ```
 
 `--hold-unplannable` deselects, at planning, every scenario that an undefined
-step, an ambiguous step or a binding error would fail; runs the rest with its
+step, an ambiguous step, a vocabulary error (an unknown subject, verb or
+object — the typo) or a binding error would fail; runs the rest with its
 ordinary verdict; and counts the held ones on every surface (`N held` on the
 console verdict line, `:held` records under `--edn`, `<skipped message="held:
-…">` in JUnit), each held entry naming what held it. It is a per-run CLI flag,
-never a config key — a suite cannot quietly configure its way out of being
-finished.
+…">` in JUnit), each held entry naming what held it — the typo is listed with
+its def-site, never silenced. It is a per-run CLI flag, never a config key — a
+suite cannot quietly configure its way out of being finished.
 
 Lifecycle lands the same way: global Befores, screenshot capture, and
 per-scenario seeding each have a home in hooks (`sl agent-doc hooks`, its
@@ -91,7 +92,7 @@ porting note), one slice at a time.
 
 ## Where this stands
 
-The table stakes a commercial suite leans on are in place — JUnit XML and HTML
+The table stakes a commercial suite leans on are in place — HTML and JUnit XML
 reporting, tag filtering, scenario Before/After hooks. First-class declarative
 test fixtures are not (see `docs/README.md` § What 0.5 is (and isn't)).
 If you are weighing a production migration, `docs/FIT.md` is the honest read

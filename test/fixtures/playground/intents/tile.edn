@@ -1,0 +1,3 @@
+;; Tile — parent-anchored; inner markup identical under every wrapper.
+{:intent "Tile"
+ :elements {:title {:bindings {:web {:css ".title"}}}}}

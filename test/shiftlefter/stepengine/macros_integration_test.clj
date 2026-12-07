@@ -187,21 +187,110 @@
         (is (= 1 (count errors)))
         (is (= :macro/argument-not-supported (-> errors first :type)))))))
 
-(deftest error-macro-in-scenario-outline
-  (testing "Macro call in Scenario Outline produces :macro/scenario-outline-not-supported error"
+(deftest error-macro-with-docstring-in-an-outline
+  (testing "the argument refusal holds in an outline row too"
+    (let [pickles (parse-feature "Feature: Test
+  Scenario Outline: DocString
+    Given login as <user> +
+      \"\"\"
+      some text
+      \"\"\"
+
+    Examples:
+      | user  |
+      | alice |")
+          compiled (compile-with-macros pickles ["test/fixtures/macros/auth.ini"])]
+      (is (not (:runnable? compiled)))
+      (is (= [:macro/argument-not-supported]
+             (mapv :type (-> compiled :diagnostics :macro-errors)))))))
+
+;; -----------------------------------------------------------------------------
+;; Scenario Outlines (sl-7wye6)
+;; -----------------------------------------------------------------------------
+
+(defn- step-texts [plan]
+  (mapv #(-> % :step :step/text) (:plan/steps plan)))
+
+(def ^:private alice-expansion
+  ["login as alice +"
+   "I visit the login page"
+   "I enter username \"alice\""
+   "I enter password \"secret123\""
+   "I click the login button"
+   "I should see the welcome message"])
+
+(deftest macro-in-a-scenario-outline
+  (testing "a macro call in an outline's steps expands in every row and runs"
+    (let [pickles (parse-feature "Feature: Test
+  Scenario Outline: Outline
+    Given login as alice +
+    And I have <n> items in my cart
+
+    Examples:
+      | n |
+      | 0 |
+      | 0 |")
+          compiled (compile-with-macros pickles ["test/fixtures/macros/auth.ini"])]
+      (is (:runnable? compiled))
+      (is (empty? (-> compiled :diagnostics :macro-errors)))
+      (is (= 2 (count (:plans compiled))))
+      (doseq [plan (:plans compiled)]
+        (is (= (conj alice-expansion "I have 0 items in my cart") (step-texts plan))))
+      (is (= :passed (:status (exec/execute-suite (:plans compiled) {})))))))
+
+(deftest macro-call-carrying-a-row-value
+  (testing "the row's value is filled into the call before macros expand"
+    (let [pickles (parse-feature "Feature: Test
+  Scenario Outline: Outline
+    Given login as <user> +
+    Then I should see the dashboard
+
+    Examples:
+      | user  |
+      | alice |")
+          compiled (compile-with-macros pickles ["test/fixtures/macros/auth.ini"])]
+      (is (:runnable? compiled))
+      (is (= (conj alice-expansion "I should see the dashboard")
+             (step-texts (first (:plans compiled)))))
+      (is (= :passed (:status (exec/execute-suite (:plans compiled) {}))))))
+
+  (testing "a row whose value names no macro is :macro/undefined, for that row only"
     (let [pickles (parse-feature "Feature: Test
   Scenario Outline: Outline
     Given login as <user> +
 
     Examples:
       | user  |
-      | alice |")
-          compiled (compile-with-macros pickles ["test/fixtures/macros/auth.ini"])]
-
+      | alice |
+      | bob   |")
+          compiled (compile-with-macros pickles ["test/fixtures/macros/auth.ini"])
+          errors (-> compiled :diagnostics :macro-errors)]
       (is (not (:runnable? compiled)))
-      (let [errors (-> compiled :diagnostics :macro-errors)]
-        (is (= 1 (count errors)))
-        (is (= :macro/scenario-outline-not-supported (-> errors first :type)))))))
+      (is (= [:macro/undefined] (mapv :type errors)))
+      (is (= ["login as bob"] (mapv :macro-key errors))))))
+
+(deftest macro-in-a-background-before-an-outline
+  (testing "a Background macro expands at the head of a plain scenario and of every row"
+    (let [pickles (parse-feature "Feature: Test
+  Background:
+    Given login as alice +
+
+  Scenario: Plain
+    Then I should see the dashboard
+
+  Scenario Outline: Outline
+    And I have <n> items in my cart
+
+    Examples:
+      | n |
+      | 0 |
+      | 0 |")
+          compiled (compile-with-macros pickles ["test/fixtures/macros/auth.ini"])]
+      (is (:runnable? compiled))
+      (is (= 3 (count (:plans compiled))))
+      (doseq [plan (:plans compiled)]
+        (is (= alice-expansion (subvec (step-texts plan) 0 6))))
+      (is (= :passed (:status (exec/execute-suite (:plans compiled) {})))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Macros Disabled - Literal Preservation

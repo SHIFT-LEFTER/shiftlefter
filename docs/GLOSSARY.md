@@ -49,8 +49,9 @@ only typed steps. "Shifted" describes a step or a suite, never a setting.
 
 Validation strictness is **fine-grained**, not a global switch: each kind in the
 `:enforcement` map (`:unknown-subject`, `:unknown-verb`, `:unknown-object`,
-`:unknown-interface`, `:untyped-stepdef`, `:raw-locator`) is independently
-`:warn`, `:error`, or `:off`. See [SVO.md](SVO.md) for the enforcement model.
+`:unknown-interface`, `:untyped-stepdef`, `:raw-locator`, `:identity-drift`)
+is independently `:warn`, `:error`, or `:off`. See [SVO.md](SVO.md) for the
+enforcement model.
 
 ## Core vocabulary
 

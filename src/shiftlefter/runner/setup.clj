@@ -101,6 +101,7 @@
             [clojure.spec.gen.alpha :as gen]
             [clojure.string :as str]
             [shiftlefter.adapters.registry :as adapters]
+            [shiftlefter.runner.cause-chain :refer [load-error]]
             [shiftlefter.runner.discover :as discover]))
 
 ;; -----------------------------------------------------------------------------
@@ -226,6 +227,10 @@
       (throw (ex-info "setup.clj must declare (ns setup ...) and define `setups`"
                       {:type :setup/missing-setups-var}))))
 
+;; `cause-chain` (sl-csqs) lives in shiftlefter.runner.cause-chain since
+;; sl-b6eb — the hooks loader reports the same way without depending on
+;; this namespace.
+
 (defn load-setup
   "Load setup.clj and produce its setups list.
 
@@ -253,10 +258,9 @@
                  :explain  (s/explain-data ::setup-list setups)
                  :path     setup-path}}))
     (catch Throwable t
-      {:error {:type    :setup/load-failed
-               :message (str "Failed to load setup.clj: " (ex-message t))
-               :path    setup-path
-               :cause   (.getName (class t))}})))
+      ;; sl-csqs: the cause chain rides the message (one builder since
+      ;; sl-35tc, shared with hooks.clj and step files)
+      {:error (load-error :setup/load-failed "setup.clj" setup-path t)})))
 
 ;; -----------------------------------------------------------------------------
 ;; Adapter Declarations (sl-e0ml) — declare / verify
@@ -296,9 +300,25 @@
           adapters/default-registry
           decls))
 
+(defn live-registry
+  "The registry a group runs with (sl-j2c3): the registry its `:start`
+   returned, laid over the default registry. nil in, nil out (no registry
+   returned means the defaults, as everywhere downstream reads nil).
+
+   Laid over BY ADAPTER NAME, WHOLE ENTRY, no deep merge: a name the
+   returned registry carries replaces the default entry outright (none of
+   the default entry's keys survive unless the returned entry has them);
+   a default name it leaves out is still there. So a built-in adapter can
+   be replaced and can never be removed, which is what the projection and
+   the dry run have always assumed (`declared-preview-registry` starts
+   from the defaults too)."
+  [returned-registry]
+  (when returned-registry
+    (merge adapters/default-registry returned-registry)))
+
 (defn verify-declared-registry
-  "Verify the LIVE registry (:start's return, or the default registry when it
-   returned none) against the group's :adapters declarations (sl-e0ml part c:
+  "Verify the LIVE registry (`live-registry` of :start's return, or the
+   default registry when it returned none) against the group's :adapters declarations (sl-e0ml part c:
    declared contract, runtime-checked). Returns nil on match, else a
    planning-class error map {:type :setup/registry-mismatch :message ...
    :mismatches [...]}.
@@ -403,10 +423,10 @@
    `:on-provision? false` on the adapter's declaration records the drop
    as deliberate (and `verify-declared-registry` then enforces it).
 
-   Removal of a default entry is NOT this fn's concern: both compiling
-   pipelines run the plan-aware exact `bound-adapter-errors`, which owns
-   registry membership (the W21 config-referenced removal arm that once
-   lived here was deleted at sl-k1pv — it had no remaining caller).
+   A default entry cannot be removed (sl-j2c3: the returned registry is
+   laid over the defaults, `live-registry`), so there is no removal case
+   here; an adapter name that no registry carries is the plan-aware
+   `bound-adapter-errors`' to report.
 
    Returns a vector of warning maps (empty when clean) — the caller
    surfaces them on the non-exit-flipping setup-lints channel."
@@ -460,9 +480,10 @@
 
    Returns a vector of planning-class error maps (empty when clean):
    {:type :setup/bound-adapter-missing :adapter nm :interfaces [...]}.
-   Not scoped to default-registry names — a bound novel adapter missing
-   from the live registry dies identically; default names additionally
-   get the build-on-defaults teaching tail."
+   Since sl-j2c3 a built-in name is never missing (the live registry is
+   laid over the defaults), so what this reports is a config that names
+   an adapter nobody provides: a misspelt name, or a project adapter the
+   group's `:start` did not return."
   [touched-by-adapter live-registry]
   (let [live (or live-registry adapters/default-registry)]
     (vec
@@ -480,11 +501,9 @@
                       (str/join ", " (map str (sort instances)))
                       " reference adapter " nm ", which is absent from the"
                       " live registry — first provisioning would fail with"
-                      " :adapter/unknown"
-                      (when (contains? adapters/default-registry nm)
-                        (str "; build on the defaults ((assoc"
-                             " reg/default-registry ...)) unless the"
-                             " removal is deliberate")))}))))
+                      " :adapter/unknown; check the adapter name in"
+                      " the interface's config, or return the adapter from"
+                      " the group's :start")}))))
 
 ;; -----------------------------------------------------------------------------
 ;; Feature Resolution

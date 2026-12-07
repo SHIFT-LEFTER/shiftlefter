@@ -49,6 +49,7 @@
 (def ^:private ex-03 "examples/03-custom-steps/sl/")
 (def ^:private ex-07 "examples/07-custom-capture-kind/sl/")
 (def ^:private ex-svo "examples/svo-demo/sl/")
+(def ^:private ex-09 "examples/09-derived-denials/sl/")
 
 (deftest multi-actor-primary-config-plans-clean
   (let [{:keys [exit plan-count]} (plan-example (str ex-02b "shiftlefter.edn")
@@ -87,3 +88,10 @@
     (testing "07 binds through the :adapters declaration incl. its :capture data half (sl-9od5)"
       (is (= 0 exit))
       (is (pos? plan-count)))))
+
+(deftest derived-denials-plans-clean
+  (let [{:keys [exit plan-count]} (plan-example (str ex-09 "shiftlefter.edn")
+                                                [(str ex-09 "features")])]
+    (testing "09 binds through its setup.clj group and its expectations file plans without error (sl-owyb; the matrix's own plan is held in derived_denials_e2e_test)"
+      (is (= 0 exit))
+      (is (= 2 plan-count)))))

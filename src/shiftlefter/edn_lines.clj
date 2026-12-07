@@ -29,7 +29,10 @@
    what C1 was for (the index is used only when it agrees with the data);
    a text scan was rejected. Both guard branches and the happy path are
    pinned in svo/glossary_test."
-  (:require [clojure.tools.reader :as reader]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.tools.reader :as reader]
             [clojure.tools.reader.reader-types :as reader-types]))
 
 (defn- strip-meta
@@ -66,13 +69,138 @@
   [indexed path]
   (some-> (get-in indexed path) meta :line))
 
+(declare key-lines)
+
 (defn entry-lines
-  "For the map at `path`: `{key line}` for every entry whose VALUE is a
-   collection (its own start line). Scalar-valued entries get the map's
-   line — the closest honest position. nil map → {}."
-  [indexed path]
-  (let [m (get-in indexed path)]
-    (if (map? m)
-      (let [fallback (:line (meta m))]
-        (into {} (map (fn [[k v]] [k (or (:line (meta v)) fallback)])) m))
-      {})))
+  "For the map at `path`: `{key line}` for every entry. An entry whose VALUE
+   is a collection gets that collection's own start line. A scalar-valued
+   entry (`\"Home\" :any`) carries no position of its own: given the file's
+   `content`, it gets the line its KEY starts on (`key-lines`, sl-lmdi);
+   without it, or when that pass cannot vouch, the map's line — the
+   closest honest position. nil map → {}."
+  ([indexed path] (entry-lines nil indexed path))
+  ([content indexed path]
+   (let [m (get-in indexed path)]
+     (if (map? m)
+       (let [fallback (:line (meta m))
+             by-key (when content (key-lines content indexed path))]
+         (into {} (map (fn [[k v]] [k (or (:line (meta v)) (get by-key k) fallback)])) m))
+       {}))))
+
+(defn- span-text
+  "The text of `content` from (line, column) to (end-line, end-column) as
+   the indexing reader reports them: lines 1-based, the start column the
+   form's first character (1-based), the end column one past its last."
+  [content line column end-line end-column]
+  (let [lines (vec (str/split-lines content))
+        at (fn [i] (nth lines (dec i) ""))]
+    (if (= line end-line)
+      (subs (at line) (dec column) (dec end-column))
+      (str/join "\n"
+                (concat [(subs (at line) (dec column))]
+                        (map at (range (inc line) end-line))
+                        [(subs (at end-line) 0 (dec end-column))])))))
+
+(defn- skip-blank-indexed!
+  "Advance the indexing reader `r` past whitespace, commas and line
+   comments, so its line number is where the next form (if any) starts."
+  [r]
+  (loop []
+    (when-let [c (reader-types/peek-char r)]
+      (cond
+        (or (Character/isWhitespace ^char c) (= \, c)) (do (reader-types/read-char r) (recur))
+        (= \; c) (do (loop [] (let [d (reader-types/read-char r)] (when-not (or (nil? d) (= \newline d)) (recur))))
+                     (recur))
+        :else nil))))
+
+(defn- map-forms
+  "The forms inside the map at `path`, in FILE order, each `[form line]`
+   with the line it starts on — or nil when the index cannot place the
+   map. The map's own start and end position bound its text, and that
+   span (braces dropped) is read again form by form with the same reader,
+   eval off, every tag as data. Throws on a read failure (callers guard)."
+  [content indexed path]
+  (let [m (get-in indexed path)
+        {:keys [line column end-line end-column]} (meta m)]
+    (when (and (map? m) (string? content) line column end-line end-column)
+      (let [span (span-text content line column end-line end-column)
+            inner (subs span 1 (dec (count span)))
+            rdr (reader-types/indexing-push-back-reader inner)]
+        (binding [reader/*read-eval* false
+                  reader/*default-data-reader-fn* tagged-literal]
+          (loop [acc []]
+            (skip-blank-indexed! rdr)
+            ;; the span starts on the map's own line, so its line 1 is `line`
+            (let [at (+ line (dec (reader-types/get-line-number rdr)))
+                  f (reader/read {:eof ::eof} rdr)]
+              (if (= ::eof f) acc (recur (conj acc [f at]))))))))))
+
+(defn- vouched-keys
+  "The map's `[key line]` pairs in FILE order from `map-forms`, or nil when
+   the re-read does not yield exactly the map's keys. Never throws."
+  [content indexed path]
+  (try
+    (let [m (get-in indexed path)
+          forms (map-forms content indexed path)
+          pairs (mapv (fn [[k line]] [(strip-meta k) line]) (take-nth 2 forms))
+          ks (map first pairs)]
+      (when (and forms
+                 (even? (count forms))
+                 (= (count ks) (count m))
+                 (= (set ks) (set (keys m))))
+        pairs))
+    (catch Throwable _ nil)))
+
+(defn key-lines
+  "sl-lmdi: `{key line}` for the map at `path` — the line each KEY starts
+   on, so a scalar-valued entry (`\"Home\" :any`, every `:not-checked`
+   reason) can be named at its own line. nil when the index cannot vouch:
+   no index, no map there, or a re-read that does not yield exactly the
+   map's keys. Pure; never throws."
+  [content indexed path]
+  (some->> (vouched-keys content indexed path) (into {})))
+
+(defn key-order
+  "The keys of the map at `path` in FILE order, or nil when the index
+   cannot vouch for it (no index, no map there, or a re-read that does
+   not yield exactly the map's keys). Scalar values carry no position, so
+   `{\"Home\" :any \"Login\" #{:guest}}` cannot be ordered from `entry-lines`
+   alone; `map-forms` re-reads the map's own span instead, so keys come
+   back in the order the author wrote them, for any map size. Pure; never
+   throws."
+  [content indexed path]
+  (some->> (vouched-keys content indexed path) (mapv first)))
+
+;; -----------------------------------------------------------------------------
+;; One form per file (sl-749r for expectations.edn; sl-9y56 for intent files)
+;; -----------------------------------------------------------------------------
+
+(defn- skip-blank!
+  "Advance `r` past whitespace, commas and line comments, so its line number
+   is where the next form (if any) starts."
+  [^clojure.lang.LineNumberingPushbackReader r]
+  (loop []
+    (let [c (.read r)]
+      (cond
+        (= -1 c) nil
+        (or (Character/isWhitespace (char c)) (= (int \,) c)) (recur)
+        (= (int \;) c) (do (loop [] (let [d (.read r)] (when-not (or (= -1 d) (= (int \newline) d)) (recur))))
+                           (recur))
+        :else (.unread r c)))))
+
+(defn read-one
+  "Read `content` as the ONE edn form a data file holds: `{:data d}`,
+   `{:data d :trailing-line n}` when a second form starts at line `n` (a
+   form the loader would silently drop — comments, whitespace and `#_`
+   are skipped by the reader, so only a real form counts), or `{:empty
+   true}`. Throws what `edn/read` throws."
+  [^String content]
+  (with-open [r (clojure.lang.LineNumberingPushbackReader.
+                 (io/reader (.getBytes content "UTF-8")))]
+    (let [data (edn/read {:eof ::eof} r)]
+      (if (= ::eof data)
+        {:empty true}
+        (do (skip-blank! r)
+            (let [line (.getLineNumber r)]
+              (cond-> {:data data}
+                (not= ::eof (edn/read {:eof ::eof} r)) (assoc :trailing-line line))))))))

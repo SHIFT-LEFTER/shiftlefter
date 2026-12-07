@@ -4,7 +4,7 @@
 
 An agent can write you a passing browser test in one shot today. That's not the hard part anymore. The hard part is the **second** shot, and the tenth: each regeneration re-derives your app from scratch — its own selectors, its own names, its own idea of who "the user" is — and the suite drifts faster the more agents (and models) touch it. ShiftLefter gives that loop something stable to stand on: a typed vocabulary you define once, shared by every agent and every human on the team, and validated before anything runs. ([The full problem statement and fit check →](docs/FIT.md))
 
-## Status: v0.5.7
+## Status: v0.5.8
 
 ShiftLefter is an early, openly-scoped foundation for driving real software behavior from Gherkin — multiple users, multiple interfaces, all checked before anything runs. The core — driving a browser with multiple independent actors over a typed glossary you control — is solid and meant to be built on. The surrounding test-suite machinery and the traceability graph are on the way.
 
@@ -29,7 +29,7 @@ ShiftLefter parses all Gherkin; the only thing it refuses to run is an untyped s
 
 - Multi-actor browser driving — multiple independent sessions with real isolation.
 - The typed SVO/glossary discipline — your vocabulary, validated before execution.
-- The `sl` CLI — run, format, dry-run, diagnose; CI-ready output (JUnit XML, HTML, EDN), tag filtering, parallel scenarios.
+- The `sl` CLI — run, format, dry-run, diagnose; CI-ready output (HTML, EDN, JUnit XML), tag filtering, parallel scenarios.
 - Gherkin parsing & lossless formatting — Cucumber-compliant (50/50 official test files, Gherkin 42).
 - Scenario lifecycle hooks — `@hook=<name>` tags + `hooks.clj`, with loud
   failure and dry-run preview ([when not to use them](docs/hooks.md)).
@@ -39,6 +39,11 @@ ShiftLefter parses all Gherkin; the only thing it refuses to run is an untyped s
 
 **Preview — works, expect change before 1.0**
 
+- Derived denials — declare who may reach each page and control you want to
+  test. ShiftLefter derives every denial and checks each one in a real
+  browser, as each kind of user ([guide](docs/derived-denials.md)).
+- Testing a running Electron app — attach to it and drive its windows with
+  the same steps ([how](docs/AGENT.md#attaching-to-a-running-app)).
 - Glossary *authoring*, and bootstrapping one from an existing app.
 - Macros as domain verbs — they work, but they're a stopgap; the polished form is coming.
 - The SIEVE browser-inspection server (dev / REPL) — see [Sieve Server](#sieve-server-development--preview).
@@ -179,10 +184,11 @@ sl run -v
 |------|-------------------|-------------|
 | `--step-paths p1,p2` | `:runner {:step-paths [...]}` | Comma-separated paths to step definition directories |
 | `-c, --config FILE` | — | Path to config file (default: the discovered `sl/shiftlefter.edn`) |
-| `--dry-run` | — | Bind steps but don't execute (verify all steps have definitions) |
+| `-n, --dry-run` | — | Bind steps but don't execute (verify all steps have definitions) |
 | `--tags TAGS` | — | Run only scenarios carrying any of these tags (comma-separated, repeatable; `@` optional). Filtering happens at planning time — deselected scenarios are never bound, and counts/reports cover only the selection. |
 | `--skip-tags TAGS` | — | Skip scenarios carrying any of these tags (same syntax; exclude wins over `--tags`) |
 | `--max-parallel N` | `:runner {:max-parallel N}` | Run up to N scenarios concurrently (default 1 = sequential). Results and console output are identical to a sequential run. `@serial`, costume-wearing, and shared-interface scenarios run alone. |
+| `--step-delay D` | `:runner {:step-delay-ms N}` | Pause after each step that ran, so a person can follow a demo (e.g. `800ms`, `2s`; the unit is required; `0ms` turns a configured pace off). Off by default. The pause ends the step, after its time is taken and after capture, so step times leave it out; scenario and run times are wall clocks and hold it, so a paced run says so (`:run/step-delay-ms` in the EDN record, `paced 800 ms/step` in the HTML header, a console line, a JUnit property). Each step of a macro pauses. Headless runs pause too. Not paced: the derived-denials matrix, hooks, and a dry run. With `--max-parallel`, each scenario pauses on its own steps. Flag wins over config. |
 | `--edn` | — | Output results as EDN to stdout |
 | `--junit-xml PATH` | `:runner {:report {:junit-xml "..."}}` | Write a CI-ingestible JUnit XML report (alongside console/EDN; flag wins over config). A planning error (exit 2) writes **no** file in a single-group run; in a multi-group run the file covers only the groups that ran — gate CI on the exit code, not the report. See [docs/CI.md](docs/CI.md) for worked pipelines and [ERRATA E009](ERRATA.md) for format details. |
 | `--html PATH` | `:runner {:report {:html "..."}}` | Write a self-contained HTML run report (one file, works offline via double-click; flag wins over config). Embeds the full run data as a readable EDN island alongside the rendered view. |
@@ -225,8 +231,10 @@ sl verify --edn
 ### Costumes (durable authenticated browser sessions)
 
 ```bash
-# Create a costume — launches Chrome once so you can log in by hand
+# Create a costume — launches Chrome once so you can log in by hand,
+# then hand it over; a run wears it from there, still logged in
 sl costume init finance --chrome-path /path/to/chrome
+sl costume hand-over finance
 
 # List and remove costumes
 sl costume list
@@ -683,7 +691,7 @@ isn't), plus a task-based index of every guide. Highlights:
 
 - [docs/FIT.md](docs/FIT.md) — Would ShiftLefter work for my project? A practical fit check (hand it to your agent)
 - [docs/browser-getting-started.md](docs/browser-getting-started.md) — Browser automation quick start (built-in steps)
-- [docs/CI.md](docs/CI.md) — Running ShiftLefter in CI: worked GitLab & GitHub Actions pipelines, JUnit report wiring, exit-code gating
+- [docs/CI.md](docs/CI.md) — Running ShiftLefter in CI: worked GitLab & GitHub Actions pipelines, report wiring, exit-code gating
 - [docs/SVO.md](docs/SVO.md) — SVO validation guide (glossaries, defstep metadata, incremental adoption)
 - [docs/AGENT.md](docs/AGENT.md) — the agent surface: operating doctrine + built-in vocabulary (also packaged: `sl agent-doc`)
 - [docs/INSTALL-TIERS.md](docs/INSTALL-TIERS.md) — What you can do at each installation tier, bundled libraries, browser backend config
@@ -765,7 +773,7 @@ CLI commands return consistent exit codes for scripting and CI integration.
 | Code | Meaning |
 |------|---------|
 | 0 | Existential pass: at least one scenario was selected, every selected scenario ran to a tolerated outcome, and none failed or errored. "Tolerated" covers exactly one documented exception — pending steps under `:allow-pending?` (the counts still confess `0 passed / N pending`). |
-| 1 | One or more scenarios failed (a step assertion or step exception — valid tests, app wrong), or pending steps when not allowed, or a stale `@blocked` claim (XPASS: a `@blocked=REF` scenario passed — the test's claim about the app is what is wrong; still a failing corpus) |
+| 1 | One or more scenarios failed (a step assertion or step exception — valid tests, app wrong; a declared identity that read wrong under `:identity-drift :error` counts here), or pending steps when not allowed, or a stale `@blocked` claim (XPASS: a `@blocked=REF` scenario passed — the test's claim about the app is what is wrong; still a failing corpus) |
 | 2 | Planning failure — invalid before execution: undefined steps, parse errors, config errors, no features found, bad flags/arguments, and **empty selection** (a tag filter matching 0 of N, feature files with no scenarios, CLI paths narrowing every group away). Nothing executed. |
 | 3 | Runner crash (unexpected exception) |
 | 4 | Run degraded: one or more scenarios have no verdict — either the harness's own machinery broke (`:error` — a lifecycle hook threw, capability provisioning failed, or capture infrastructure failed; counted `error`) or a step's adapter classified its failure `:observation` — no answer existed (connection refused, transport timeout, DNS; counted `unobserved`). Either way the run proves nothing about the app for those scenarios — distinct from 1 by design. |

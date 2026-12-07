@@ -27,7 +27,7 @@ and fast. The daemon reaps itself after **60 minutes idle** (configurable:
 process, or the full test suite):
 
 - `repl` — interactive
-- `costume init` — opens a login browser you must see
+- `costume init`, `costume launch` — open a login browser you must see
 - `daemon serve` / `status` / `stop` — the controls themselves
 - `verify --ci` — runs the whole test suite (kept out of the long-lived JVM)
 
@@ -42,7 +42,7 @@ call while one is in flight is **rejected immediately** — exit 2 with the
 structured error `:daemon/busy` and one stderr line:
 
 ```
-sl: another run is in progress for this project; retry when it completes
+sl: another run is in progress for this project; retry when it completes, or `sl daemon abort` to end it (`sl daemon stop` ends it and the daemon)
 ```
 
 Under `--edn`, the rejection is the standard exit-2 planning summary
@@ -50,7 +50,10 @@ Under `--edn`, the rejection is the standard exit-2 planning summary
 block) on stdout. Retry when the in-flight run completes; nothing queues. The
 reject applies to every warm command, not just `run` — but `sl daemon status`
 and `sl daemon stop` are handled by the wrapper without dispatching, so a busy
-daemon can always be inspected or stopped.
+daemon can always be inspected or stopped. The same rejection answers a call
+that finds the daemon both busy and stale (see Staleness below): the call is
+never run cold beside the warm one, because that would be a second run against
+the same project — the thing the one-run rule exists to prevent.
 
 ## Where state lives
 
@@ -90,19 +93,52 @@ costumes and their drivers; `sl daemon stop` releases them.
 The daemon serves exactly one built jar. When you rebuild
 (`clojure -T:build uberjar`), the next `sl` call notices (jar size / mtime), stops
 the old daemon, and spawns a fresh one — transparently. You never get stale
-framework code from a warm call. A JDK upgrade bounces it the same way.
+framework code from a warm call. A JDK upgrade bounces it the same way, and so
+does a change to `sl/lib`.
+
+**Or your environment changed.** A JVM's environment is a snapshot taken when
+it starts, so the daemon can only ever see the environment it was spawned
+with — `System/getenv` inside `setup.clj`, a hook or a step, and every child
+process they start, all read the spawn-time values. Rather than let a warm run
+quietly disagree with your shell, the wrapper records a hash of your
+environment when it spawns the daemon (`.shiftlefter/env-sig`, the digest only,
+never the variables) and compares it on every call: `CONDUIT_SEED=/tmp/x sl
+run` after a daemon spawned without that variable bounces the daemon and the
+run sees it. The change counts from the next call on — nothing can reach into a
+running JVM — and an exported variable persists across calls, so the respawn is
+one JVM start per actual change, not per call. Two terminals with different
+environments trade one respawn per switch. Variables that differ per terminal
+or per call without meaning anything to a run are excluded from the hash:
+`PWD`, `OLDPWD`, `SHLVL`, `_`, `COLUMNS`, `LINES`, `WINDOWID`, `STY`,
+Kitty's and WezTerm's per-instance pid and sockets, the wrapper's own
+`SL_USER_CWD`, and — by pattern, so a terminal not named here is covered by
+its family — every `*_SESSION_ID` (iTerm, Terminal, `CLAUDE_CODE_SESSION_ID`),
+`TERM_SESSION*`, `*_WINDOW_ID` (Kitty), `*_PANE*` (tmux, WezTerm),
+`*_SURFACE_ID` (Ghostty) and VS Code's `VSCODE_*IPC*` sockets. Two panes, or a
+person and an agent, alternating calls in one project no longer respawn each
+other's daemon. The trade: a project's own `FOO_SESSION_ID` does not count
+either; credentials such as `AWS_SESSION_TOKEN` do. Everything else counts, `SHIFTLEFTER_*` included (the old rule
+that any `SHIFTLEFTER_*` variable forced a cold run is gone; it is now a
+variable like any other). `sl daemon status` tells you whether your shell's
+environment matches the daemon's.
+
+**A staleness check never stops a busy daemon.** Stale — by jar, `sl/lib`,
+JDK or environment — and *idle*: the next call stops and respawns it. Stale and
+*busy*: that call gets the ordinary busy rejection above (exit 2,
+`:daemon/busy`), the in-flight run is untouched, and the respawn happens on the
+next call once the daemon is idle. Rebuilding the jar in one terminal while a
+run is in flight in another used to kill that run about two seconds later;
+nothing automatic aborts a run any more — only you do, with Ctrl-C or
+`sl daemon abort`.
 
 ## Escapes
 
 - `sl --no-daemon <cmd>` — run this one call cold.
 - `SL_NO_DAEMON=1` — run cold for the whole shell session (never spawn).
 - `sl daemon stop` — stop this project's daemon now (graceful, then signal).
-- `sl daemon status` — show the daemon's port/pid/jar/idle-timeout and whether
-  it's alive.
-
-Any `SHIFTLEFTER_*` environment variable set in your shell also forces cold for
-that call — the daemon's environment was frozen when it spawned, so it can't see
-a variable you exported afterward, and we'd rather run cold than lie.
+- `sl daemon status` — show the daemon's port/pid/jar/idle-timeout, whether
+  it's alive, and whether your shell's environment matches the one it spawned
+  with.
 
 `sl doctor` also includes a daemon-health probe (`daemon.edn` vs live pid,
 plus jar/lib-sig staleness) as part of its machine pre-flight. It complements

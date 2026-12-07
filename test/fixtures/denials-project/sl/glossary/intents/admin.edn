@@ -1,0 +1,6 @@
+;; A landmark (sl-snuc, S11): the browser is really on Admin when the user
+;; table is visible — landmark grade, so Admin can PROVE the admin's login.
+{:intent "Admin"
+ :location {:web {:path "/admin"}}
+ :landmark :user-table
+ :elements {:user-table {:bindings {:web {:css "[data-testid='users']"}}}}}

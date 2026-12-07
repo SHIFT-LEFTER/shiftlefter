@@ -1,0 +1,7 @@
+;; The nav bar: a SHARED region. No address of its own; it is on every page.
+{:intent "Nav"
+ :elements {:home    {:bindings {:web {:css "#nav-home"}}}
+            :members {:bindings {:web {:css "#nav-members"}}}
+            :admin   {:bindings {:web {:css "#nav-admin"}}}
+            :login   {:bindings {:web {:css "#nav-login"}}}
+            :logout  {:bindings {:web {:css "#nav-logout"}}}}}

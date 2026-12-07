@@ -208,7 +208,7 @@
           (is (not (contains? summary :unshifted-suite)))))
       (testing "console: the hint names the counts and the flag"
         (let [{:keys [err]} (execute p{:dry-run true})]
-          (is (str/includes? err "2 of 3 scenario(s) plan; 1 are held by undefined, ambiguous or binding-error steps."))
+          (is (str/includes? err "2 of 3 scenario(s) plan; 1 are held by undefined, ambiguous, vocabulary-error or binding-error steps."))
           (is (str/includes? err "To run the 2 now and list the 1, pass --hold-unplannable."))
           (is (not (str/includes? err "unshifted suite"))))))))
 

@@ -127,6 +127,13 @@ The link arrives out-of-band, the scenario captures it, and the browser
 opens to it — no glue code, and the dry run still statically confirms
 `{resetLink}` has a producer before anything runs.
 
+An address can be born on the page as well as in a message: `captures the
+page address matching /(?<articleAddress>\/article\/.+)/` reads it from the
+browser one member is on (its path, a query parameter and its fragment have
+frames of their own), and another member `opens the browser to
+{articleAddress}` — see
+[multiple-actors.md § Handing a page from one member to another](multiple-actors.md#handing-a-page-from-one-member-to-another).
+
 ## Hand-rolled interfaces: one call joins the data plane
 
 Anything that can fetch text can participate. A custom interface's

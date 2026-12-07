@@ -1,0 +1,6 @@
+;; sl-xcrv: Cart's :root matches BOTH carts on /twins/carts (the header's
+;; mini-cart and the page cart) — `Cart.total` is :intent/ambiguous-root.
+{:intent "Cart"
+ :root {:web {:css ".cart"}}
+ :elements {:total {:bindings {:web {:css ".total"}}}
+            :item  {:bindings {:web {:css ".item"}}}}}

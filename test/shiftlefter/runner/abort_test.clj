@@ -131,7 +131,11 @@
         (testing "JUnit: the held scenarios are <skipped> with the held: prefix"
           (let [xml (slurp junit-path)]
             (is (str/includes? xml "message=\"held: aborted after step 1 of 2\""))
-            (is (str/includes? xml "message=\"held: aborted before this scenario ran\""))))
+            (is (str/includes? xml "message=\"held: aborted before this scenario ran\""))
+            ;; sl-foms: never 0 failures and 0 errors beside exit 4.
+            (is (re-find #"<testsuites [^>]*errors=\"1\"" xml))
+            (is (str/includes? xml "<testsuite name=\"sl-aborted\""))
+            (is (str/includes? xml "<error type=\"aborted\" message=\"run aborted: Ctrl-C or sl daemon abort; stopped after scenario 1, 2 scenario(s) held\""))))
         (testing "HTML: the island carries the abort record and the held rows"
           (let [island (island-of (slurp html-path))]
             (is (some? island))
@@ -225,6 +229,7 @@
           (is (str/includes? err "Setup group \"charlie\": skipped (aborted)")))
         (testing "the invocation surfaces were written"
           (is (str/includes? (slurp junit-path) "held: aborted"))
+          (is (str/includes? (slurp junit-path) "<error type=\"aborted\" message=\"run aborted: ") "sl-foms")
           (let [island (island-of (slurp html-path))]
             (is (some? island))
             (is (str/includes? island ":reason :aborted"))
@@ -263,9 +268,14 @@
       ;; therefore never runs — bravo never starts).
       (System/setProperty "sl.abort-test.in-stop" "1")
       (try
-        (let [{:keys [result]} (run-captured (multi-opts dir))]
+        (let [junit-path (str (fs/path dir "between-junit.xml"))
+              {:keys [result]} (run-captured (multi-opts dir :junit-xml junit-path))]
           (is (= [:alpha-start :quiet :alpha-stop] @abort-log)
               "bravo's :start never ran")
+          (testing "sl-foms: the abort landed in a :stop, after alpha's own JUnit write; the file still says so"
+            (let [xml (slurp junit-path)]
+              (is (str/includes? xml "<testsuite name=\"sl-aborted\""))
+              (is (re-find #"<testsuites [^>]*errors=\"1\"" xml))))
           (is (= 4 (:exit-code result)) "alpha was green; the abort alone makes it 4")
           (is (= {:reason :aborted :after-scenario 1 :group/label "alpha"}
                  (:halted result))

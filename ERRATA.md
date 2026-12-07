@@ -271,6 +271,48 @@ build against it yet.
 
 ---
 
+## E010: `<input type="file">` Has Two Roles — Chrome Says Button, Playwright Says Textbox
+
+**Date discovered**: 2026-10-23
+
+**Source**: The declared-identity read (sl-37b2) run live against the locator
+playground's elements page on both browser backends: WebDriver's W3C Get
+Computed Role through ChromeDriver 154, and Playwright 1.50's role engine
+(`getByRole` / `ariaSnapshot`).
+
+**Description**:
+For the same `<input type="file">`, Chrome's accessibility tree computes the
+role `button` (the control a user sees is the "Choose file" button), while
+Playwright's own accessible-name-and-role engine reports `textbox`. Every other
+control kind on the elements page agrees across the two engines (with the
+`image`/`img` spelling folded by the framework). This is not a bug in either:
+the HTML-AAM mapping for file inputs is underspecified and the two engines
+implement different readings of it.
+
+**Impact**:
+A declared `:role` on a file-input element cannot be confirmed on both backends
+by one declaration. `:role "button"` confirms under WebDriver and reports
+`identity drift` under Playwright; `:role "textbox"` does the reverse. A suite
+that runs both backends would carry a permanent warn-level finding for that
+element whichever role it declares.
+
+**Our workaround**:
+The elements page keeps Chrome's answer (`button`) as its tag, because the
+page's tags are "what Chrome computes". The playground's Playwright identity
+self-check excludes `elements.input-file` (the one known engine disagreement;
+named in the test). Authors: declare `:role` on file inputs with care — declare
+only `:name` (the label is the same on both engines), or accept the finding on
+the backend you do not run. The framework does not special-case the control: a
+hand-rolled role reconciliation would be a third opinion, and the read's value
+is that it is the engine's own.
+
+**Upstream status**: Not reported. Playwright's engine follows its own
+`roleUtils` mapping (file inputs are listed as textbox); Chromium follows its
+AX mapping. Re-check when either changes; if they converge, drop the exclusion
+and this entry.
+
+---
+
 ## Template for New Entries
 
 ```markdown

@@ -1,0 +1,6 @@
+;; A guest is shown this content for a moment, then the page moves to Login
+;; (ruling S12: seen as one thing, settles as another).
+{:intent "Preview"
+ :location {:web {:path "/access/preview"}}
+ :landmark :content
+ :elements {:content {:bindings {:web {:css "#preview-content"}}}}}

@@ -58,6 +58,7 @@
             [clojure.spec.gen.alpha :as gen]
             [clojure.string :as str]
             [shiftlefter.stepengine.bindings :as bindings]
+            [shiftlefter.runner.cause-chain :refer [load-error]]
             [shiftlefter.runner.tag-disposition :as tagd]))
 
 ;; -----------------------------------------------------------------------------
@@ -208,10 +209,9 @@
         :else
         {:ok (vec entries) :path hooks-path}))
     (catch Throwable t
-      {:error {:type    :hooks/load-failed
-               :message (str "Failed to load hooks.clj: " (ex-message t))
-               :path    hooks-path
-               :cause   (.getName (class t))}})))
+      ;; sl-b6eb (csqs rider): the cause chain rides the message (one
+      ;; builder since sl-35tc, shared with setup.clj and step files)
+      {:error (load-error :hooks/load-failed "hooks.clj" hooks-path t)})))
 
 ;; -----------------------------------------------------------------------------
 ;; Plan attachment — mirror of schedule/attach-schedules

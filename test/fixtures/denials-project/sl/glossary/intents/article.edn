@@ -1,0 +1,8 @@
+;; A parametric door (sl-ltlf): no instance fills :slug at plan time —
+;; :underivable-no-instance, mentioned or not. The landmark is legal here
+;; (a fact about the page) and enters no plan while the only door is
+;; parametric.
+{:intent "Article"
+ :location {:web {:path "/article/:slug"}}
+ :landmark :title
+ :elements {:title {:bindings {:web {:css "h1"}}}}}

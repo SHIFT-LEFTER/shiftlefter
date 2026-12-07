@@ -127,11 +127,70 @@
                []
                (mapv keyword (rest (str/split path #"\."))))})))
 
+(def ^:private brace-taking-escapes
+  "The regex escapes whose letter is followed by a brace that belongs to
+   the escape: \\p{…} \\P{…} (property), \\x{…} (code point), \\N{…}
+   (character name), \\b{…} (boundary type)."
+  #{\p \P \x \N \b})
+
+(defn token-spans
+  "Where the binding tokens are in a :matcher pattern (a regex source), as
+   `[[start end token-str] …]` in order (sl-azgh (c)). The definition: a
+   binding token is {name(.path)*} whose opening brace is REGEX TEXT. A
+   brace is part of the regex, and never a token, when it is escaped
+   (`\\{`), when it opens a brace-taking escape (`\\p{L}`, `\\x{41}`, …),
+   or when it sits inside a `\\Q…\\E` quoted span. Backslashes are read in
+   pairs, so `\\\\p{L}` is a literal backslash, p, then the token {L}.
+   Everything else is literal and reaches the regex compiler as written."
+  [^String s]
+  (let [s (or s "")
+        n (count s)
+        m (.matcher ^Pattern embedded-token-re s)]
+    (loop [i 0 acc []]
+      (if (>= i n)
+        acc
+        (let [c (.charAt s i)]
+          (cond
+            (= c \\)
+            (if (>= (inc i) n)
+              acc
+              (let [d (.charAt s (inc i))]
+                (cond
+                  (= d \Q) (let [end (str/index-of s "\\E" (long (+ i 2)))]
+                             (if end (recur (+ end 2) acc) acc))
+                  (and (brace-taking-escapes d)
+                       (< (+ i 2) n)
+                       (= \{ (.charAt s (+ i 2))))
+                  (let [close (str/index-of s "}" (long (+ i 3)))]
+                    (if close (recur (inc close) acc) acc))
+                  :else (recur (+ i 2) acc))))
+
+            (= c \{)
+            (if (.lookingAt (.region m i n))
+              (recur (.end m) (conj acc [i (.end m) (.group m)]))
+              (recur (inc i) acc))
+
+            :else (recur (inc i) acc)))))))
+
+(defn- replace-tokens
+  "`s` with every binding token (see `token-spans`) replaced by
+   `(f token-str)`; everything else untouched."
+  [^String s f]
+  (let [sb (StringBuilder.)
+        end (reduce (fn [from [start stop token]]
+                      (.append sb (subs s from start))
+                      (.append sb (str (f token)))
+                      stop)
+                    0 (token-spans s))]
+    (.append sb (subs s end))
+    (str sb)))
+
 (defn embedded-tokens
-  "All token occurrences inside s (a matcher-slot string), in order.
-   Returns parsed tokens; empty seq when none."
+  "All token occurrences inside s (a matcher-slot string), in order — by
+   `token-spans`, so a regex escape's brace is never one. Returns parsed
+   tokens; empty seq when none."
   [s]
-  (map parse-token (re-seq embedded-token-re (or s ""))))
+  (map (comp parse-token peek) (token-spans (or s ""))))
 
 ;; -----------------------------------------------------------------------------
 ;; Resolution
@@ -398,9 +457,9 @@
    fragment' is a non-goal — interpolation is always literal. Throws
    :bindings/unresolved for a missing binding."
   [ctx pattern-str]
-  (str/replace pattern-str embedded-token-re
-               (fn [token-str]
-                 (Pattern/quote (str (resolve-token ctx token-str))))))
+  (replace-tokens pattern-str
+                  (fn [token-str]
+                    (Pattern/quote (str (resolve-token ctx token-str))))))
 
 (defn compile-pattern
   "Interpolate embedded tokens against ctx, then Pattern/compile. Throws
@@ -443,7 +502,7 @@
 
    Returns {:names #{kw} :group-count n}."
   [pattern-str]
-  (let [neutralized (str/replace pattern-str embedded-token-re "x")
+  (let [neutralized (replace-tokens pattern-str (constantly "x"))
         p (try (Pattern/compile neutralized)
                (catch PatternSyntaxException e
                  (throw (ex-info (str "Invalid capture pattern: " (.getMessage e))

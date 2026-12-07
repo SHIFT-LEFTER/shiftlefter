@@ -201,6 +201,24 @@
   [ctx interface-name]
   (get-in ctx [run-interfaces-key interface-name :timing]))
 
+(def run-enforcement-key
+  "Ctx key holding the run's effective :enforcement block (sl-37b2 — the
+   browser step path reads the :identity-drift level from it). Same species
+   as :run/timing: stashed once by execute-scenario, not :cap/*-namespaced."
+  :run/enforcement)
+
+(defn assoc-run-enforcement
+  "Stash the run's effective :enforcement levels into ctx. Returns updated ctx."
+  [ctx enforcement]
+  (assoc ctx run-enforcement-key enforcement))
+
+(defn get-run-enforcement-level
+  "The run's effective level for enforcement `kind`, or nil when no block is
+   stashed (bare REPL invoke-step paths) — the caller applies the kind's
+   built-in default."
+  [ctx kind]
+  (get-in ctx [run-enforcement-key kind]))
+
 (defn get-run-interface-type
   "The :type of interface INSTANCE `interface-name` from the stashed run
    interfaces (sl-s2oa). Falls back to `interface-name` itself when the

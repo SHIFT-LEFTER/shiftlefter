@@ -7,6 +7,8 @@
    [clojure.tools.cli :refer [parse-opts]]
    [shiftlefter.agent-doc :as agent-doc]
    [shiftlefter.costume :as costume]
+   [shiftlefter.costume.custody :as custody]
+   [shiftlefter.costume.names :as names]
    [shiftlefter.costume.wardrobe :as wardrobe]
    [shiftlefter.doctor :as doctor]
    [shiftlefter.gherkin.api :as api]
@@ -64,7 +66,15 @@
     :parse-fn tagd/parse-tag-list
     :validate [tagd/valid-tag-set? "must be one or more non-empty tags without whitespace, '@' only at the start, a key before any '='"]
     :assoc-fn (fn [m k v] (update m k (fnil into #{}) v))]
-   [nil "--dry-run" "Bind steps without executing (verify binding only)"]
+   ;; -n: the make/rsync/git "show what would happen, do nothing" letter
+   ;; (sl-mgmw, Chair-ruled 2026-10-20; -d would read as debug/daemon). A
+   ;; typing convenience — docs and hints keep the long form.
+   ["-n" "--dry-run" "Bind steps without executing (verify binding only)"]
+   [nil "--skip-denials" "Run without the derived-denials matrix (sl/expectations.edn): no browser opens for it; every report says 'matrix skipped by filter' (per run; never a config key)"]
+   [nil "--take-costume NAME" "Wear this costume although a person opened it (sl costume init/launch/the REPL); per run; repeatable"
+    :parse-fn str/trim
+    :validate [names/valid-costume-name? (str "must be a costume name (" names/costume-name-rule ")")]
+    :assoc-fn (fn [m k v] (update m k (fnil conj #{}) (keyword v)))]
    [nil "--hold-unplannable" "Run what plans, hold the rest: scenarios with undefined, ambiguous or binding-error steps are deselected at planning and listed as held (per run; never a config key)"]
    [nil "--max-parallel N" "Run up to N scenarios concurrently (default 1; @serial and auto-serialized scenarios run alone)"
     :parse-fn #(Integer/parseInt %)
@@ -73,6 +83,9 @@
     :parse-fn config/parse-capture-spec
     :validate [config/valid-capture-spec?
                "must be kind=policy pairs with policy one of never|on-failure|every-step"]]
+   [nil "--step-delay D" "Pause D after each step that ran, for a person watching (e.g. 800ms, 2s; 0ms = off). Step durations leave it out; the run record says the run was paced"
+    :parse-fn config/parse-step-delay
+    :validate [some? "must be a duration like 800ms or 2s (a whole number with ms or s)"]]
    ["-s" "--seed SEED" "Random seed (run: the run seed — recorded and handed down, must be positive; fuzz: trial seed)"
     :parse-fn #(Long/parseLong %)]
    ["-t" "--trials N" "Number of fuzz trials"
@@ -108,7 +121,7 @@
    [nil "--nrepl" "Start nREPL server (for IDE integration)"]
    [nil "--port PORT" "nREPL port (default: auto-select)"
     :parse-fn #(Integer/parseInt %)]
-   [nil "--chrome-path PATH" "Explicit Chrome binary path (sl costume init/relaunch)"]
+   [nil "--chrome-path PATH" "Explicit Chrome binary path (sl costume init/launch)"]
    [nil "--write-agents" "With `sl init`: append the agent on-ramp stanza to AGENTS.md (marker-guarded; sl-7dq5 F1 — never written without this explicit ask)"]
    [nil "--force" "Destroy a costume even if its browser is live (sl costume destroy)"]
    ;; sl-rju: low-profile, deliberately absent from --help. SL_NO_DAEMON is the
@@ -154,6 +167,7 @@
          result (runner/execute! (cond-> {:paths path-list
                                           :project-context project-context
                                           :dry-run (:dry-run opts)
+                                          :skip-denials (:skip-denials opts)
                                           :hold-unplannable (:hold-unplannable opts)
                                           :edn (:edn opts)
                                           :verbose (:verbose opts)
@@ -162,7 +176,9 @@
                                    (:junit-xml opts) (assoc :junit-xml (:junit-xml opts))
                                    (:html opts) (assoc :html (:html opts))
                                    (:max-parallel opts) (assoc :max-parallel (:max-parallel opts))
+                                   (:take-costume opts) (assoc :take-costumes (:take-costume opts))
                                    (:seed opts) (assoc :seed (:seed opts))
+                                   (:step-delay opts) (assoc :step-delay-ms (:step-delay opts))
                                    (:capture opts) (assoc :capture (:capture opts))
                                    (tag-filter-opt opts) (assoc :tag-filter (tag-filter-opt opts))
                                    (:config-path opts) (assoc :config-path (:config-path opts))
@@ -713,9 +729,11 @@
 ;; Costume Command (sl-rnm)
 ;; -----------------------------------------------------------------------------
 ;; Costumes are persistent, authenticated browser profiles. `init` launches the
-;; costume's plain Chrome and leaves it open for a one-time human login; the
-;; profile then persists so `sl run` can attach to it via a subject's :wears
-;; binding ("bring your own authenticated session"). No flags, no anti-detection.
+;; costume's plain Chrome and leaves it open for a one-time human login; `close`
+;; shuts it down cleanly; the profile then persists so `sl run` can wear it via
+;; a subject's :wears binding ("bring your own authenticated session"). A run
+;; refuses a costume still open by hand unless told --take-costume NAME
+;; (sl-3j7c). No flags, no anti-detection.
 
 (defn- print-costume-error!
   "Print a costume command's structured error to stderr."
@@ -725,41 +743,70 @@
 
 (def ^:private costume-usage
   (str "Usage: sl costume init <name> [--chrome-path PATH]\n"
-       "       sl costume relaunch <name> [--chrome-path PATH]\n"
+       "       sl costume launch <name> [--chrome-path PATH]\n"
+       "       sl costume hand-over <name>\n"
+       "       sl costume close <name>\n"
        "       sl costume list\n"
        "       sl costume destroy <name> [--force]"))
 
 (defn- costume-init-cmd
   [name-str {:keys [chrome-path]}]
   (if name-str
-    (let [opts   (cond-> {} chrome-path (assoc :chrome-path chrome-path))
+    (let [opts   (cond-> {:opened-via "sl costume init"} chrome-path (assoc :chrome-path chrome-path))
           result (costume/init-costume! (keyword name-str) opts)]
       (if (:error result)
         (do (print-costume-error! result) 1)
         (let [costume (:costume result)]
-          (println (format "Costume :%s launched on port %d (pid %d) -- log in, then it's ready."
-                           (name costume) (:port result) (:pid result)))
+          (println (format "Costume :%s launched on port %d (pid %d) -- log in, then `sl costume hand-over %s`."
+                           (name costume) (:port result) (:pid result) (name costume)))
+          (println "  A run will not wear it while it is open by hand; once handed over, it stays open and logged in for runs.")
           (println (format "  wardrobe: %s" (str (fs/absolutize (wardrobe/costume-dir costume)))))
           0)))
     (do (println "Usage: sl costume init <name> [--chrome-path PATH]") 2)))
 
-(defn- costume-relaunch-cmd
-  "Launch-only reopen of an existing costume for a human re-login
-   (sl-2de7): browser opens with no WebDriver session attached; a later
-   connect (or `sl run` via :wears) attaches."
+(defn- costume-launch-cmd
+  "Open an existing costume's Chrome for a person, nothing attached
+   (sl-2de7's relaunch, renamed by sl-3j7c)."
   [name-str {:keys [chrome-path]}]
   (if name-str
-    (let [opts   (cond-> {} chrome-path (assoc :chrome-path chrome-path))
-          result (costume/relaunch-costume! (keyword name-str) opts)]
+    (let [opts   (cond-> {:opened-via "sl costume launch"} chrome-path (assoc :chrome-path chrome-path))
+          result (costume/launch-costume! (keyword name-str) opts)]
       (if (:error result)
         (do (print-costume-error! result) 1)
         (do (println (if (= :already-running (:status result))
-                       (format "Costume :%s already running on port %d (pid %d) -- log in in that window."
+                       (format "Costume :%s already running on port %d (pid %d)."
                                name-str (:port result) (:pid result))
-                       (format "Costume :%s relaunched on port %d (pid %d) -- log in, then connect/run attaches."
-                               name-str (:port result) (:pid result))))
+                       (format "Costume :%s launched on port %d (pid %d) -- log in, then `sl costume hand-over %s`."
+                               name-str (:port result) (:pid result) name-str)))
             0)))
-    (do (println "Usage: sl costume relaunch <name> [--chrome-path PATH]") 2)))
+    (do (println "Usage: sl costume launch <name> [--chrome-path PATH]") 2)))
+
+(defn- costume-close-cmd
+  "Shut a costume's Chrome down cleanly (sl-3j7c): its cookies are written
+   to disk; a session cookie does not survive."
+  [name-str]
+  (if name-str
+    (let [result (costume/close-costume! (keyword name-str))]
+      (if (:error result)
+        (do (print-costume-error! result) 1)
+        (do (println (if (= :not-running (:status result))
+                       (format "Costume :%s is not running." name-str)
+                       (format "Costume :%s closed (pid %d)." name-str (:pid result))))
+            0)))
+    (do (println "Usage: sl costume close <name>") 2)))
+
+(defn- costume-hand-over-cmd
+  "Hand a costume a person opened over to runs (Chair ruling 2026-11-19):
+   it stays open and logged in; a run wears it without --take-costume."
+  [name-str]
+  (if name-str
+    (let [result (costume/hand-over-costume! (keyword name-str) {:via "sl costume hand-over"})]
+      (if (:error result)
+        (do (print-costume-error! result) 1)
+        (do (println (format "Costume :%s handed over (pid %d): it stays open and logged in, and a run wears it."
+                             name-str (:pid result)))
+            0)))
+    (do (println "Usage: sl costume hand-over <name>") 2)))
 
 (defn- costume-list-cmd
   []
@@ -779,7 +826,22 @@
                          (if-let [age (costume/age-label
                                        (get-in c [:meta :last-connected-at]) now)]
                            (str age " ago")
-                           "-")))))
+                           "-")))
+        ;; sl-3j7c: custody — who opened the running browser, who wears it.
+        (when-let [o (:open-for c)]
+          (println (str "  " (format "%-16s" "") " opened " (custody/describe-opener o))))
+        (when-let [w (:worn-by c)]
+          (println (str "  " (format "%-16s" "") " worn by " (custody/describe-lock w))))
+        ;; sl-5fn5: the OS gave the costume's port to another process.
+        (when-let [{:keys [port pid]} (:port-held-by c)]
+          (println (str "  " (format "%-16s" "") " port " port " is held by pid " pid
+                        " (not this costume's browser)")))))
+    ;; sl-a8j1: folders no verb can name are counted, never listed as costumes.
+    (when-let [odd (seq (wardrobe/not-costume-folders))]
+      (binding [*out* *err*]
+        (println (str "  " (count odd) (if (= 1 (count odd)) " folder" " folders")
+                      " in the wardrobe not named as a costume, which no costume command acts on: "
+                      (str/join ", " (map pr-str odd))))))
     0))
 
 (defn- costume-destroy-cmd
@@ -795,7 +857,11 @@
               (binding [*out* *err*]
                 (println (format "  rerun with: sl costume destroy %s --force" name-str))))
             1)
-        (do (println (format "Costume :%s destroyed." name-str)) 0)))
+        (do (println (format "Costume :%s destroyed." name-str))
+            (when-let [{:keys [port pid]} (:port-held-by result)]
+              (println (format "  Port %d is held by pid %d, not this costume's browser; it was left alone."
+                               port pid)))
+            0)))
     (do (println "Usage: sl costume destroy <name> [--force]") 2)))
 
 (defn costume-cmd
@@ -808,13 +874,25 @@
                                      (:config-path options) (assoc :config-path (:config-path options))))))
   ([arguments options project-context]
    (binding [wardrobe/*project-context* project-context]
-     (let [name-str (nth arguments 2 nil)]
-       (case (second arguments)
-         "init"     (costume-init-cmd name-str options)
-         "relaunch" (costume-relaunch-cmd name-str options)
-         "list"     (costume-list-cmd)
-         "destroy"  (costume-destroy-cmd name-str options)
-         (do (println costume-usage) 2))))))
+     (let [name-str (nth arguments 2 nil)
+           verb (second arguments)]
+       ;; sl-a8j1: every verb that takes a name checks it before any path
+       ;; or keyword is made of it — "" was the wardrobe, ".." its parent,
+       ;; and (keyword "a/b") is namespace a, name b. Un-runnable: exit 2.
+       (if (and name-str
+                (#{"init" "launch" "hand-over" "close" "destroy"} verb)
+                (not (names/valid-costume-name? name-str)))
+         (do (binding [*out* *err*]
+               (println (names/invalid-name-message name-str)))
+             2)
+         (case verb
+           "init"     (costume-init-cmd name-str options)
+           "launch"   (costume-launch-cmd name-str options)
+           "hand-over" (costume-hand-over-cmd name-str)
+           "close"    (costume-close-cmd name-str)
+           "list"     (costume-list-cmd)
+           "destroy"  (costume-destroy-cmd name-str options)
+           (do (println costume-usage) 2)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Daemon Command (sl-rju)
@@ -977,12 +1055,13 @@
       (:help options)
       (do
         (println "Usage:
-  sl run <path> [<path2> ...] [--step-paths p1,p2] [-c FILE|--config FILE] [--tags t1,t2] [--skip-tags t1,t2] [--max-parallel N] [--seed N] [--capture k=v,...] [--dry-run] [--hold-unplannable] [--edn] [--junit-xml PATH] [--html PATH] [-v]
+  sl run <path> [<path2> ...] [--step-paths p1,p2] [-c FILE|--config FILE] [--tags t1,t2] [--skip-tags t1,t2] [--max-parallel N] [--seed N] [--capture k=v,...] [--step-delay D] [-n|--dry-run] [--skip-denials] [--take-costume NAME] [--hold-unplannable] [--edn] [--junit-xml PATH] [--html PATH] [-v]
         (--hold-unplannable runs what plans and holds the rest: scenarios with undefined, ambiguous or binding-error steps are deselected at planning and listed as held; per run, never a config key)
         (--junit-xml writes a CI-ingestible report; no file on planning error — see ERRATA E009; under --dry-run: noticed on stderr, not written)
         (--html writes a self-contained HTML run report; open it in any browser, no server needed; under --dry-run: noticed on stderr, not written)
         (--max-parallel N runs up to N scenarios concurrently; @serial-tagged and auto-serialized scenarios run alone)
         (--capture kind=policy,... captures artifacts into the run's results dir; kinds screenshot/console/page-source, policies never/on-failure/every-step)
+        (--step-delay D pauses D (e.g. 800ms, 2s) after each step that ran, so a person can follow a demo; step durations leave it out and the run record says it was paced)
   sl fmt --check <path> [<path2> ...]   (validate files/directories)
   sl fmt --write <path> [<path2> ...]   (format in place)
   sl fmt --canonical <path>             (format to stdout)
@@ -999,6 +1078,9 @@
   sl gherkin ddmin <path> [--mode parse|pickles|lex|auto] [--strategy structured|raw-lines]
   sl verify [--ci] [--fuzzed] [--edn]   (validator checks, optionally full CI; framework-dev tool — exits 2 outside the framework repo)
   sl costume init <name> [--chrome-path PATH]   (launch a costume for one-time login)
+  sl costume launch <name> [--chrome-path PATH] (open a costume's Chrome for a person, nothing attached)
+  sl costume hand-over <name>                   (give a costume a person opened to runs; it stays open and logged in)
+  sl costume close <name>                       (shut a costume's Chrome down cleanly; its cookies are kept)
   sl costume list                               (list costumes + status)
   sl costume destroy <name> [--force]           (remove a costume; refuses while its browser is live)
   sl doctor [--list] [--edn]            (machine pre-flight probes; --list shows exactly what is and isn't checked)
@@ -1013,6 +1095,18 @@
       (do
         (println (version/version))
         0)
+
+      ;; sl-kp3v (Warden B06): -n/--dry-run is parsed globally but only
+      ;; `run` has a dry run. Accepted and ignored, it meant "do it":
+      ;; `sl costume destroy NAME --force -n` destroyed. Refused before any
+      ;; command code runs; cold and warm both come through here.
+      (and (:dry-run options) (not= "run" (first arguments)))
+      (do
+        (binding [*out* *err*]
+          (println (str "-n/--dry-run is a dry run of `sl run` only; `sl "
+                        (str/join " " (take 2 (remove #(str/starts-with? % "-") arguments)))
+                        "` has none, so nothing was done")))
+        2)
 
       (= (first arguments) "run")
       (run-cmd (rest arguments) options project-context)

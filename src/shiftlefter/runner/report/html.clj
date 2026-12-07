@@ -56,7 +56,6 @@
    before consolidating)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [clojure.walk :as walk]
             [shiftlefter.runner.reporter :as reporter]))
 
 ;; -----------------------------------------------------------------------------
@@ -79,11 +78,29 @@
         (str/replace ansi-escape-re "")
         (str/replace control-char-re ""))))
 
+(defn- ordered-postwalk
+  "`walk/postwalk`, keeping an array map's key order whatever its size.
+   postwalk rebuilds a map into `(empty m)`, which becomes a hash map past
+   eight entries and loses the order — and a crash record's order is
+   load-bearing (its readers match the sl-8orx fields first and the stack
+   last; sl-jgnx made the record larger than eight keys)."
+  [f form]
+  (let [walk (partial ordered-postwalk f)]
+    (f (cond
+         (instance? clojure.lang.PersistentArrayMap form)
+         (apply array-map (mapcat (fn [[k v]] [(walk k) (walk v)]) form))
+         (map? form) (into (empty form) (map (fn [[k v]] [(walk k) (walk v)])) form)
+         (record? form) form
+         (vector? form) (mapv walk form)
+         (set? form) (into (empty form) (map walk) form)
+         (seq? form) (doall (map walk form))
+         :else form))))
+
 (defn- clean-strings
   "Sanitize every string in the island data (the seam where terminal junk
    dies before it reaches the artifact)."
   [data]
-  (walk/postwalk #(if (string? %) (clean %) %) data))
+  (ordered-postwalk #(if (string? %) (clean %) %) data))
 
 ;; -----------------------------------------------------------------------------
 ;; Island emission
@@ -120,6 +137,51 @@
             :else
             (do (.append sb c)
                 (recur (inc i) in-string?))))))))
+
+(defn- island-breaking?
+  "Whether printed EDN text carries a raw `</` or `<!--` — the two
+   sequences that would end the island's <script> element."
+  [^String printed]
+  (or (str/includes? printed "</") (str/includes? printed "<!--")))
+
+(defn stringify-breaking-tokens
+  "sl-ktzu: every keyword, symbol or character in `data` whose printed form
+   carries `</` or `<!--` becomes that printed form as a STRING, which
+   `escape-island` then escapes. EDN has no escapes inside a token, so a
+   token like (keyword \"x<\" \"script\") — genuinely EDN, untouched by
+   scrub — could not be written safely at all; before, the integrity guard
+   THREW and the run's verdict was lost to a reporter throw (exit 3, no
+   HTML). Map keys included."
+  [data]
+  (ordered-postwalk #(if (and (or (keyword? %) (symbol? %) (char? %))
+                           (island-breaking? (pr-str %)))
+                    (pr-str %)
+                    %)
+                 data))
+
+(defn- stringify-every-token
+  "The backstop's form: every keyword, symbol and character as its printed
+   string. It cannot carry a raw `<` outside a string literal."
+  [data]
+  (ordered-postwalk #(if (or (keyword? %) (symbol? %) (char? %)) (pr-str %) %) data))
+
+(defn- island-violation
+  "The index of a raw `</` or `<!--` outside every string literal of the
+   escaped island text, or nil when clean."
+  [^String edn-str]
+  (let [n (count edn-str)
+        looking-at? (fn [i s] (.regionMatches edn-str i ^String s 0 (count s)))]
+    (loop [i 0 in-string? false]
+      (if (>= i n)
+        nil
+        (let [c (.charAt edn-str i)]
+          (cond
+            (and in-string? (= c \\)) (recur (+ i 2) true)
+            (= c \") (recur (inc i) (not in-string?))
+            (and (not in-string?) (= c \<)
+                 (or (looking-at? i "</") (looking-at? i "<!--")))
+            i
+            :else (recur (inc i) in-string?)))))))
 
 (defn- assert-island-integrity
   "Fail-loud backstop (sl-27uh defense-in-depth): re-scan the escaped island
@@ -188,7 +250,16 @@
    also bind *print-length*/*print-level*, which would TRUNCATE the island
    silently. Pinning makes emission context-independent."
   [island-data]
-  (-> island-data clean-strings reporter/pr-edn-str escape-island assert-island-integrity))
+  ;; sl-ktzu: tokens that would print `</` or `<!--` ride as strings first.
+  ;; Should a violation still survive, the backstop DEGRADES — every token
+  ;; stringified — instead of throwing: the verdict is never lost to the
+  ;; reporter (`assert-island-integrity` is kept for the form that must be
+  ;; clean and proves it).
+  (let [emit #(-> % clean-strings reporter/pr-edn-str escape-island)
+        first-try (emit (stringify-breaking-tokens island-data))]
+    (if (island-violation first-try)
+      (assert-island-integrity (emit (stringify-every-token island-data)))
+      first-try)))
 
 (defn build-document
   "Pure: build the self-contained HTML document string from the island data

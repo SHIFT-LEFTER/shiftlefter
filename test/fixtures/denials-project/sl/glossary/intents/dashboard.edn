@@ -1,0 +1,10 @@
+;; Dashboard — the page a member and an admin reach and a guest does not, so
+;; its :landmark is what PROVES a member's login (S6/S11, sl-snuc); since
+;; S13 was amended (sl-5ns1) a type with a login and no proving page is a
+;; planning error, so the fixture's Dashboard carries one. The greeting is
+;; rendered only for a logged-in browser.
+{:intent "Dashboard"
+ :location {:web {:path "/dashboard"}}
+ :landmark :greeting
+ :elements {:greeting {:bindings {:web {:css "[data-testid='greeting']"}}}
+            :first-article {:bindings {:web {:css "[data-testid='article'] a"}}}}}

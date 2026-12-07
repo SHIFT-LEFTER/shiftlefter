@@ -392,6 +392,26 @@
       (let [bad-arity (first (filter #(= :invalid-arity (:type %)) issues))]
         (is (= 5 (-> bad-arity :arity :actual)))))))
 
+(deftest test-planning-errors-carry-their-def-site
+  (testing "sl-6ux1: a planning error's :def-site rides :planning :errors; the projection still shields every other key"
+    (let [diagnostics {:errors [{:type :expectations/unknown-region
+                                 :message "cell row names unknown region \"Nope\""
+                                 :def-site {:file "sl/expectations.edn" :line 4}
+                                 :region "Nope"}
+                                {:type :expectations/no-proving-page
+                                 :message "user type :auditor has a login but no proving page"
+                                 :def-site {:file "sl/glossary/subjects.edn"}}
+                                {:type :circumstance/malformed
+                                 :message "no site at all"}]
+                       :counts {:total-issues 0}}
+          summary (report-edn/build-summary "run" 2 nil {:diagnostics diagnostics})
+          [a b c] (-> summary :planning :errors)]
+      (is (= {:file "sl/expectations.edn" :line 4} (:def-site a)))
+      (is (not (contains? a :region)) "the projection stays a projection")
+      (is (= {:file "sl/glossary/subjects.edn"} (:def-site b)) "file alone when the line is unknown")
+      (is (not (contains? c :def-site)) "absent, never nil, without a site")
+      (is (edn/read-string (with-out-str (report-edn/prn-summary summary)))))))
+
 (deftest test-planning-diagnostics-hint-passthrough
   (testing "Undefined issues carry the machine-readable :hint and :filter-info maps (sl-s04n)"
     (let [hint {:type :grammar/quoted-ref
@@ -532,6 +552,28 @@
       (is (nil? (-> err :errors first :token))
           "non-projected keys (record carriers) are dropped")
       (is (nil? (-> err :errors first :location)))
+      (is (= summary (read-string (pr-str summary))) "round-trips"))))
+
+(deftest test-load-failure-cause-chain-survives-serialization
+  (testing "a project-file load failure (setup.clj sl-csqs, hooks.clj sl-b6eb)
+            keeps its :causes vector — plain data, outermost first — while the
+            un-projected :cause class-name string stays out"
+    (let [chain [{:class "clojure.lang.Compiler$CompilerException"
+                  :message "Syntax error compiling at (sl/hooks.clj:2:12)."
+                  :source "sl/hooks.clj" :line 2 :column 12}
+                 {:class "java.lang.RuntimeException"
+                  :message "Unable to resolve symbol: no-such-fn in this context"}]
+          diagnostics {:errors [{:type :hooks/load-failed
+                                 :message "Failed to load hooks.clj: …\n  caused by: java.lang.RuntimeException: Unable to resolve symbol: no-such-fn in this context"
+                                 :path "sl/hooks.clj"
+                                 :cause "clojure.lang.Compiler$CompilerException"
+                                 :causes chain}]}
+          summary (report-edn/build-summary "run" 2 nil {:diagnostics diagnostics})
+          err (-> summary :planning :errors first)]
+      (is (= :hooks/load-failed (:type err)))
+      (is (= chain (:causes err)) "the chain rides the planning block whole")
+      (is (= 2 (-> err :causes first :line)) "with the compiler's own location keys")
+      (is (nil? (:cause err)) "the lone class-name string was never projected and still is not")
       (is (= summary (read-string (pr-str summary))) "round-trips"))))
 
 (deftest test-annotation-and-macro-errors-in-exit-2
@@ -897,6 +939,26 @@
 ;; Dropped-events Tests (sl-d7ks)
 ;; -----------------------------------------------------------------------------
 
+(deftest test-build-summary-matrix-record
+  (testing "sl-beaw: the record rides the executed summary with the scenarios' own code beside the fold"
+    (let [result {:scenarios [{:status :passed :steps [{:status :passed}]}]
+                  :counts {:passed 1 :failed 0 :pending 0 :skipped 0}}
+          ran {:status :ran :group "app" :result {:exit-code 1}}
+          summary (report-edn/build-summary "run-1" 1 result {:matrix ran :scenario-exit-code 0})]
+      (is (= ran (:matrix summary)))
+      (is (= 1 (:run/exit-code summary)) "the fold")
+      (is (= 0 (:run/scenario-exit-code summary)) "the scenarios alone")
+      (is (= :failed (:run/status summary)) "no new status value")))
+  (testing "skipped: the record, no scenario code (nothing to tell apart)"
+    (let [result {:scenarios [] :counts {:passed 0 :failed 0 :pending 0 :skipped 0}}
+          summary (report-edn/build-summary "run-1" 0 result {:matrix {:status :skipped :reason :filter :text "x"} :scenario-exit-code 0})]
+      (is (= :skipped (get-in summary [:matrix :status])))
+      (is (not (contains? summary :run/scenario-exit-code)))))
+  (testing "no record: byte-identical to before"
+    (let [result {:scenarios [] :counts {:passed 0 :failed 0 :pending 0 :skipped 0}}]
+      (is (= (report-edn/build-summary "run-1" 0 result {})
+             (report-edn/build-summary "run-1" 0 result {:matrix nil :scenario-exit-code nil}))))))
+
 (deftest test-build-summary-dropped-events
   (testing "Executed summaries carry :dropped-events when opts pass one"
     (let [result {:scenarios [{:status :passed :steps [{:status :passed}]}]
@@ -985,3 +1047,73 @@
   (let [base {:run-id "r" :exit-code 0 :status :passed :counts {:passed 1}}]
     (is (s/valid? ::reporter/run-summary
                   (assoc base :results-path "results/20260825T112500Z/login")))))
+
+(deftest test-build-summary-identity-lints
+  ;; sl-37b2: identity findings on steps aggregate into :diagnostics
+  ;; :identity-lints, one entry per ref/type/reason with :occurrences;
+  ;; absent when no step carries one (clean summaries byte-identical).
+  (let [finding {:type :identity/drift :ref "Checkout.submit" :interface :web
+                 :declared {:role "button" :name "Place order"}
+                 :found {:role "button" :name "Pay now"}
+                 :message "Checkout.submit: declared button \"Place order\", found button \"Pay now\""}
+        scenario (fn [steps] {:status :passed
+                              :plan {:plan/pickle {:pickle/id #uuid "00000000-0000-0000-0000-000000000002"
+                                                   :pickle/name "S"}}
+                              :steps steps})
+        summary-of (fn [scenarios]
+                     (report-edn/build-summary "run-id" 0
+                                               {:scenarios scenarios
+                                                :counts {:passed (count scenarios) :failed 0 :pending 0 :skipped 0}}
+                                               {}))]
+    (testing "findings aggregate under :diagnostics"
+      (let [s (summary-of [(scenario [{:status :passed :identity-findings [finding]}
+                                      {:status :passed}])
+                           (scenario [{:status :passed :identity-findings [finding]}])])]
+        (is (= [{:type :identity/drift :ref "Checkout.submit" :interface :web
+                 :declared {:role "button" :name "Place order"}
+                 :found {:role "button" :name "Pay now"}
+                 :message "Checkout.submit: declared button \"Place order\", found button \"Pay now\""
+                 :occurrences 2}]
+               (get-in s [:diagnostics :identity-lints])))))
+    (testing "no findings → no :diagnostics key at all"
+      (is (not (contains? (summary-of [(scenario [{:status :passed}])]) :diagnostics))))))
+
+;; -----------------------------------------------------------------------------
+;; The stale-retry mark (sl-g42r)
+;; -----------------------------------------------------------------------------
+
+(deftest test-build-summary-carries-the-stale-retry-index
+  (let [step (fn [status extra]
+               (merge {:status status
+                       :step {:step/id #uuid "00000000-0000-0000-0000-000000000003"
+                              :step/text ":alice clicks Feed.post[2].like"}}
+                      (when (= :failed status) {:error {:type :step/exception :message "stale"}})
+                      extra))
+        summary-of (fn [exit steps]
+                     (report-edn/build-summary
+                      "run-g42r" exit
+                      {:scenarios [{:status (if (zero? exit) :passed :failed)
+                                    :plan {:plan/pickle {:pickle/id #uuid "00000000-0000-0000-0000-000000000002"
+                                                         :pickle/name "Likes"}}
+                                    :steps steps}]
+                       :counts {:passed (if (zero? exit) 1 0) :failed exit :pending 0 :skipped 0}}
+                      {}))
+        mark ["Feed.post[2].like"]]
+    (testing "a GREEN step that retried is in the run's index: the only place a passing step speaks"
+      (is (= [{:scenario/name "Likes"
+               :scenario/id #uuid "00000000-0000-0000-0000-000000000002"
+               :step/id #uuid "00000000-0000-0000-0000-000000000003"
+               :step/text ":alice clicks Feed.post[2].like"
+               :refs mark}]
+             (:stale-retries (summary-of 0 [(step :passed {:stale-retry mark})])))))
+    (testing "a failing step that retried carries the mark on its failure entry too"
+      (let [s (summary-of 1 [(step :failed {:stale-retry mark})])]
+        (is (= mark (-> s :failures first :stale-retry)))
+        (is (= 1 (count (:stale-retries s))))))
+    (testing "no retry anywhere: neither key (summaries stay byte-identical)"
+      (let [s (summary-of 1 [(step :failed {})])]
+        (is (not (contains? s :stale-retries)))
+        (is (not (contains? (-> s :failures first) :stale-retry)))))
+    (testing "the summary stays EDN"
+      (let [s (summary-of 0 [(step :passed {:stale-retry mark})])]
+        (is (= s (edn/read-string (pr-str s))))))))

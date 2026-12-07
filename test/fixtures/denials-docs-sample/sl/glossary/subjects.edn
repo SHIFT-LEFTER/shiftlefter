@@ -1,0 +1,10 @@
+;; The glossary the samples on docs/derived-denials.md and
+;; docs/derived-denials-details.md are validated against
+;; (the-docs-samples-validate, expectations_test.clj): a visitor, a member
+;; who logs in through the form, and the four names the samples use.
+{:subjects
+ {:visitor {:desc "Not logged in."
+            :session {:web {:auth :none}}}
+  :member  {:desc "Logged in."
+            :instances [:alice]
+            :session {:web {:auth {:macro ":member/alice logs in"}}}}}}

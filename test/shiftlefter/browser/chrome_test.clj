@@ -128,18 +128,18 @@
                                       :version {:Browser "Chrome/120.0.0.0"
                                                 :Protocol-Version "1.3"
                                                 :User-Agent "Mozilla/5.0"
-                                                :webSocketDebuggerUrl "ws://127.0.0.1:9222/..."}})]
-      (let [result (chrome/probe-cdp 9222)]
+                                                :webSocketDebuggerUrl "ws://127.0.0.1:51234/..."}})]
+      (let [result (chrome/probe-cdp 51234)]
         (is (= :alive (:status result)))
         (is (map? (:version result)))
         (is (contains? (:version result) :Browser))))))
 
 ;; Integration test - only runs if SHIFTLEFTER_LIVE_CHROME env var is set
-;; To run: Start Chrome with --remote-debugging-port=9222, then set env var
+;; To run: Start Chrome with --remote-debugging-port=51234, then set env var
 (deftest ^:integration probe-cdp-live-test
   (if (System/getenv "SHIFTLEFTER_LIVE_CHROME")
-    (testing "live Chrome on port 9222"
-      (let [result (chrome/probe-cdp 9222)]
+    (testing "live Chrome on port 51234"
+      (let [result (chrome/probe-cdp 51234)]
         (is (= :alive (:status result)))
         (is (string? (get-in result [:version :Browser])))
         (is (string? (get-in result [:version :webSocketDebuggerUrl])))))
@@ -152,9 +152,9 @@
 
 (deftest build-chrome-args-test
   (testing "basic args"
-    (let [args (chrome/build-chrome-args {:port 9222
+    (let [args (chrome/build-chrome-args {:port 51234
                                           :user-data-dir "/tmp/profile"})]
-      (is (= ["--remote-debugging-port=9222"
+      (is (= ["--remote-debugging-port=51234"
               "--user-data-dir=/tmp/profile"
               "--no-first-run"
               "--no-default-browser-check"]
@@ -162,7 +162,7 @@
 
 (deftest launch-chrome-not-found-test
   (testing "launch! with nonexistent chrome-path returns error"
-    (let [result (chrome/launch! {:port 9222
+    (let [result (chrome/launch! {:port 51234
                                   :user-data-dir "/tmp/test"
                                   :chrome-path "/nonexistent/chrome"})]
       (is (has-error? result :persistent/chrome-not-found))))
@@ -172,7 +172,7 @@
                                        {:errors [{:type :persistent/chrome-not-found
                                                   :message "Chrome not found"
                                                   :data {:searched-paths []}}]})]
-      (let [result (chrome/launch! {:port 9222
+      (let [result (chrome/launch! {:port 51234
                                     :user-data-dir "/tmp/test"})]
         (is (has-error? result :persistent/chrome-not-found))))))
 
@@ -208,45 +208,31 @@
 ;; allocate-port tests
 ;; -----------------------------------------------------------------------------
 
-(deftest allocate-port-first-available-test
-  (testing "returns first port when nothing is running"
-    ;; Mock probe-cdp to always return :dead (nothing running)
-    (with-redefs [chrome/probe-cdp (fn [_port _opts] {:status :dead})]
-      (is (= 9222 (chrome/allocate-port)))))
+(deftest allocate-port-takes-an-os-assigned-port-test
+  ;; sl-mg0j: never a search from Chrome's well-known 51234.
+  (testing "the OS's free port, when nothing answers CDP there"
+    (with-redefs [chrome/os-free-port (constantly 51234)
+                  chrome/probe-cdp (fn [_port _opts] {:status :dead})]
+      (is (= 51234 (chrome/allocate-port))))))
 
-  (testing "custom start-port returns that port when available"
-    (with-redefs [chrome/probe-cdp (fn [_port _opts] {:status :dead})]
-      (is (= 9300 (chrome/allocate-port {:start-port 9300}))))))
-
-(deftest allocate-port-skips-in-use-test
-  (testing "skips ports that are in use"
-    ;; 9222 is alive, 9223 is dead
-    (with-redefs [chrome/probe-cdp (fn [port _opts]
-                                     (if (= port 9222)
-                                       {:status :alive :version {}}
-                                       {:status :dead}))]
-      (is (= 9223 (chrome/allocate-port)))))
-
-  (testing "skips multiple in-use ports"
-    ;; 9222, 9223, 9224 are alive, 9225 is dead
-    (with-redefs [chrome/probe-cdp (fn [port _opts]
-                                     (if (< port 9225)
-                                       {:status :alive :version {}}
-                                       {:status :dead}))]
-      (is (= 9225 (chrome/allocate-port))))))
+(deftest allocate-port-skips-a-port-that-answers-cdp-test
+  (let [offered (atom [51234 51235 51236])]
+    (with-redefs [chrome/os-free-port (fn [] (let [[p & more] @offered] (reset! offered (vec more)) p))
+                  chrome/probe-cdp (fn [port _opts]
+                                     (if (< port 51236) {:status :alive :version {}} {:status :dead}))]
+      (is (= 51236 (chrome/allocate-port))))))
 
 (deftest allocate-port-exhausted-test
-  (testing "returns error when all ports in range are in use"
-    ;; All ports alive
-    (with-redefs [chrome/probe-cdp (fn [_port _opts] {:status :alive :version {}})]
-      (let [result (chrome/allocate-port {:start-port 9222 :max-range 5})]
+  (testing "an error after max-tries ports all answered CDP"
+    (with-redefs [chrome/os-free-port (constantly 51234)
+                  chrome/probe-cdp (fn [_port _opts] {:status :alive :version {}})]
+      (let [result (chrome/allocate-port {:max-tries 3})]
         (is (has-error? result :persistent/no-port-available))
-        (is (= 9222 (-> result :errors first :data :start-port)))
-        (is (= 9226 (-> result :errors first :data :end-port)))))))
+        (is (= 3 (-> result :errors first :data :tries)))))))
 
 (deftest allocate-port-real-test
-  (testing "real allocation finds available port (nothing should be on 59000+)"
-    ;; Use high port range unlikely to have anything running
-    (let [port (chrome/allocate-port {:start-port 59000})]
+  (testing "a real allocation is a free, non-51234 port"
+    (let [port (chrome/allocate-port)]
       (is (integer? port))
-      (is (= 59000 port)))))
+      (is (not= 9222 port))
+      (is (= :dead (:status (chrome/probe-cdp port {:timeout-ms 200})))))))

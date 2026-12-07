@@ -1,0 +1,7 @@
+;; A spinner; the content never arrives, so the landmark is never there.
+;; Not in expectations.edn: adding it makes the run red (unclassified) on purpose.
+{:intent "Stuck"
+ :location {:web {:path "/access/stuck"}}
+ :landmark :content
+ :elements {:spinner {:bindings {:web {:css "#stuck-spinner"}}}
+            :content {:bindings {:web {:css "#stuck-content"}}}}}

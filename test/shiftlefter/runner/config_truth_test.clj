@@ -15,6 +15,7 @@
             [clojure.edn :as edn]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
+            [shiftlefter.adapters.registry :as adapters]
             [shiftlefter.core :as core]
             [shiftlefter.project-context :as project-context]
             [shiftlefter.project-projection :as projection]
@@ -342,3 +343,271 @@
           (is (= 2 (:exit-code result)))
           (is (= [:hooks/unknown-key] (planning-error-types summary)))
           (is (str/includes? (-> summary :planning :errors first :message) ":requires_serial")))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-avs7 — the documented-for-two-releases map-shaped etaoin :size reaches
+;; :config/invalid-adapter-opts at planning (exit 2), not provisioning (exit 4)
+;; -----------------------------------------------------------------------------
+
+(deftest map-shaped-etaoin-size-is-a-planning-error
+  (testing "run --dry-run: exit 2 naming :config/invalid-adapter-opts with the
+            found value and the [width height] suggestion — was exit 4
+            ('nth not supported on this type: PersistentArrayMap' from inside
+            etaoin at browser provisioning, counted as an error scenario)"
+    (with-project {:interfaces {:web {:type :web :adapter :etaoin
+                                      :config {:headless true
+                                               :adapter-opts {:size {:width 1280 :height 720}}}}}}
+      (fn [p]
+        (let [{:keys [result summary err]} (run-dry-edn p)
+              message (-> summary :planning :errors first :message)]
+          (is (= 2 (:exit-code result)))
+          (is (= [:config/invalid-adapter-opts] (planning-error-types summary)))
+          (is (str/includes? message "{:width 1280, :height 720}"))
+          (is (str/includes? message "did you mean [1280 720]?"))
+          (is (not (str/includes? err "PersistentArrayMap")))))))
+  (testing "the vector form passes the config stage (whatever the dry run
+            then says about the suite, it is not a config error)"
+    (with-project {:interfaces {:web {:type :web :adapter :etaoin
+                                      :config {:headless true
+                                               :adapter-opts {:size [1280 720]}}}}}
+      (fn [p]
+        (let [{:keys [summary]} (run-dry-edn p)]
+          (is (not (some #{:config/invalid-adapter-opts} (planning-error-types summary)))))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-djlc — an unknown interface key is a planning error on both surfaces,
+;; before any browser (the pure cases: config_interface_keys_test.clj)
+;; -----------------------------------------------------------------------------
+
+(deftest unknown-interface-key-is-a-planning-error-on-both-surfaces
+  (doseq [[what iface fragment]
+          [["a stale key under :config"
+            {:type :web :adapter :playwright :config {:pruning :found}}
+            "Interface :web :config has unknown key :pruning"]
+           ["a misspelt key under :config"
+            {:type :web :adapter :playwright :config {:member :found}}
+            "did you mean :members?"]
+           ["another adapter's key"
+            {:type :web :adapter :etaoin :config {:members :current}}
+            ":members is read by the :playwright adapter, not by :etaoin"]
+           ["an adapter key written on the entry"
+            {:type :web :adapter :playwright :members :found}
+            ":members belongs under :config"]]]
+    (testing (str what ": run --dry-run exits 2 naming :config/unknown-interface-key")
+      (with-project {:interfaces {:web iface}}
+        (fn [p]
+          (let [{:keys [result summary]} (run-dry-edn p)]
+            (is (= 2 (:exit-code result)))
+            (is (= [:config/unknown-interface-key] (planning-error-types summary)))
+            (is (str/includes? (-> summary :planning :errors first :message) fragment))))))
+    (testing (str what ": orient exits 1 with the [error/config] line")
+      (with-project {:interfaces {:web iface}}
+        (fn [p]
+          (let [{:keys [code out]} (orient p)]
+            (is (= 1 code))
+            (is (str/includes? out "[error/config] :config/unknown-interface-key"))
+            (is (str/includes? out fragment)))))))
+  (testing "the right shape passes the config stage"
+    (with-project {:interfaces {:web {:type :web :adapter :playwright
+                                      :config {:headless true :members :found}}}}
+      (fn [p]
+        (let [{:keys [summary]} (run-dry-edn p)]
+          (is (not (some #{:config/unknown-interface-key} (planning-error-types summary)))))))))
+
+;; sl-0jjj — an :adapter-opts key the adapter does not read is a planning
+;; error on both surfaces (the pure cases: config_interface_keys_test.clj)
+(deftest unknown-adapter-opt-is-a-planning-error-on-both-surfaces
+  (let [iface {:type :web :adapter :etaoin :config {:headless true :adapter-opts {:channel "chrome"}}}
+        fragment ":channel is read by the :playwright adapter, not by :etaoin"]
+    (testing "run --dry-run exits 2 naming :config/unknown-adapter-opt"
+      (with-project {:interfaces {:web iface}}
+        (fn [p]
+          (let [{:keys [result summary]} (run-dry-edn p)]
+            (is (= 2 (:exit-code result)))
+            (is (= [:config/unknown-adapter-opt] (planning-error-types summary)))
+            (is (str/includes? (-> summary :planning :errors first :message) fragment))))))
+    (testing "orient exits 1 with the [error/config] line"
+      (with-project {:interfaces {:web iface}}
+        (fn [p]
+          (let [{:keys [code out]} (orient p)]
+            (is (= 1 code))
+            (is (str/includes? out "[error/config] :config/unknown-adapter-opt"))
+            (is (str/includes? out fragment))))))))
+
+;; sl-j2c3 (a), parity rule 1: an adapter that is supported but whose
+;; dependency is not reachable is a fact about the config and the classpath,
+;; no feature needed, so the projection reports it exactly as the run does.
+
+(deftest adapter-not-bundled-is-the-same-error-on-both-surfaces
+  (let [config {:interfaces {:web {:type :web :adapter :playwright}}}]
+    (testing "the dependency NOT reachable now: run --dry-run exits 2, orient
+              exits 1, and the two carry the same error type and message"
+      (with-redefs [adapters/class-available? (constantly false)]
+        (with-project config
+          (fn [p]
+            (let [{:keys [result summary]} (run-dry-edn p)
+                  run-err (-> summary :planning :errors first)
+                  {:keys [code out]} (orient p)
+                  proj (projection-of p)
+                  proj-err (first (filter #(= :config/adapter-not-bundled (:type %))
+                                          (:diagnostics proj)))]
+              (is (= 2 (:exit-code result)))
+              (is (= [:config/adapter-not-bundled] (planning-error-types summary)))
+              (is (= 1 code))
+              (is (str/includes? out "[error/config] :config/adapter-not-bundled"))
+              (is (= :error (:status proj)))
+              (is (= :error (:severity proj-err)))
+              (is (= :config (:stage proj-err)))
+              (is (= (:message run-err) (:message proj-err))
+                  "one fn, one message")
+              (is (= (:data run-err) (:data proj-err))))))))
+    (testing "the SAME config with the dependency reachable now: neither
+              surface reports it. The probe asks the classpath at each call
+              (Chair's condition: what is reachable now, not what the jar
+              was built with), so flipping it flips both surfaces"
+      (with-redefs [adapters/class-available? (constantly true)]
+        (with-project config
+          (fn [p]
+            (let [{:keys [summary]} (run-dry-edn p)
+                  proj (projection-of p)]
+              (is (not (some #{:config/adapter-not-bundled}
+                             (planning-error-types summary))))
+              (is (not (some #(= :config/adapter-not-bundled (:type %))
+                             (:diagnostics proj)))))))))
+    (testing "normalize's errors come first on both surfaces (the run's order)"
+      (with-redefs [adapters/class-available? (constantly false)]
+        (with-project {:interfaces {:web {:type :web :adapter :playwright
+                                          :config {:pruning :found}}}}
+          (fn [p]
+            (let [{:keys [summary]} (run-dry-edn p)
+                  proj (projection-of p)]
+              (is (= [:config/unknown-interface-key :config/adapter-not-bundled]
+                     (planning-error-types summary)))
+              (is (= [:config/unknown-interface-key :config/adapter-not-bundled]
+                     (->> (:diagnostics proj)
+                          (filter #(= :error (:severity %)))
+                          (filter #(= :config (:stage %)))
+                          (mapv :type)))))))))))
+
+;; sl-j2c3 (b), parity rule 2: the projection does not read the features and
+;; says so. The human line is sl-a55s's; the machine form is this key.
+
+;; sl-j2c3 round 2 (Chair 2026-11-18): `sl orient --edn` exits 1 when the
+;; projection's status is :error, as the human form always has. It still
+;; prints the whole value.
+
+(deftest orient-edn-exits-1-on-an-error-projection-like-the-human-form
+  (with-project {:interfaces {:web {:type :web :adapter :playwright
+                                    :config {:pruning :found}}}}
+    (fn [p]
+      (let [out (java.io.StringWriter.)
+            code (binding [*out* out *err* (java.io.StringWriter.)]
+                   (core/dispatch ["orient" "--edn" "-c" (:config-path p)]))
+            value (edn/read-string (str out))]
+        (is (= 1 code))
+        (is (= 1 (:code (orient p))) "the human form, same project")
+        (is (= :error (:status value)) "the whole value is still printed")
+        (is (some #(= :config/unknown-interface-key (:type %)) (:diagnostics value))))))
+  (testing "a healthy project still exits 0 in both forms"
+    (with-project {:interfaces {:web {:type :web :adapter :etaoin}}}
+      (fn [p]
+        (is (= 0 (:code (orient p))))
+        (is (= 0 (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)]
+                   (core/dispatch ["orient" "--edn" "-c" (:config-path p)]))))))))
+
+(deftest orient-says-features-are-not-checked-on-both-forms
+  (with-project {:interfaces {:web {:type :web :adapter :etaoin}}}
+    (fn [p]
+      (testing "human: the scope line names the dry run"
+        (let [{:keys [out]} (orient p)]
+          (is (str/includes? out "Not checked: your features"))
+          (is (str/includes? out "`sl run --dry-run`"))))
+      (testing "--edn: the projection value carries :not-checked"
+        (let [out (java.io.StringWriter.)
+              code (binding [*out* out *err* (java.io.StringWriter.)]
+                     (core/dispatch ["orient" "--edn" "-c" (:config-path p)]))
+              value (edn/read-string (str out))]
+          (is (= 0 code))
+          (is (= [{:what :features :gate "sl run --dry-run"}]
+                 (:not-checked value))))))))
+
+;; sl-j2c3 (d), parity rule 4: a real run's HTML report carries the config
+;; lints the console printed. The report script draws them from the data
+;; island (pinned under node in report_smoke_test); this pins that the
+;; island of a real PASSING run holds them, and that the JUnit file of the
+;; same run carries them too.
+
+(defn- html-island [path]
+  (let [doc (slurp (str path))
+        marker "id=\"run-data\">"
+        start (long (+ (str/index-of doc marker) (count marker)))
+        end (long (str/index-of doc "</script>" start))]
+    (edn/read-string (subs doc start end))))
+
+(deftest a-passing-runs-html-report-carries-the-config-lints
+  ;; the lint here is the costume an adapter cannot wear: since sl-ev84 an
+  ;; unknown top-level key is a planning error, not a lint
+  (with-project (-> report-config
+                    (assoc-in [:interfaces :sms] {:type :sms :adapter :sms-mock})
+                    (assoc :costumes {:finance {:interface :sms}}))
+    (fn [{:keys [dir config-path]}]
+      (let [html (fs/path dir "sl" "report.html")
+            junit (fs/path dir "sl" "results.xml")
+            {:keys [result err]} (run-captured {:paths [simple-feature]
+                                                :step-paths [fixture-steps]
+                                                :config-path config-path})]
+        (is (= 0 (:exit-code result)) "a lint never changes the verdict")
+        (is (str/includes? err "Config warning: costume :finance is declared for interface :sms")
+            "control: the console says it")
+        (let [lints (get-in (html-island html) [:diagnostics :config-lints])]
+          (is (= 1 (count lints)))
+          (is (= ":config/costume-adapter-unsupported" (str (:type (first lints)))))
+          (is (str/includes? (:message (first lints)) "cannot wear a costume"))
+          (is (some? (get-in (first lints) [:def-site :file]))
+              "the config file it came from, for the report to show"))
+        (testing "and so does the JUnit file, as <system-err> on the feature
+                  suite (round 2, shape ruled by the Chair 2026-11-18)"
+          (let [xml (slurp (str junit))]
+            (is (str/includes? xml "<system-err>"))
+            (is (str/includes? xml "Config warning: costume :finance is declared for interface :sms"))))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-74hq — a Playwright :members value it does not know is refused at
+;; planning (exit 2), before any browser, wherever it is written
+;; -----------------------------------------------------------------------------
+
+(deftest an-unknown-playwright-members-value-is-a-planning-error
+  (doseq [[where cfg] [["under :config" {:headless true :members :fast}]
+                       ["under :adapter-opts" {:headless true :adapter-opts {:members :fast}}]]]
+    (testing (str "run --dry-run, :members :fast " where)
+      (with-project {:interfaces {:web {:type :web :adapter :playwright :config cfg}}}
+        (fn [p]
+          (let [{:keys [result summary]} (run-dry-edn p)]
+            (is (= 2 (:exit-code result)))
+            (is (= [:config/invalid-members] (planning-error-types summary)))))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-nldc — a string element binding in a collection-owning intent is a
+;; planning error with its file and line, not a step failure
+;; -----------------------------------------------------------------------------
+
+(deftest a-string-element-in-a-collection-owning-intent-is-a-planning-error
+  (with-project {}
+    (fn [{:keys [dir] :as p}]
+      (let [idir (fs/path dir "sl" "glossary" "intents")]
+        (fs/create-dirs idir)
+        (spit (str (fs/path idir "feed.edn"))
+              (pr-str {:intent "Feed"
+                       :elements {:more {:bindings {:web "text=Load more"}}}
+                       :collections {:posts {:intent "Post" :cardinality :many}}}))
+        (spit (str (fs/path idir "post.edn"))
+              (pr-str {:intent "Post" :root {:web {:css "article"}}
+                       :elements {:title {:bindings {:web {:css "h2"}}}}})))
+      (let [{:keys [result summary]} (run-dry-edn p)
+            wrapper (->> summary :planning :errors (filter #(= :glossary/intents-load-failed (:type %))) first)
+            e (->> (:errors wrapper) (filter #(= :intent/element-locator-unsupported (:type %))) first)]
+        (is (= 2 (:exit-code result)))
+        (is (some? wrapper) (pr-str (planning-error-types summary)))
+        (is (some? e) (pr-str (:errors wrapper)))
+        (is (str/ends-with? (str (get-in e [:def-site :file])) "feed.edn") "the file the author fixes")
+        (is (str/includes? (str (:message e)) "Feed.more"))))))

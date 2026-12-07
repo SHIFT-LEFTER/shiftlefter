@@ -9,6 +9,8 @@
    `invoke-step` and `execute-scenario` from this ns."
   (:require [shiftlefter.capabilities.ctx :as cap]
             [shiftlefter.events :as events]
+            [shiftlefter.interrupt :as interrupt]
+            [shiftlefter.intent.identity :as ident]
             [shiftlefter.intent.state :as intent-state]
             [shiftlefter.step :as step]
             [shiftlefter.stepengine.bindings :as bindings]
@@ -103,10 +105,24 @@
         ;; folds its digest here; lifted onto the result only when a poll
         ;; happened, so non-polling steps are byte-identical.
         polls (atom nil)
-        result (binding [step/*poll-counts* polls]
-                 (apply-step-fn step-fn args scenario-ctx))]
+        ;; Identity records (sl-37b2): every declared resolution on the
+        ;; browser step path records one; the lift rule (last record per
+        ;; ref, status-aware) decides what the step carries. Absent when no
+        ;; resolution was declared, so undeclared steps are byte-identical.
+        outcomes (atom [])
+        ;; Stale retries (sl-g42r): the references whose action found a stale
+        ;; member, looked it up again and acted once more. Absent when none,
+        ;; so every other step is byte-identical.
+        stale (atom [])
+        result (binding [step/*poll-counts* polls
+                         step/*identity-outcomes* outcomes
+                         step/*stale-retries* stale]
+                 (apply-step-fn step-fn args scenario-ctx))
+        findings (ident/lift-findings @outcomes (:status result))]
     (cond-> result
-      @polls (assoc :poll-counts @polls))))
+      @polls (assoc :poll-counts @polls)
+      findings (assoc :identity-findings findings)
+      (seq @stale) (assoc :stale-retry @stale))))
 
 (defn- apply-step-fn
   "The apply half: call the step fn and classify its return (map / nil /
@@ -140,6 +156,11 @@
                  :value result}}))
 
     (catch Throwable t
+      (if (interrupt/interrupt? t)
+        ;; sl-900i: an interrupt is a request to stop, never a failed step —
+        ;; the step loop stops here as at its step boundary (sl-617t)
+        {:status :interrupted
+         :scenario scenario-ctx}
       (let [data (when (instance? clojure.lang.ExceptionInfo t)
                    (ex-data t))
             error-class (recognized-error-class data)]
@@ -149,7 +170,7 @@
                          :message (ex-message t)
                          :exception-class (.getName (class t))
                          :data data}
-                  error-class (assoc :error/class error-class))}))))
+                  error-class (assoc :error/class error-class))})))))
 
 ;; -----------------------------------------------------------------------------
 ;; SVO Event Emission
@@ -218,9 +239,28 @@
     (some #(= :pending %) statuses) :pending
     :else :passed))
 
+(defn- wrapper-status
+  "The status of a macro call line, from its children's statuses (sl-xi1qu).
+   Any failed → failed; else any pending → pending; else passed only when
+   every one of the macro's `child-count` steps has a result and all of
+   them passed; otherwise skipped. So a call whose steps never ran (an
+   earlier step failed, or the run was stopped before or inside it), and
+   one whose child results are missing, never reads as passed.
+
+   Not `rollup-status`: that one also gives a scenario its verdict from its
+   real steps, and stays as it is."
+  [child-count statuses]
+  (cond
+    (some #(= :failed %) statuses) :failed
+    (some #(= :pending %) statuses) :pending
+    (and (pos-int? child-count)
+         (= child-count (count statuses))
+         (every? #(= :passed %) statuses)) :passed
+    :else :skipped))
+
 (defn- rollup-wrapper-statuses
   "Post-process step results to roll up wrapper statuses from children.
-   Wrapper's status is derived from its children's statuses."
+   Wrapper's status is derived from its children's statuses (`wrapper-status`)."
   [step-results]
   (let [results-vec (vec step-results)
         n (count results-vec)]
@@ -236,11 +276,37 @@
             (let [child-count (get-wrapper-child-count result)
                   children (subvec results-vec (inc i) (min n (+ i 1 child-count)))
                   child-statuses (map :status children)
-                  rolled-status (rollup-status child-statuses)
+                  rolled-status (wrapper-status child-count child-statuses)
                   child-duration (reduce + 0.0 (keep :duration-ms children))
                   updated-wrapper (assoc result :status rolled-status
                                          :duration-ms child-duration)]
               (recur (inc i) (conj output updated-wrapper)))))))))
+
+(def ^:private pause-slice-ms
+  "The longest single sleep inside a step pause: an abort or a stale run
+   token is noticed within this."
+  50)
+
+(defn- pause!
+  "The pause after a leaf step (sl-pc58, --step-delay / [:runner
+   :step-delay-ms]): sleep `ms` in slices of at most `pause-slice-ms`,
+   checking `abort/stop?` on `run-token` between slices — an abort or a
+   stale token ends it early, and the loop's next step-boundary check stops
+   the scenario as it would have anyway (Ctrl-C is an abort request, so it
+   lands here). Returns nil, or `:interrupted` when the thread was
+   interrupted during it (the crash ceiling's interrupt, sl-900i, or any
+   other): the sleep cleared the flag, and the caller restores it on the
+   :interrupted path."
+  [ms run-token]
+  (let [end-ns (+ (System/nanoTime) (* (long ms) 1000000))]
+    (try
+      (loop []
+        (let [left-ms (/ (- end-ns (System/nanoTime)) 1e6)]
+          (when (and (pos? left-ms) (not (abort/stop? run-token)))
+            (Thread/sleep (long (max 1 (min pause-slice-ms (Math/ceil left-ms)))))
+            (recur))))
+      nil
+      (catch InterruptedException _ :interrupted))))
 
 (defn- classify-and-execute-step
   "Execute a single bound step within scenario context.
@@ -251,9 +317,17 @@
    - Regular (provision capability, emit event, invoke)
 
    Returns {:step-result ... :scenario-ctx ... :status ...} (+
-   :capture-failures when capture infrastructure failed, sl-3q9r) for
-   loop recur. `step-index` is the step's 1-based position — capture
-   filenames key on it."
+   :capture-failures when capture infrastructure failed, sl-3q9r; +
+   :interrupted-after-step true when an interrupt landed in the step's
+   pause, sl-pc58) for loop recur. `step-index` is the step's 1-based
+   position — capture filenames key on it.
+
+   Pacing (sl-pc58): with `:step-delay-ms` in opts, a regular step whose
+   body ran (passed, failed or pending) ends with `pause!` — after its
+   clock stopped and after capture, so the pause is never in its
+   :duration-ms and the screenshot is of the settled step. A skipped step,
+   a macro wrapper (its children are leaf steps and pause each), a
+   provisioning failure and an interrupted step do not pause."
   [bound-step step-index scenario-ctx scenario-status interfaces registry opts]
   (cond
     ;; Previous step failed/pending → skip
@@ -298,7 +372,7 @@
                 ;; on the ref's :attachment/duration-ms, never in step
                 ;; durations) and against the step's resulting ctx, whose
                 ;; capabilities are still live.
-                captured (when-let [copts (:capture opts)]
+                captured (when-let [copts (and (not= :interrupted (:status result)) (:capture opts))]
                            (capture/capture-step!
                             (:scenario result) copts
                             {:step-index step-index
@@ -312,23 +386,34 @@
                                         (when (or (not (contains? before k))
                                                   (not= v (get before k)))
                                           k))
-                                      after)))]
+                                      after)))
+                ;; sl-pc58: the pause is the step's last part, after the
+                ;; clock and after capture. An interrupted body skips it.
+                paused (when-let [d (and (not= :interrupted (:status result))
+                                         (:step-delay-ms opts))]
+                         (pause! d (:run-token opts)))]
             (cond-> {:step-result
                      (cond-> (assoc (prov/make-step-result
-                                     bound-step (:status result)
+                                     ;; sl-900i: an interrupted step did not finish
+                                     bound-step (if (= :interrupted (:status result)) :skipped (:status result))
                                      (:scenario result) (:error result))
                                     :duration-ms duration-ms)
                        ;; sl-tcsq: the step's poll digest, absent when
                        ;; nothing polled.
                        (:poll-counts result)
                        (assoc :poll-counts (:poll-counts result))
+                       ;; sl-37b2: identity findings, absent when none.
+                       (:identity-findings result)
+                       (assoc :identity-findings (:identity-findings result))
                        produced (assoc :bindings/produced (vec produced))
                        (seq (:refs captured))
                        (assoc :attachments (:refs captured)))
                      :scenario-ctx (:scenario result)
                      :status (:status result)}
               (seq (:failures captured))
-              (assoc :capture-failures (:failures captured)))))))))
+              (assoc :capture-failures (:failures captured))
+              (= :interrupted paused)
+              (assoc :interrupted-after-step true))))))))
 
 (defn observation-error?
   "True when `error` (a step/scenario error map, or nil) carries the
@@ -392,7 +477,7 @@
       (contains? raw-results :aborted-after)
       (-> (assoc :status :skipped)
           (dissoc :error)
-          (assoc :held {:reason :aborted
+          (assoc :held {:reason (or (:stopped-reason raw-results) :aborted)
                         :after-step (:aborted-after raw-results)})))))
 
 (defn execute-scenario
@@ -421,7 +506,8 @@
    - Steps execute in order, threading scenario-ctx
    - On failure/pending, remaining steps are skipped
    - Synthetic steps (macro wrappers) pass without execution
-   - Wrapper status rolls up from children (any fail → fail, any pending → pending)
+   - Wrapper status rolls up from children (any fail → fail, any pending →
+     pending, all ran and passed → passed, otherwise skipped)
    - Auto-provisioning: if step has :svo with :interface, capability is provisioned"
   ([plan initial-ctx] (execute-scenario plan initial-ctx nil))
   ([plan initial-ctx opts]
@@ -440,6 +526,10 @@
                              (get-in plan [:plan/pickle :pickle/id]))
            interfaces (:interfaces opts)
            registry   (:adapter-registry opts)
+           ;; sl-vkrq: the run token every registry write carries (A1) and
+           ;; the cleanup wrapper's volatile (nil for bare callers).
+           run-token  (:run-token opts)
+           ctx-sink   (:ctx-sink opts)
            ;; Stash the run's interfaces config into scenario ctx (sl-3jr4):
            ;; step bodies resolve named locations against the interface's
            ;; :config :base-url. Done before eager provisioning so the stash
@@ -449,6 +539,9 @@
                          ;; Global :timing rung (sl-99u2) — same stash
                          ;; pattern; step/timing resolves against it.
                          (seq (:timing opts)) (cap/assoc-run-timing (:timing opts))
+                         ;; Effective :enforcement block (sl-37b2) — the
+                         ;; browser resolve path reads :identity-drift.
+                         (seq (:enforcement opts)) (cap/assoc-run-enforcement (:enforcement opts))
                          ;; Reserve the data plane (sl-yh7). `or` — Before
                          ;; hooks may already have mirrored contributions in.
                          :always (update bindings/bindings-key #(or % {})))
@@ -465,6 +558,9 @@
                                     (or (:ctx eager-result) initial-ctx))
          ;; Execute steps with fail-fast
          (let [provisioned-ctx (:ok eager-result)
+               ;; sl-vkrq: eagerly provisioned capabilities are reapable
+               ;; even if the first step throws out of the weave.
+               _ (when ctx-sink (vswap! ctx-sink assoc :ctx provisioned-ctx))
                raw-results
                (loop [remaining-steps (:plan/steps plan)
                       executed-steps []
@@ -484,10 +580,14 @@
                    ;; and the scenario is held (finalize-scenario-results);
                    ;; returning normally is what lets Afters and cleanup
                    ;; run. A scenario already red is left to its fail-fast
-                   ;; skips: it has its verdict.
-                   (and (= :passed scenario-status) (abort/requested?))
+                   ;; skips: it has its verdict. sl-vkrq: the SAME check
+                   ;; stops a scenario for a runner crash (reason
+                   ;; :interrupted) and for a stale run token (the run
+                   ;; ended while this worker overran the crash bound, A1).
+                   (and (= :passed scenario-status) (abort/stop? run-token))
                    {:status :skipped
                     :aborted-after (count executed-steps)
+                    :stopped-reason (abort/stop-reason run-token)
                     :steps (into executed-steps
                                  (map #(prov/make-step-result % :skipped scenario-ctx nil))
                                  remaining-steps)
@@ -495,15 +595,56 @@
                     :capture-failures capture-failures}
 
                    :else
-                   (let [{:keys [step-result scenario-ctx status]
+                   (let [step-index (inc (count executed-steps))
+                         ;; sl-vkrq: the crash record's "step k of n", and
+                         ;; the ctx the cleanup wrapper's catch reaps if
+                         ;; this step throws out of the weave.
+                         _ (abort/at-step! run-token (:scenario-id opts)
+                                           {:index step-index
+                                            :text (get-in (first remaining-steps) [:step :step/text])})
+                         _ (when ctx-sink (vswap! ctx-sink assoc :ctx scenario-ctx))
+                         {:keys [step-result scenario-ctx status interrupted-after-step]
                           step-capture-failures :capture-failures}
                          (classify-and-execute-step (first remaining-steps)
-                                                    (inc (count executed-steps))
+                                                    step-index
                                                     scenario-ctx scenario-status
                                                     interfaces registry opts)]
-                     (recur (rest remaining-steps)
-                            (conj executed-steps step-result)
-                            scenario-ctx
-                            status
-                            (into capture-failures step-capture-failures)))))]
+                     (cond
+                       (or (= :interrupted status)
+                           (and interrupted-after-step (= :passed status)))
+                       ;; sl-900i: the step-boundary stop, reason :interrupted —
+                       ;; the scenario is held, its Afters and cleanup run. The
+                       ;; thread's flag is set again AFTER them (the cleanup
+                       ;; wrapper, told through ctx-sink), so their own driver
+                       ;; calls are not cut short; a bare caller gets it now.
+                       ;; sl-pc58: an interrupt in a passed step's pause takes
+                       ;; the same path; that step finished and keeps :passed.
+                       (do (if ctx-sink
+                             (vswap! ctx-sink assoc :interrupted true)
+                             (interrupt/restore-flag!))
+                           {:status :skipped
+                            :aborted-after (cond-> (count executed-steps)
+                                             interrupted-after-step inc)
+                            :stopped-reason :interrupted
+                            :steps (into (conj executed-steps step-result)
+                                         (map #(prov/make-step-result % :skipped scenario-ctx nil))
+                                         (rest remaining-steps))
+                            :scenario-ctx scenario-ctx
+                            :capture-failures (into capture-failures step-capture-failures)})
+
+                       :else
+                       (do
+                         ;; sl-pc58: an interrupt in a failed or pending
+                         ;; step's pause — the scenario keeps the verdict
+                         ;; its step earned (fail-fast skips the rest); the
+                         ;; flag is set again as on the path above.
+                         (when interrupted-after-step
+                           (if ctx-sink
+                             (vswap! ctx-sink assoc :interrupted true)
+                             (interrupt/restore-flag!)))
+                         (recur (rest remaining-steps)
+                              (conj executed-steps step-result)
+                              scenario-ctx
+                              status
+                              (into capture-failures step-capture-failures)))))))]
            (finalize-scenario-results raw-results plan)))))))

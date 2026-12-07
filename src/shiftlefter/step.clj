@@ -106,11 +106,24 @@
 (def default-timing
   "Framework-default timing for custom steps that call `poll-until` bare:
    30s deadline, 500ms poll interval. Builtins carry their own class
-   defaults via the :defaults opt; every config rung overrides both."
-  {:deadline-ms 30000 :interval-ms 500})
+   defaults via the :defaults opt; every config rung overrides both.
+   `:settle-ms` (sl-5ns1, S12) is the derived-denials settle time — how
+   long the same answer must hold before a visit is named; 500 ms is the
+   starting guess the first executor slice measured Conduit against."
+  {:deadline-ms 30000 :interval-ms 500 :settle-ms 500})
+
+(def verify-timing-defaults
+  "Verify-class bottom rung of the :timing ladder — the browser step layer's
+   historical retry budget for `should see` / `should be on` (3000 ms,
+   polling every 100 ms). Lives here (sl-5ns1) so the derived-denials
+   executor and the verification steps read ONE number: the deadline a
+   visit has to be named is the deadline `should see` has to see. Any
+   config rung overrides it."
+  {:deadline-ms 3000 :interval-ms 100})
 
 (s/def ::deadline-ms pos-int?)
 (s/def ::interval-ms pos-int?)
+(s/def ::settle-ms pos-int?)
 (s/def ::timing-source #{:override :instance :interface :global :default})
 (s/def ::deadline-source ::timing-source)
 (s/def ::interval-source ::timing-source)
@@ -163,6 +176,18 @@
 (s/fdef timing
   :args (s/cat :ctx map? :opts (s/? map?))
   :ret ::resolved-timing)
+
+(defn timing-value
+  "One timing key down the same ladder `timing` walks (sl-5ns1): `{:value
+   N :source kw}` for `k` (`:deadline-ms`, `:interval-ms` or `:settle-ms`),
+   resolving override > instance > interface > global > default exactly as
+   `timing` does for its two keys. `opts` as for `timing` (`:defaults`,
+   `:default-type`, or the key itself as an override)."
+  [ctx k opts]
+  (let [instance (interface-instance ctx (:default-type opts))
+        iface-type (cap/get-run-interface-type ctx instance)
+        [v src] (resolve-timing-key ctx opts instance iface-type k)]
+    {:value v :source src}))
 
 (def ^:private observed-value-max-chars
   "Cap on the printed length of :last-value / :last-error data in a timeout
@@ -243,6 +268,40 @@
    sees the root nil and is not counted."
   nil)
 
+(def ^:dynamic *identity-outcomes*
+  "Per-step identity-read accumulator (sl-37b2), the `*poll-counts*`
+   arrangement: the step loop binds an atom (vector) around each step-fn
+   call, the browser resolve path conj's one record per declared
+   resolution (confirmed / drift / unverified), and the loop lifts
+   `shiftlefter.intent.identity/lift-findings` onto the step record as
+   `:identity-findings`. Unbound (nil) outside the loop."
+  nil)
+
+(defn record-identity-outcome!
+  "Conj one identity record onto the bound step accumulator; no-op when
+   unbound. Returns the record."
+  [record]
+  (when *identity-outcomes*
+    (swap! *identity-outcomes* conj record))
+  record)
+
+(def ^:dynamic *stale-retries*
+  "Per-step accumulator of ACTION RETRIES on a stale member (sl-g42r), the
+   `*identity-outcomes*` arrangement: the step loop binds an atom (vector)
+   around each step-fn call; the browser action path conj's the step's
+   reference string when it found a stale member, looked it up again and
+   acted once more; the loop lifts the vector onto the step record as
+   `:stale-retry`. Unbound (nil) outside the loop."
+  nil)
+
+(defn record-stale-retry!
+  "Note that the action on reference `ref` was retried once because its
+   member was stale; no-op when unbound. Returns `ref`."
+  [ref]
+  (when *stale-retries*
+    (swap! *stale-retries* conj ref))
+  ref)
+
 (defn- record-poll-counts!
   "Fold one completed poll's digest into the bound step accumulator;
    no-op when unbound."
@@ -316,9 +375,15 @@
                      :interval-ms interval-ms
                      :poll-counts (poll-digest history)}
                     (when last-error
-                      {:last-error {:message (ex-message last-error)
-                                    :type (:type (ex-data last-error))
-                                    :data (sanitize-error-data (ex-data last-error))}})
+                      ;; sl-u5gg: the adapter boundary's :raw (the full
+                      ;; driver map) is lifted OUT of the bounded :data and
+                      ;; kept whole beside it, so the EDN envelope carries
+                      ;; it unbounded; visible surfaces drop [:last-error :raw].
+                      (let [d (ex-data last-error)]
+                        {:last-error (cond-> {:message (ex-message last-error)
+                                              :type (:type d)
+                                              :data (sanitize-error-data (dissoc d :raw))}
+                                       (contains? d :raw) (assoc :raw (:raw d)))}))
                     (when returned?
                       {:last-value (sanitize-observed last-value)})
                     (when (and returned? (zero? answered) (not (contains? opts :until)))
@@ -339,6 +404,24 @@
       (if (and retry-error? (retry-error? e))
         {:error e}
         (throw e)))))
+
+(def ^:dynamic *remaining-ms*
+  "Inside a `poll-until` attempt: the budget left on this poll's deadline, in
+   whole ms rounded UP (deadline minus elapsed, never negative, never less
+   than what is really left) — bound around each attempt so an oracle can
+   size a single driver call to what the step has left (sl-k22l; the browser
+   step layer turns it into `shiftlefter.browser.protocol/*op-timeout-ms*`).
+   nil outside a poll."
+  nil)
+
+(def ^:private ns-per-ms 1000000)
+
+(defn- ns->ms-up
+  "Whole milliseconds covering `ns`, rounded up and never negative: what the
+   kernel hands an attempt as its budget and how long it sleeps between
+   attempts — never less than the deadline really has left."
+  [ns]
+  (if (pos? ns) (quot (+ ns (dec ns-per-ms)) ns-per-ms) 0))
 
 (defn poll-until
   "The oracle kernel: call `pred` (no-arg) at the resolved poll interval
@@ -381,7 +464,11 @@
    here; a never-answered poll that saw a dark (observation-class) throw at
    any attempt leaves the scenario unobserved. Flows through normal
    step-failure reporting. At least one attempt always runs; the final
-   attempt lands at the deadline edge.
+   attempt lands at the deadline edge — and never before it: the kernel
+   keeps time with `System/nanoTime` (monotonic, sub-millisecond) and
+   compares the deadline in nanoseconds (sl-p4cl: on the millisecond wall
+   clock a poll could end up to a millisecond early, the start instant's
+   lost fraction).
 
    Every completed poll — accepted or timed out — also folds its digest
    into `*poll-counts*` when the step loop has bound it (sl-tcsq), so the
@@ -393,18 +480,20 @@
          opts (update opts :description #(or % (text ctx)))
          until (or (:until opts) identity)
          {:keys [deadline-ms interval-ms]} resolved
-         start (System/currentTimeMillis)]
+         deadline-ns (* deadline-ms ns-per-ms)
+         start (System/nanoTime)]
      (loop [history empty-poll-history]
-       (let [attempt (poll-attempt pred (:retry-error? opts))
+       (let [attempt (binding [*remaining-ms* (ns->ms-up (- deadline-ns (- (System/nanoTime) start)))]
+                       (poll-attempt pred (:retry-error? opts)))
              history (record-attempt history attempt)
-             elapsed (- (System/currentTimeMillis) start)]
+             elapsed-ns (- (System/nanoTime) start)]
          (if (and (contains? attempt :value) (until (:value attempt)))
            (do (record-poll-counts! history)
                (:value attempt))
-           (if (>= elapsed deadline-ms)
+           (if (>= elapsed-ns deadline-ns)
              (do (record-poll-counts! history)
-                 (throw (timeout-record resolved elapsed history opts)))
-             (do (Thread/sleep (long (min interval-ms (- deadline-ms elapsed))))
+                 (throw (timeout-record resolved (quot elapsed-ns ns-per-ms) history opts)))
+             (do (Thread/sleep (long (ns->ms-up (min (* interval-ms ns-per-ms) (- deadline-ns elapsed-ns)))))
                  (recur history)))))))))
 
 (s/fdef poll-until

@@ -139,7 +139,9 @@ contract is docstring/doc, see § Stability tiers).
   · `:source` (`:working-tree`, closed set :25) · `:status` · `:mode` ·
   `:config` · `:substrate` · `:enforcement-effective` · `:subjects` `:instances`
   `:interfaces` `:verbs` `:intents` `:stepdefs` `:macros` ·
-  `:diagnostics` · `:validation-commands` · `:inputs` · `:fingerprint`.
+  `:diagnostics` · `:not-checked` (sl-j2c3: what the projection does not
+  look at, `[{:what :features :gate "sl run --dry-run"}]`) ·
+  `:validation-commands` · `:inputs` · `:fingerprint`.
 - **The fingerprint key set is a contract** (project_projection.clj:432-446):
   sha256 over exactly `[:projection/version :project-context :source
   :inputs :config :subjects :instances :interfaces :verbs :intents
@@ -200,7 +202,7 @@ contract is docstring/doc, see § Stability tiers).
 
 | Shape | Producer | Spec | Consumers | Stability |
 |---|---|---|---|---|
-| loaded intents map | `intent.loader/load-all-intents` loader.clj:491 → `{:ok {:lookup :regions :boundaries :intents :intent-files}}` | — (loader specs the AUTHORED EDN only: `::interface-locator` :50, `:intent/location` :64, `::collection` :73, …) | bind.clj:683 (grammar hints), svo.validate :42 (object-slot checks), browser/intent.clj:297, locator-index :46, projection :330 | open-map + optional `:path` are the declared forward-compat guards (sl-4mv8, loader.clj:56-59); loaded-map shape is doc-contract |
+| loaded intents map | `intent.loader/load-all-intents` loader.clj:491 → `{:ok {:lookup :regions :boundaries :intents :intent-files}}` | — (loader specs the AUTHORED EDN only: `::interface-locator` :50, `:intent/location` :64, `::collection` :73, …) | bind.clj:683 (grammar hints), svo.validate :42 (object-slot checks), browser/intent.clj:320, locator-index :46, projection :330 | open-map + optional `:path` are the declared forward-compat guards (sl-4mv8, loader.clj:56-59); loaded-map shape is doc-contract |
 | parsed intent ref | `intent.resolve/parse-intent-ref` resolve.clj:95 | `::parsed-ref` resolve.clj:57 (`::segment` :55, `::path` :56) | resolve-intent-ref :152, static validators :193/:266, resolve-location :299 | spec'd; the O-slot value grammar (`Intent.element[n].child`) |
 
 - Global cache boundary: `intent.state/get-intents` state.clj:41

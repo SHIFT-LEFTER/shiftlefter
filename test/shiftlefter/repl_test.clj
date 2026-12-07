@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing use-fixtures]]
             [clojure.string :as str]
             [shiftlefter.config :as config]
+            [shiftlefter.costume.custody :as custody]
             [shiftlefter.repl :as repl]
             [shiftlefter.stepengine.registry :as registry :refer [defstep]]
             [shiftlefter.capabilities.ctx :as cap]
@@ -280,12 +281,27 @@ Feature: Test
 ;; Browser Lifecycle Tests
 ;; -----------------------------------------------------------------------------
 
+(defn- unlistened-port
+  "A loopback port nothing is listening on right now: bind an ephemeral
+   server socket, read the port the kernel handed out, close it. Never
+   ChromeDriver's real default (9515) — a live ChromeDriver there is the
+   documented prerequisite for the gated suites, and the fake driver below
+   must FAIL its quit, so it must point where no driver is (sl-7kwh)."
+  []
+  (with-open [s (java.net.ServerSocket. 0 1 (java.net.InetAddress/getByName "127.0.0.1"))]
+    (.getLocalPort s)))
+
 (defn- make-fake-browser
-  "Create a fake browser capability for testing lifecycle."
+  "Create a fake browser capability for testing lifecycle. Its driver URL
+   points at an unlistened loopback port, so a real quit against it is
+   refused whether or not a ChromeDriver is running on the machine."
   [session-id]
-  {:webdriver-url "http://127.0.0.1:9515"
-   :session session-id
-   :type :chrome})
+  (let [port (unlistened-port)]
+    {:webdriver-url (str "http://127.0.0.1:" port)
+     :host "127.0.0.1"
+     :port port
+     :session session-id
+     :type :chrome}))
 
 (defn- inject-browser-into-ctx!
   "Inject a fake browser into a named context for testing.
@@ -320,6 +336,13 @@ Feature: Test
     ;; The fake driver's port has no ChromeDriver behind it, so the (now
     ;; real, sl-tss7) quit fails — and the action says so instead of lying
     ;; :closed as the pre-tss7 code did (the error used to be swallowed).
+    ;; sl-7kwh: the port is an unlistened ephemeral one, NOT 9515, so this
+    ;; holds with a live ChromeDriver on the machine too; pinned here.
+    (let [browser (cap/get-capability (repl/ctx :alice) :web)]
+      (is (not= 9515 (:port browser)) "the fake must never sit on ChromeDriver's default port")
+      (is (thrown? java.net.ConnectException
+                   (with-open [_ (java.net.Socket. "127.0.0.1" (int (:port browser)))]))
+          "nothing listens where the fake points"))
     (let [actions (repl/reset-ctxs!)]
       (is (= 1 (count actions)))
       (is (= :close-failed (-> actions first :action)))
@@ -387,6 +410,9 @@ Feature: Test
         (let [live (atom true)]
           (with-redefs [chrome/port-listener-pids (fn [_] (if @live [30906] []))
                         chrome/probe-cdp (fn [& _] (if @live {:status :alive} {:status :dead}))
+                        ;; sl-5fn5: the port's owner is the costume's own browser
+                        ;; (it runs on the costume's profile); only that is killed.
+                        custody/process-command-line (constantly "chrome --user-data-dir=/tmp/test")
                         chrome/kill-by-pid! (fn [pid] (reset! live false) {:killed true :pid pid})]
             ;; Without force: refusal, data surfaces to the REPL caller
             (let [refused (repl/destroy-costume! :live-doomed)]

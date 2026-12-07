@@ -1,0 +1,5 @@
+;; Way out 1, the Chair's first case: the mini-cart is a DIFFERENT thing from
+;; the page cart, so it is its own intent, its root anchored in the header.
+{:intent "MiniCart"
+ :root {:web {:css "header .cart"}}
+ :elements {:total {:bindings {:web {:css ".total"}}}}}

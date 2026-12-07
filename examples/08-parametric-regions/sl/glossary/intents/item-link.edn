@@ -1,0 +1,5 @@
+;; ItemLink — one row of the list: a self-rooted component (its markup is the
+;; same wherever it appears), owning the link that leads to the item's page.
+{:intent "ItemLink"
+ :root {:web {:css "li[data-testid='item']"}}
+ :elements {:link {:bindings {:web {:css "a[data-testid='link']"}}}}}

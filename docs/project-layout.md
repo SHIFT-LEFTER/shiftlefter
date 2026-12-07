@@ -44,6 +44,7 @@ otherwise.
 | dev steps (`.clj`) | no | custom step definitions | `[:runner :step-paths]`, default `["steps/"]` | config key, or `--step-paths` (resolved against your shell's cwd) |
 | `setup.clj` | no | orchestration: standing SUT, groups, custom adapter registries | sibling of the active config, fixed name | none — fixed by design |
 | `hooks.clj` | no | scenario Before/After lifecycle | sibling of the active config, fixed name | none — fixed by design |
+| `expectations.edn` | no | derived denials: who is allowed at which page (`:allowed`), the fail-closed default, the project's denial classes, sparse rows for what differs; present = `sl run --dry-run` prints the derived matrix plan (sessions, recognition grade, proving pages and the check order come from the subjects glossary's `:session` and the intents' `:landmark`) | sibling of the active config, fixed name | none — fixed by design |
 | macro registries | no | only with `:macros {:enabled? true}` | none — `:registry-paths` must be set when enabled; entries are INI files **or directories** (a directory loads every `.ini` under it, recursively, sorted) | configured paths |
 | `lib/*.jar` | no | run-time user dependencies (a JDBC driver for a hook, adapter deps) | `sl/lib/` | none — fixed convention, wrapper-owned |
 | `AGENTS.md` breadcrumb | no | agent discoverability | project root; printed by default, written only on your explicit `--write-agents` | yours entirely |
@@ -204,18 +205,21 @@ the directory ignored. The installer additionally writes an `sl/.gitignore`
 | Variable | Effect |
 |---|---|
 | `SL_NO_DAEMON=1` | run cold — no warm daemon — for the whole shell session (env twin of `--no-daemon`) |
-| any `SHIFTLEFTER_*` set | forces the cold path: daemon env is frozen at spawn, and the wrapper won't pretend otherwise |
 | `NO_COLOR` | disable ANSI colors (twin of `--no-color`) |
 | `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` | Twilio adapter credentials when config omits them |
+| anything else you export | reaches warm runs by respawn: the wrapper hashes the environment at daemon spawn and the next idle call with a different hash respawns the daemon (`docs/daemon.md` § Staleness; per-terminal variables such as `PWD`, `SHLVL`, `COLUMNS` are excluded) |
 
 `SL_USER_CWD` is internal wrapper→JVM plumbing — not a knob, don't set it.
 The dev repo's test gates (`SHIFTLEFTER_LIVE_WEBDRIVER` etc.) are not
-consumer surface, but note they match the `SHIFTLEFTER_*` prefix rule: if
-exported, they too force the cold path.
+consumer surface; like any other variable, exporting one respawns the daemon
+on the next idle call (the old rule that a `SHIFTLEFTER_*` variable forced a
+cold run is gone).
 
 ## Coming — annotated so this page stays honest
 
-- `glossary/expectations.edn` — planned for 0.5.7, with the derivation engine.
+- `expectations.edn` is in the table above as the plan half of derived
+  denials; executing the cells it plans (provisioning, the classifier, the
+  twin, the report section) is the next stage, same file, no new location.
 - Use-case artifacts — the 0.6 contracts arc; they'll get a home under `sl/`.
 - Macro registries move INI → typed EDN in 0.6 (hard cut; noted on the row).
 - Reporters/observers as an attachment point — demand-driven, unscheduled;
@@ -230,35 +234,36 @@ phrase the cited lines must contain — and a test
 (`test/shiftlefter/project_layout_pins_test.clj`) checks each one on every
 suite run: a pin whose lines no longer contain its anchor fails the suite
 with the line it moved to, and a pin without an anchor is refused. Re-pinned
-2026-09-06.
+2026-11-02 (sl-lqhv).
 
 | Claim | Evidence |
 |---|---|
 | config discovery: `sl/shiftlefter.edn` only, git-bounded walk-up | `src/shiftlefter/project_context.clj:61-63` (`sl-config-path`) (single layout); `src/shiftlefter/project_context.clj:41-49` (`git-worktree-root`) (git boundary); `src/shiftlefter/project_context.clj:50-60` (`ancestors-through-boundary`) (walk); `src/shiftlefter/project_context.clj:169-216` (`defn resolve`) |
-| `-c FILE` escape | `src/shiftlefter/core.clj:58` (`--config FILE`); explicit branch `src/shiftlefter/project_context.clj:82-91` (`standard-explicit-layout`) |
+| `-c FILE` escape | `src/shiftlefter/core.clj:60` (`--config FILE`); explicit branch `src/shiftlefter/project_context.clj:82-91` (`standard-explicit-layout`) |
 | launcher/jar convention; installer target `sl/`, `--dir` override; jar glob | `release/install.sh:39` (`TARGET_DIR="sl"`); `release/install.sh:51` (`--dir)`); `bin/sl:54-56` (`shiftlefter*.jar`) |
-| features default `["features/"]`, config-root-relative; no fallback without real config | `src/shiftlefter/config.clj:261-262` (`:features ["features/"]`); `src/shiftlefter/config.clj:579-585` (`get-features`); `src/shiftlefter/runner/core.clj:804-808` (`[:runner :features]`); `src/shiftlefter/project_context.clj:235-242` (`require-real-config`) |
-| setup.clj owns the plan; bare `sl run` = full declared plan; CLI subset rule | `src/shiftlefter/runner/setup.clj:76-90` (`## Pure-mode invariant`); `src/shiftlefter/runner/setup.clj:534-545` (`validate-cli-paths`); demonstrated: `sl run` / `sl run --dry-run` in `examples/04-sms-2fa` |
-| plan-shape lints (dead group, duplicate label, shared-feature warning) | `src/shiftlefter/runner/setup.clj:732-754` (`lint-setups`); wired `src/shiftlefter/runner/core.clj:2395-2405` (`setup/lint-setups`) |
-| glossary probes + explicit-wins-including-nil | `src/shiftlefter/config.clj:339-353` (`probe-conventional-glossaries`); `src/shiftlefter/config.clj:358-365` (`including nil`) |
-| step-paths default `["steps/"]`; `--step-paths` cwd-anchored | `src/shiftlefter/config.clj:261` (`:step-paths ["steps/"]`); `src/shiftlefter/config.clj:574-577` (`get-step-paths`); `src/shiftlefter/runner/core.clj:732-742` (`:step-paths opts`) |
-| setup.clj / hooks.clj sibling-of-config, fixed names | `src/shiftlefter/runner/setup.clj:200-215` (`"setup.clj"`); `src/shiftlefter/runner/hooks.clj:107-125` (`sibling-of-config`) |
-| macro registry paths: required-when-enabled; file-or-directory form | `src/shiftlefter/config.clj:76-78` (`::registry-paths`); `src/shiftlefter/config.clj:591-594` (`macros-enabled?`); `src/shiftlefter/stepengine/macros.clj:67-75` (`fs/directory?`) |
-| `sl/lib/*.jar` on the classpath, cold and warm; lib-sig bounce | `bin/sl:256-262` (`-cp "$LIB_CP"`) (classpath); `bin/sl:296-306` (`lib_sig()`); `bin/sl:350-360` (`lib-sig`) (bounce); `bin/sl:420-430` (`lib_sig "$LIB_DIR"`) (warm) |
+| features default `["features/"]`, config-root-relative; no fallback without real config | `src/shiftlefter/config.clj:328-329` (`:features ["features/"]`); `src/shiftlefter/config.clj:651-657` (`get-features`); `src/shiftlefter/runner/core.clj:927-931` (`[:runner :features]`); `src/shiftlefter/project_context.clj:235-242` (`require-real-config`) |
+| setup.clj owns the plan; bare `sl run` = full declared plan; CLI subset rule | `src/shiftlefter/runner/setup.clj:76-90` (`## Pure-mode invariant`); `src/shiftlefter/runner/setup.clj:562-573` (`validate-cli-paths`); demonstrated: `sl run` / `sl run --dry-run` in `examples/04-sms-2fa` |
+| plan-shape lints (dead group, duplicate label, shared-feature warning) | `src/shiftlefter/runner/setup.clj:751-780` (`lint-setups`); wired `src/shiftlefter/runner/core.clj:2884-2888` (`setup/lint-setups`) |
+| glossary probes + explicit-wins-including-nil | `src/shiftlefter/config.clj:418-449` (`probe-conventional-glossaries`); `src/shiftlefter/config.clj:428-432` (`including nil`) |
+| step-paths default `["steps/"]`; `--step-paths` cwd-anchored | `src/shiftlefter/config.clj:328` (`:step-paths ["steps/"]`); `src/shiftlefter/config.clj:646-649` (`get-step-paths`); `src/shiftlefter/runner/core.clj:788-790` (`:step-paths opts`) |
+| setup.clj / hooks.clj sibling-of-config, fixed names | `src/shiftlefter/runner/setup.clj:212-216` (`"setup.clj"`); `src/shiftlefter/runner/hooks.clj:107-125` (`sibling-of-config`) |
+| expectations.edn sibling-of-config, fixed name; the dry-run matrix; the `:matrix` record | `src/shiftlefter/denials/expectations.clj:137-150` (`find-file`); `src/shiftlefter/denials/planner.clj` (`defn plan`); `src/shiftlefter/denials/record.clj` (`defn section`) |
+| macro registry paths: required-when-enabled; file-or-directory form | `src/shiftlefter/config.clj:80-82` (`::registry-paths`); `src/shiftlefter/config.clj:663-666` (`macros-enabled?`); `src/shiftlefter/stepengine/macros.clj:72-75` (`fs/directory?`) |
+| `sl/lib/*.jar` on the classpath, cold and warm; lib-sig bounce | `bin/sl:259-267` (`-cp "$LIB_CP"`) (classpath); `bin/sl:296-306` (`lib_sig()`); `bin/sl:396-404` (`lib-sig`) (bounce); `bin/sl:473-479` (`lib_sig "$LIB_DIR"`) (warm) |
 | AGENTS.md stanza printed by default, written only on explicit `--write-agents` | `release/install.sh:132-145` (`[y/N]`) (consent block); `src/shiftlefter/init.clj` (`scaffold!` `:write-agents?`); stanza source `resources/shiftlefter/onramp/agents-breadcrumb.md` |
 | machine config fixed at `~/.shiftlefter/config.edn` | `src/shiftlefter/config/user.clj:50-55` (`user-config-path`) (no override path exists) |
-| `shiftlefter.edn` is data-only (no code-bearing config keys) | `src/shiftlefter/config.clj:693` (`known-top-level-keys`) — every species file cited above is the only code entry |
-| results dir contract: stamp, per-group dirs, self-ignoring, defaults-run opt-out | `src/shiftlefter/runner/results.clj:1-33` (`directory-of-stamped-runs`); `src/shiftlefter/runner/results.clj:54-63` (`defn stamp`); `src/shiftlefter/runner/results.clj:65-70` (`results-root`); `src/shiftlefter/runner/results.clj:71-82` (`gitignore-content`); `src/shiftlefter/runner/results.clj:98-125` (`ensure-group-dir!`) |
+| `shiftlefter.edn` is data-only (no code-bearing config keys) | `src/shiftlefter/config.clj:785` (`known-top-level-keys`) — every species file cited above is the only code entry |
+| results dir contract: stamp, per-group dirs, self-ignoring, defaults-run opt-out | `src/shiftlefter/runner/results.clj:29-33` (`directory-of-stamped-runs`); `src/shiftlefter/runner/results.clj:54-63` (`defn stamp`); `src/shiftlefter/runner/results.clj:65-70` (`results-root`); `src/shiftlefter/runner/results.clj:71-82` (`gitignore-content`); `src/shiftlefter/runner/results.clj:98-125` (`ensure-group-dir!`) |
 | attachments per-scenario dirs + path portability | `src/shiftlefter/attachments.clj:10-17` (`Path portability contract`); `src/shiftlefter/attachments.clj:196-200` (`ensure-scenario-dir!`) |
-| report path anchoring (flag = cwd, config = config-root, flag wins) | `src/shiftlefter/runner/core.clj:197-209` (`resolve-config-declared-paths`); `src/shiftlefter/runner/core.clj:229-245` (`--junit-xml flag wins`); `src/shiftlefter/config.clj:95-102` (`::report`) |
-| HTML dual-write; JUnit configured-path-only | `src/shiftlefter/runner/report/html.clj:281-287` (`report.html`); `src/shiftlefter/runner/core.clj:243-252` (`--junit-xml flag wins`) |
-| wardrobe fixed path, no config key, gitignore line on init | `src/shiftlefter/costume/wardrobe.clj:54-66` (`wardrobe-dir`); `src/shiftlefter/costume/wardrobe.clj:135-171` (`ensure-gitignored!`); absent from `known-top-level-keys` |
-| daemon.edn / daemon.log / lib-sig / spawn.lock lifecycles | `src/shiftlefter/daemon.clj:228-243` (`write-edn!`); `src/shiftlefter/daemon.clj:279-305` (`stop-daemon!`); `bin/sl:393-431` (`spawn.lock`); `bin/sl:396-403` (`daemon.log`) |
-| dirty-teardown.edn append/announce/clear (dry-run keeps) | `src/shiftlefter/runner/teardown_marker.clj:1-21` (`dirty-teardown.edn`); `src/shiftlefter/runner/teardown_marker.clj:34-75` (`defn append!`); `src/shiftlefter/runner/core.clj:1916-1923` (`announce-prior-teardown!`); `src/shiftlefter/runner/core.clj:2841-2844` (`on real runs, clear`) |
+| report path anchoring (flag = cwd, config = config-root, flag wins) | `src/shiftlefter/runner/core.clj:211-235` (`resolve-config-declared-paths`); `src/shiftlefter/runner/core.clj:257-265` (`--junit-xml flag wins`); `src/shiftlefter/config.clj:96-103` (`::report`) |
+| HTML dual-write; JUnit configured-path-only | `src/shiftlefter/runner/report/html.clj:306-312` (`report.html`); `src/shiftlefter/runner/core.clj:257-265` (`--junit-xml flag wins`) |
+| wardrobe fixed path, no config key, gitignore line on init | `src/shiftlefter/costume/wardrobe.clj:54-66` (`wardrobe-dir`); `src/shiftlefter/costume/wardrobe.clj:141-177` (`ensure-gitignored!`); absent from `known-top-level-keys` |
+| daemon.edn / daemon.log / lib-sig / spawn.lock lifecycles | `src/shiftlefter/daemon.clj:239-252` (`write-edn!`); `src/shiftlefter/daemon.clj:324-335` (`stop-daemon!`); `bin/sl:458-493` (`spawn.lock`); `bin/sl:447-454` (`daemon.log`); `bin/sl:476-480` (`env-sig`) |
+| dirty-teardown.edn append/announce/clear (dry-run keeps) | `src/shiftlefter/runner/teardown_marker.clj:4-10` (`dirty-teardown.edn`); `src/shiftlefter/runner/teardown_marker.clj:54-68` (`defn append!`); `src/shiftlefter/runner/core.clj:2329-2336` (`announce-prior-teardown!`); `src/shiftlefter/runner/core.clj:3614-3617` (`on real runs, clear`) |
 | sieve store location | `src/shiftlefter/sieve/store.clj:10` (`default-root`); `src/shiftlefter/sieve/store.clj:17-22` (`ensure-parent!`) |
-| env vars incl. the `SHIFTLEFTER_*` prefix rule | `bin/sl:500-505` (`SHIFTLEFTER_`); `docs/daemon.md` § env; `src/shiftlefter/runner/report/console.clj:50` (`NO_COLOR`); `src/shiftlefter/adapters/twilio.clj:26-27` (`TWILIO_ACCOUNT_SID`) |
-| EDN summary + form-stream contract (the locked data contract) | `src/shiftlefter/runner/report/edn.clj:5-92` (`## Summary Shape`); `src/shiftlefter/runner/report/edn.clj:150` (`The form stream`) |
-| bus event envelope spec | `src/shiftlefter/events.clj:56-70` (`::event-envelope`) |
+| env vars incl. the environment-signature respawn rule (sl-cqtk) | `bin/sl:338-351` (`ENV_SIG_EXCLUDE`) (the list + digest); `bin/sl:416-421` (`env-sig`) (the staleness leg); `bin/sl:547-569` (`stop_stale_daemon()`) (stop only if idle); `docs/daemon.md` § Staleness; `src/shiftlefter/runner/report/console.clj:18` (`NO_COLOR`); `src/shiftlefter/adapters/twilio.clj:26-27` (`TWILIO_ACCOUNT_SID`) |
+| EDN summary + form-stream contract (the locked data contract) | `src/shiftlefter/runner/report/edn.clj:5-92` (`## Summary Shape`); `src/shiftlefter/runner/report/edn.clj:186` (`The form stream`) |
+| bus event envelope spec | `src/shiftlefter/events.clj:65-68` (`::event-envelope`) |
 
 Related pages: [Hooks](hooks.md) · [Costumes](COSTUMES.md) ·
 [Install tiers](INSTALL-TIERS.md) · [Daemon](daemon.md) ·

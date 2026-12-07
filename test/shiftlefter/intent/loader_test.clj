@@ -1,5 +1,6 @@
 (ns shiftlefter.intent.loader-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [shiftlefter.intent.loader :as loader]
             [babashka.fs :as fs]))
 
@@ -458,9 +459,10 @@
 ;; §8.1 instance-boundary precompute + load validation (sl-h7h)
 ;; -----------------------------------------------------------------------------
 
-(deftest computes-web-boundary-union-from-collections
-  (testing "a component's :web boundary is the CSS union of its collections'
-            effective instance selectors (:selector else component :root)"
+(deftest computes-web-boundary-set-from-collections
+  (testing "a component's :web boundary is the SET of its collections'
+            effective instance selectors (:selector else component :root),
+            resolved, in declaration order (sl-8c3l)"
     (let [dir (create-temp-intents-dir
                {"post.edn"
                 (pr-str {:intent "Post"
@@ -474,11 +476,11 @@
                          :elements {:body {:bindings {:web {:css "[data-testid='body']"}}}}})})]
       (try
         (let [intents (:ok (loader/load-all-intents (str dir)))]
-          ;; quoted -> Post root; comment -> Comment root. Union, in order.
-          (is (= "article[data-testid='post'], [data-testid='comment']"
-                 (loader/get-boundary-css intents "Post" :web)))
+          ;; quoted -> Post root; comment -> Comment root. The set, in order.
+          (is (= [{:q {:css "article[data-testid='post']"}} {:q {:css "[data-testid='comment']"}}]
+                 (loader/get-boundaries intents "Post" :web)))
           ;; Comment declares no collections → empty boundary (nothing to prune).
-          (is (= "" (loader/get-boundary-css intents "Comment" :web))))
+          (is (= [] (loader/get-boundaries intents "Comment" :web))))
         (finally
           (cleanup-temp-dir dir))))))
 
@@ -496,13 +498,14 @@
                          :elements {:price {:bindings {:web {:css ".a-price"}}}}})})]
       (try
         (let [intents (:ok (loader/load-all-intents (str dir)))]
-          (is (= ".fbt-item" (loader/get-boundary-css intents "FBT" :web))))
+          (is (= [{:q {:css ".fbt-item"}}] (loader/get-boundaries intents "FBT" :web))))
         (finally
           (cleanup-temp-dir dir))))))
 
-(deftest xpath-boundary-selector-is-a-loud-load-error
-  (testing "acceptance #4 — a boundary whose :web selector is XPath (closest()
-            can't use it) fails load with a precise message"
+(deftest xpath-boundary-selector-loads-into-the-set
+  (testing "sl-8c3l — a boundary whose :web selector is XPath loads and joins
+            the set as an :xpath locator (the old CSS-only rule was an artifact
+            of closest(); the boundary is now a set of elements)"
     (let [dir (create-temp-intents-dir
                {"feed.edn"
                 (pr-str {:intent "Feed"
@@ -516,15 +519,14 @@
                          :elements {:author {:bindings {:web {:css ".a"}}}}})})]
       (try
         (let [result (loader/load-all-intents (str dir))]
-          (is (:errors result))
-          (is (= :intent/boundary-not-css (-> result :errors first :type)))
-          (is (= "Feed" (-> result :errors first :intent)))
-          (is (= :post (-> result :errors first :collection))))
+          (is (nil? (:errors result)) (pr-str (:errors result)))
+          (is (= [{:q {:xpath "//article"}}]
+                 (loader/get-boundaries (:ok result) "Feed" :web))))
         (finally
           (cleanup-temp-dir dir))))))
 
 (deftest unknown-interface-boundary-is-blank
-  (testing "get-boundary-css returns \"\" for an unknown intent or non-:web
+  (testing "get-boundaries returns [] for an unknown intent or non-:web
             interface (no pruning rather than a crash)"
     (let [dir (create-temp-intents-dir
                {"login.edn"
@@ -532,9 +534,9 @@
                          :elements {:submit {:bindings {:web {:css "button"}}}}})})]
       (try
         (let [intents (:ok (loader/load-all-intents (str dir)))]
-          (is (= "" (loader/get-boundary-css intents "Login" :web)))
-          (is (= "" (loader/get-boundary-css intents "Login" :mobile)))
-          (is (= "" (loader/get-boundary-css intents "Nonexistent" :web))))
+          (is (= [] (loader/get-boundaries intents "Login" :web)))
+          (is (= [] (loader/get-boundaries intents "Login" :mobile)))
+          (is (= [] (loader/get-boundaries intents "Nonexistent" :web))))
         (finally
           (cleanup-temp-dir dir))))))
 
@@ -587,6 +589,36 @@
           (is (= {:web {}} (loader/get-location (:ok result) "Feed"))))
         (finally
           (cleanup-temp-dir dir))))))
+
+(deftest parametric-location-paths-load
+  (testing "sl-ltlf: :name parameter segments and a trailing * splat are admitted, kept verbatim"
+    (doseq [path ["/article/:slug" "/profile/:username/favorites" "/docs/*" "/api/:v/*" "/"]]
+      (let [dir (create-temp-intents-dir
+                 {"x.edn" (pr-str {:intent "X" :location {:web {:path path}}
+                                   :elements {:t {:bindings {:web {:css "h1"}}}}})})]
+        (try
+          (let [result (loader/load-all-intents (str dir))]
+            (is (:ok result) (str "should load " path))
+            (is (= path (get-in (loader/get-location (:ok result) "X") [:web :path]))))
+          (finally
+            (cleanup-temp-dir dir)))))))
+
+(deftest router-syntax-in-location-path-is-a-load-error
+  (testing "sl-ltlf: anything beyond the two forms is :intent/invalid-location naming the path and the grammar, def-site = the file"
+    (doseq [path ["/a/*/b" "/a/:" "/a/:slug?" "/a/(x)" "/a/{slug}" "/a/:1st" "/a/b*"]]
+      (let [dir (create-temp-intents-dir
+                 {"x.edn" (pr-str {:intent "X" :location {:web {:path path}}
+                                   :elements {:t {:bindings {:web {:css "h1"}}}}})})]
+        (try
+          (let [result (loader/load-all-intents (str dir))
+                err (first (:errors result))]
+            (is (:errors result) (str "should reject " path))
+            (is (= :intent/invalid-location (:type err)) path)
+            (is (re-find #"is not a path pattern" (str (:message err))) path)
+            (is (.contains ^String (str (:message err)) (pr-str path)) "the offending path is quoted")
+            (is (re-find #"x\.edn$" (str (:path err))) "def-site: the intent file"))
+          (finally
+            (cleanup-temp-dir dir)))))))
 
 (deftest invalid-location-shapes-rejected
   (testing "Bare strings, non-map bindings, and bad paths are loud load errors"
@@ -715,3 +747,236 @@
         (is (nil? (loader/element-def-site intents "Nope" "x"))))
       (finally
         (cleanup-temp-dir dir)))))
+
+;; -----------------------------------------------------------------------------
+;; :role / :name identity (sl-37b2)
+;; -----------------------------------------------------------------------------
+
+(defn- load-identity
+  "Load one intent whose element :submit carries `extra` keys beside its
+   binding; returns the loader result."
+  [extra]
+  (let [dir (create-temp-intents-dir
+             {"checkout.edn"
+              (str "{:intent \"Checkout\"\n"
+                   " :elements {:submit {:bindings {:web {:testid \"checkout.submitOrder\"}}\n"
+                   "                     " (subs (pr-str extra) 1 (dec (count (pr-str extra)))) "}}}")})]
+    (try
+      (loader/load-all-intents (str dir))
+      (finally
+        (cleanup-temp-dir dir)))))
+
+(deftest identity-loads-and-is-readable
+  (testing "both keys"
+    (let [r (load-identity {:role "button" :name "Place order"})]
+      (is (:ok r) (pr-str (:errors r)))
+      (is (= {:role "button" :name "Place order"}
+             (loader/get-identity (:ok r) "Checkout" "submit")))))
+  (testing "either key alone"
+    (is (= {:role "button"} (loader/get-identity (:ok (load-identity {:role "button"})) "Checkout" "submit")))
+    (is (= {:name "Place order"} (loader/get-identity (:ok (load-identity {:name "Place order"})) "Checkout" "submit"))))
+  (testing "the name is whitespace-normalized at load"
+    (is (= {:name "Place order"} (loader/get-identity (:ok (load-identity {:name " Place\n order "})) "Checkout" "submit"))))
+  (testing "undeclared → nil, unknown element → nil (the no-read path)"
+    (let [r (load-identity {})]
+      (is (nil? (loader/get-identity (:ok r) "Checkout" "submit")))
+      (is (nil? (loader/get-identity (:ok r) "Checkout" "nope"))))))
+
+(deftest identity-errors-are-planning-errors-with-the-def-site-line
+  (testing "a role outside the closed set"
+    (let [e (first (:errors (load-identity {:role "buton"})))]
+      (is (= :intent/invalid-role (:type e)))
+      (is (re-find #"Element :submit in intent \"Checkout\": :role must be a WAI-ARIA role name" (:message e)))
+      (is (re-find #"did you mean \"button\"" (:message e)))
+      (is (= 2 (:line e)) "the element's def-site line")))
+  (testing "a blank name"
+    (let [e (first (:errors (load-identity {:role "button" :name ""})))]
+      (is (= :intent/invalid-name (:type e)))
+      (is (= 2 (:line e))))))
+
+;; -----------------------------------------------------------------------------
+;; :landmark (sl-snuc, stage 2 sitting ruling S11)
+;; -----------------------------------------------------------------------------
+
+(defn- load-one [filename content]
+  (let [dir (create-temp-intents-dir {filename content})]
+    (try (loader/load-all-intents (str dir))
+         (finally (cleanup-temp-dir dir)))))
+
+(deftest landmark-names-one-of-the-regions-own-elements
+  (testing "a keyword, a set, and none — all legal; the region carries it as a set or nil"
+    (let [result (load-one "editor.edn"
+                           "{:intent \"Editor\"\n :location {:web {:path \"/editor\"}}\n :landmark :publish\n :elements {:publish {:bindings {:web {:css \"button\"}}}}}")]
+      (is (:ok result) (pr-str (:errors result)))
+      (is (= #{:publish} (loader/get-landmark (:ok result) "Editor")))
+      (is (= #{:publish} (:landmark (loader/get-region (:ok result) "Editor")))))
+    (let [result (load-one "editor.edn"
+                           "{:intent \"Editor\"\n :landmark #{:publish :title}\n :elements {:publish {:bindings {:web {:css \"button\"}}}\n            :title {:bindings {:web {:css \"h1\"}}}}}")]
+      (is (:ok result) "a region with no :location may carry a landmark (an error notice)")
+      (is (= #{:publish :title} (loader/get-landmark (:ok result) "Editor"))))
+    (let [result (load-one "editor.edn" "{:intent \"Editor\"\n :elements {:publish {:bindings {:web {:css \"button\"}}}}}")]
+      (is (nil? (loader/get-landmark (:ok result) "Editor")))))
+  (testing "an unknown element is a load error with the file and the entry's line"
+    (let [{:keys [errors]} (load-one "editor.edn"
+                                     "{:intent \"Editor\"\n :location {:web {:path \"/editor\"}}\n :landmark #{:publsh}\n :elements {:publish {:bindings {:web {:css \"button\"}}}}}")
+          [e] errors]
+      (is (= 1 (count errors)))
+      (is (= :intent/unknown-landmark (:type e)))
+      (is (= :publsh (:landmark e)))
+      (is (= 3 (:line e)) "a set has its own line")
+      (is (re-find #"editor\.edn$" (:path e)))
+      (is (re-find #"names :publsh, which is not one of its elements \(declared: \[:publish\]\)" (:message e)))))
+  (testing "a :collections entry may not be a landmark (Q2)"
+    (let [{:keys [errors]} (load-one "home.edn"
+                                     "{:intent \"Home\"\n :location {:web {:path \"/\"}}\n :landmark :previews\n :elements {:banner {:bindings {:web {:css \".banner\"}}}}\n :collections {:previews {:intent \"Preview\" :selector {:web {:css \".preview\"}}}}}")
+          [e] errors]
+      (is (= [:intent/unknown-landmark] (mapv :type errors)))
+      (is (re-find #"it is a collection, and a collection is a count whose zero is a legitimate state" (:message e)))))
+  (testing "a :collection true element may be one"
+    (let [result (load-one "home.edn"
+                           "{:intent \"Home\"\n :landmark :tags\n :elements {:tags {:collection true :bindings {:web {:css \".tag\"}}}}}")]
+      (is (:ok result) (pr-str (:errors result)))))
+  (testing "a bad shape"
+    (let [{:keys [errors]} (load-one "editor.edn"
+                                     "{:intent \"Editor\"\n :landmark \"publish\"\n :elements {:publish {:bindings {:web {:css \"button\"}}}}}")]
+      (is (= [:intent/invalid-landmark] (mapv :type errors)))
+      (is (re-find #"must be one of its element keywords or a non-empty set of them" (:message (first errors)))))
+    (let [{:keys [errors]} (load-one "editor.edn"
+                                     "{:intent \"Editor\"\n :landmark #{}\n :elements {:publish {:bindings {:web {:css \"button\"}}}}}")]
+      (is (= [:intent/invalid-landmark] (mapv :type errors))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-nldc (Warden 0.5.8): element kinds in a collection-owning intent are
+;; checked at load, as the boundary's are
+;; -----------------------------------------------------------------------------
+
+(defn- load-with [feed-elements]
+  (let [dir (create-temp-intents-dir
+             {"feed.edn" (pr-str {:intent "Feed"
+                                  :elements feed-elements
+                                  :collections {:posts {:intent "Post" :cardinality :many}}})
+              "post.edn" (pr-str {:intent "Post"
+                                  :root {:web {:css "article.post"}}
+                                  :elements {:title {:bindings {:web {:css "h2"}}}}})
+              "plain.edn" (pr-str {:intent "Plain"
+                                   :elements {:more {:bindings {:web "text=Load more"}}
+                                              :kw {:bindings {:web :submit}}}})})]
+    (try (loader/load-all-intents (str dir))
+         (finally (cleanup-temp-dir dir)))))
+
+(deftest a-string-or-keyword-element-in-a-collection-owning-intent-is-a-load-error
+  (doseq [[what binding] [["a string" "text=Load more"] ["a keyword" :submit]]]
+    (testing what
+      (let [{:keys [errors ok]} (load-with {:more {:bindings {:web binding}}})
+            e (first errors)]
+        (is (nil? ok))
+        (is (= :intent/element-locator-unsupported (:type e)))
+        (is (= ["Feed" "more"] [(:intent e) (name (:element e))]))
+        (is (str/includes? (:message e) "Feed.more"))
+        (is (str/ends-with? (str (get-in e [:def-site :file])) "feed.edn") "the def-site names the file")
+        (is (pos-int? (get-in e [:def-site :line])) "and the element's line")))))
+
+(deftest css-and-xpath-elements-load-and-intents-without-collections-take-any-kind
+  (let [{:keys [errors ok]} (load-with {:a {:bindings {:web {:css ".a"}}}
+                                        :b {:bindings {:web {:xpath "//b"}}}
+                                        :c {:bindings {:web {:testid "c"}}}})]
+    (is (nil? errors) (pr-str errors))
+    (is (some? ok) "Plain's string and keyword bindings load: Plain declares no collections")))
+
+(deftest a-hash-routed-location-path-is-refused-naming-the-hash-route
+  ;; sl-v3ef: "/#/article/:slug" would load clean and never match — the
+  ;; part after # is the URL fragment, which no region match reads
+  (let [path "/#/article/:slug"
+        dir (create-temp-intents-dir
+             {"x.edn" (pr-str {:intent "X" :location {:web {:path path}}
+                               :elements {:t {:bindings {:web {:css "h1"}}}}})})]
+    (try
+      (let [err (first (:errors (loader/load-all-intents (str dir))))]
+        (is (= :intent/invalid-location (:type err)))
+        (is (re-find #"uses a hash route \(#\): hash-routed addresses are not supported yet" (str (:message err))))
+        (is (re-find #"sl-tspr" (str (:message err))))
+        (is (.contains ^String (str (:message err)) (pr-str path))))
+      (finally
+        (cleanup-temp-dir dir)))))
+
+;; -----------------------------------------------------------------------------
+;; sl-9y56 (Warden pass 3, A42): shapes that silently disabled what they declared
+;; -----------------------------------------------------------------------------
+
+(deftest an-unknown-key-is-refused-at-every-level
+  (doseq [[label text key-path msg]
+          [[":rol / :nmae — no identity check ever ran"
+            "{:intent \"Login\"\n :elements {:submit {:bindings {:web {:css \"b\"}}\n                   :rol \"button\"}}}"
+            [:elements :submit :rol] "[:elements :submit] has unknown key :rol — [:elements :submit] takes"]
+           [":landmarks — the page dropped to address-only recognition"
+            "{:intent \"Login\"\n :landmarks :submit\n :elements {:submit {:bindings {:web {:css \"b\"}}}}}"
+            [:landmarks] "did you mean :landmark?"]
+           [":locaton"
+            "{:intent \"Login\"\n :locaton {:web {:path \"/login\"}}\n :elements {:submit {:bindings {:web {:css \"b\"}}}}}"
+            [:locaton] "did you mean :location?"]
+           ["a :location binding's :pth"
+            "{:intent \"Login\"\n :location {:web {:pth \"/login\"}}\n :elements {:submit {:bindings {:web {:css \"b\"}}}}}"
+            [:location :web :pth] "did you mean :path?"]
+           ["a collection's :cardinalty"
+            "{:intent \"Feed\"\n :elements {}\n :collections {:post {:intent \"Post\" :cardinalty :many}}}"
+            [:collections :post :cardinalty] "did you mean :cardinality?"]]]
+    (testing label
+      (let [{:keys [errors]} (load-one "x.edn" text)
+            es (filter #(= :intent/unknown-key (:type %)) errors)]
+        (is (= [key-path] (mapv :key-path es)) (pr-str errors))
+        (is (str/includes? (str (:message (first es))) msg) (:message (first es))))))
+  (testing "the element's own line"
+    (let [{:keys [errors]} (load-one "x.edn" "{:intent \"Login\"\n :elements {:email {:bindings {:web {:css \"e\"}}}\n            :submit {:bindings {:web {:css \"b\"}} :nmae \"Go\"}}}")]
+      (is (= 3 (:line (first errors))) (pr-str errors)))))
+
+(deftest a-second-top-level-form-is-refused
+  (let [{:keys [errors]} (load-one "x.edn" "{:intent \"Login\" :elements {:submit {:bindings {:web {:css \"b\"}}}}}\n\n{:intent \"Signup\" :elements {:go {:bindings {:web {:css \"g\"}}}}}")]
+    (is (= [:intent/more-than-one-form] (mapv :type errors)))
+    (is (= 3 (:line (first errors))))
+    (is (str/includes? (:message (first errors)) "the second starts at line 3 — an intent file is one map")))
+  (testing "comments, whitespace and #_ after the map are not a form"
+    (is (:ok (load-one "x.edn" "{:intent \"Login\" :elements {:submit {:bindings {:web {:css \"b\"}}}}}\n;; done\n#_{:draft 1}\n")))))
+
+(deftest every-intent-s-locator-kind-is-checked
+  (let [{:keys [errors]} (load-one "x.edn" "{:intent \"Login\"\n :elements {:submit {:bindings {:web {:csss \"#go\"}}}}}")]
+    (is (= [:intent/element-locator-invalid] (mapv :type errors)) (pr-str errors))
+    (is (str/includes? (:message (first errors)) "Login.submit's :web binding {:csss \"#go\"} is not a locator"))
+    (is (str/ends-with? (str (get-in (first errors) [:def-site :file])) "x.edn")))
+  (testing "every kind the browser path resolves, a string, and a :shape-only element pass"
+    (is (:ok (load-one "x.edn" (str "{:intent \"Login\" :elements {"
+                                    ":a {:bindings {:web {:css \"a\"}}} :b {:bindings {:web {:xpath \"//b\"}}}"
+                                    " :c {:bindings {:web {:testid \"c\"}}} :d {:bindings {:web \"#d\"}}"
+                                    " :e {:bindings {:web {}} :shape \"e=(\\\\d+)\"}}}"))))))
+
+(deftest a-path-that-could-never-match-is-refused-with-how-to-write-it
+  (doseq [[p advice] [["/a/<slug>" "a parameter here is a whole segment, \":name\""]
+                      ["/a/[id]" "a parameter here is a whole segment"]
+                      ["/a/$id" "a parameter here is a whole segment"]
+                      ["/a b" "write it percent-encoded (\"a%20b\")"]]]
+    (testing p
+      (let [{:keys [errors]} (load-one "x.edn" (str "{:intent \"A\" :location {:web {:path " (pr-str p) "}}"
+                                                    " :elements {:x {:bindings {:web {:css \"x\"}}}}}"))]
+        (is (= [:intent/invalid-location] (mapv :type errors)) (pr-str errors))
+        (is (str/includes? (:message (first errors)) advice) (:message (first errors))))))
+  (testing "a colon inside a segment is a literal real paths carry"
+    (is (:ok (load-one "x.edn" "{:intent \"A\" :location {:web {:path \"/wiki/Help:Contents\"}} :elements {:x {:bindings {:web {:css \"x\"}}}}}")))))
+
+(deftest a-landmark-with-no-locator-is-refused
+  (let [{:keys [errors]} (load-one "x.edn" "{:intent \"Tok\"\n :landmark :tok\n :elements {:tok {:bindings {:web {}} :shape \"t=(\\\\d+)\"}}}")]
+    (is (= [:intent/unseeable-landmark] (mapv :type errors)) (pr-str errors))
+    (is (str/includes? (:message (first errors)) ":landmark names :tok, which has no locator"))))
+
+(deftest every-intent-directory-on-disk-still-loads
+  (let [dirs (->> (concat (fs/glob "examples" "**/glossary/intents")
+                          (fs/glob "../shiftlefter-proofs" "*/sl/glossary/intents")
+                          (fs/glob "test" "**/glossary/intents"))
+                  (map str) distinct)]
+    (is (<= 8 (count dirs)) (str "the sweep found " (count dirs) " directories"))
+    (doseq [d dirs]
+      (testing d
+        (let [r (loader/load-all-intents d)]
+          (is (not-any? #(#{:intent/unknown-key :intent/more-than-one-form :intent/element-locator-invalid
+                            :intent/unseeable-landmark :intent/invalid-location}
+                          (:type %))
+                        (:errors r))
+              (pr-str (:errors r))))))))

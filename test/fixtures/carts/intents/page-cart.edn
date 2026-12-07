@@ -1,0 +1,5 @@
+;; Way out 1: a different thing from the mini-cart, so its own intent, its
+;; root tightened to the page cart.
+{:intent "PageCart"
+ :root {:web {:css ".page .cart"}}
+ :elements {:total {:bindings {:web {:css ".total"}}}}}

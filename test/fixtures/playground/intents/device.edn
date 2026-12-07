@@ -1,0 +1,4 @@
+;; Device — the third level. Exists so the three-level address is in the
+;; glossary as well as the DOM; unpromised.
+{:intent "Device"
+ :elements {:name {:bindings {:web {:css ".name"}}}}}

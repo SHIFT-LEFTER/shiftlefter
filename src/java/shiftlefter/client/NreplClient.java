@@ -162,6 +162,19 @@ public final class NreplClient {
      */
     private static final String ABORT_SENTINEL = "--sl-internal-abort";
 
+    /**
+     * Internal sentinel (sl-cqtk): the wrapper's STALE path. bin/sl found the
+     * daemon stale (jar, sl/lib, java, or the environment signature) and must
+     * learn busy BEFORE anything stops: one eval of
+     * {@code shiftlefter.daemon/stop-if-idle!} — a tryLock on the run lock.
+     * Idle: the daemon stops (exit 0, or EOF as the server closes under the
+     * eval, read as 0) and the wrapper respawns. Busy: the daemon prints the
+     * ordinary busy rejection for the argv that FOLLOWS the sentinel (so the
+     * {@code --edn} shape is honored) and the wrapper exits 2 — never a cold
+     * run beside the warm one. No staleness check ever aborts a run.
+     */
+    private static final String STOP_IF_IDLE_SENTINEL = "--sl-internal-stop-if-idle";
+
     private static final String ABORT_CODE =
         "(let [r (try (shiftlefter.daemon/abort!)"
         + "          (catch Throwable t (.printStackTrace t *err*) {:exit 3}))]"
@@ -313,6 +326,26 @@ public final class NreplClient {
                 int abortRc = awaitResult(in);
                 closeSession(sock, out, in, session);
                 return abortRc;
+            }
+
+            // 2a'''. stop-if-idle (sl-cqtk): the wrapper's stale path. The
+            //        rest of argv is the invocation the daemon rejects as busy
+            //        when it cannot stop. EOF = the server closed under its own
+            //        stop = stopped; no session close then (nothing to close).
+            if (argv.length >= 1 && STOP_IF_IDLE_SENTINEL.equals(argv[0])) {
+                String[] rest = java.util.Arrays.copyOfRange(argv, 1, argv.length);
+                sendDict(out, "op", "eval", "session", session, "id", "2",
+                         "code", buildStopIfIdleCode(rest));
+                int stopRc;
+                try {
+                    stopRc = awaitResult(in);
+                } catch (EOFException e) {
+                    stopRc = 0;
+                }
+                if (stopRc != 0) {
+                    closeSession(sock, out, in, session);
+                }
+                return stopRc;
             }
 
             // 2b. normal: trap Ctrl-C (sl-617t), then eval the streaming
@@ -484,15 +517,7 @@ public final class NreplClient {
      * the extra try is belt-and-suspenders for the scaffolding itself.
      */
     private static String buildCode(String cwd, String[] argv) {
-        StringBuilder vec = new StringBuilder("[");
-        for (int i = 0; i < argv.length; i++) {
-            if (i > 0) {
-                vec.append(' ');
-            }
-            vec.append(cljString(argv[i]));
-        }
-        vec.append(']');
-        return "(let [r (try (shiftlefter.daemon/dispatch! {:argv " + vec
+        return "(let [r (try (shiftlefter.daemon/dispatch! {:argv " + cljVector(argv)
              +              " :cwd " + cljString(cwd) + "})"
              + "             (catch Throwable t (.printStackTrace t *err*) {:exit 3}))]"
              + "  (flush)"
@@ -501,6 +526,28 @@ public final class NreplClient {
     }
 
     /** A Clojure string literal: wrap in quotes, escape backslash and quote. */
+    /** The stale-path form (sl-cqtk): same scaffolding as buildCode, around stop-if-idle!. */
+    private static String buildStopIfIdleCode(String[] argv) {
+        return "(let [r (try (shiftlefter.daemon/stop-if-idle! " + cljVector(argv) + ")"
+             + "             (catch Throwable t (.printStackTrace t *err*) {:exit 3}))]"
+             + "  (flush)"
+             + "  (.flush ^java.io.Writer *err*)"
+             + "  {:exit (:exit r)})";
+    }
+
+    /** argv as a Clojure vector literal of strings. */
+    private static String cljVector(String[] argv) {
+        StringBuilder vec = new StringBuilder("[");
+        for (int i = 0; i < argv.length; i++) {
+            if (i > 0) {
+                vec.append(' ');
+            }
+            vec.append(cljString(argv[i]));
+        }
+        vec.append(']');
+        return vec.toString();
+    }
+
     private static String cljString(String s) {
         StringBuilder b = new StringBuilder("\"");
         for (int i = 0; i < s.length(); i++) {

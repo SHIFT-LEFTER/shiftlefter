@@ -74,10 +74,16 @@
   (maximize-window! [this]      this)
   (set-window-size! [this _ _]  this)
   (switch-to-next-window! [this] this)
+  (list-windows [this] (bp/list-windows this {}))
+  (list-windows [_ _opts] [])
+  (switch-to-window! [this _handle] this)
+  (switch-to-window-at! [this _rule] this)
   (switch-to-frame! [this _]    this)
   (switch-to-main-frame! [this] this)
   (query-all [_this _scope _locator] [])
-  (query-all-pruned [_this _scope _locator _boundary] []))
+  (query-all-pruned [_this _scope _locator _boundary] [])
+  (computed-identity [_this _target _declared] {:outcome :absent})
+  (type! [this _locator _text] this))
 
 (defn- make-eventual-browser
   "Build a fake browser whose predicates flip after `n` polls.

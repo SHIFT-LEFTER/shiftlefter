@@ -43,8 +43,9 @@
    plus the per-release Warden audit are the net, and the span arm catches
    such a bead mechanically the moment it closes; escape 6's quality half
    (does the prose say something true) — fisk + fit-pass review own entry
-   text (prompts/cross-session-messaging.md); escape 8 (this guard reads
-   the FLUSHED .beads/issues.jsonl snapshot) — BY DESIGN: worktree law
+   text (the dev repo's review protocol, not a shipped file); escape 8
+   (this guard reads the FLUSHED .beads/issues.jsonl snapshot) — BY
+   DESIGN: worktree law
    makes Tower's board-pass flush on main the only jsonl writer, so the
    board-pass suite run on main is this guard's authoritative enforcement
    point, and a live-db read would add a tool dependency the public export

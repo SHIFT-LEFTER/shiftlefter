@@ -133,6 +133,40 @@
       (is (some? (b/attempt-capture ctx "num (?<n>\\d+) {order}" "num 9 A-1.2")))
       (is (nil? (b/attempt-capture ctx "num (?<n>\\d+) {order}" "num 9 A-1x2"))))))
 
+(deftest a-regex-escapes-brace-is-never-a-binding-token
+  ;; sl-azgh (c), Warden I12: \p{L} read as the token {L} — a plan error
+  ;; ("Unknown character property name {x}") or, at run time,
+  ;; "Unresolved binding token {L}". A token's opening brace must be regex
+  ;; text: not escaped, not a brace-taking escape's, not inside \Q…\E.
+  (let [ctx {b/bindings-key {:orderId "A-1" :L "never"}}]
+    (doseq [[pattern text bound]
+            [["(?<w>\\p{L}+)" "café" {:w "café"}]
+             ["(?<w>\\p{Alpha}+)" "abc" {:w "abc"}]
+             ["(?<w>\\P{Lu}+)" "abc" {:w "abc"}]
+             ["(?<w>\\x{41}+)" "AAA" {:w "AAA"}]
+             ["(?<w>\\N{LATIN SMALL LETTER A}+)" "aa" {:w "aa"}]
+             ["(?<w>.)\\b{g}" "é" {:w "é"}]
+             ["(?<w>\\{code\\})" "{code}" {:w "{code}"}]
+             ["(?<w>\\Q{code}\\E)" "{code}" {:w "{code}"}]
+             ["(?<slug>\\p{L}+)-{orderId}" "café-A-1" {:slug "café"}]]]
+      (testing pattern
+        (is (empty? (remove #{{:name :orderId :path []}} (b/embedded-tokens pattern)))
+            "no escape's brace is a token")
+        (is (= (set (map keyword (keys bound)))
+               (:names (b/pattern-group-info pattern)))
+            "plans clean")
+        (is (= bound (:bindings (b/attempt-capture ctx pattern text)))
+            "runs clean")))
+  (testing "backslashes are counted: \\\\p{L} is a literal backslash, p, then the token {L}"
+    (is (= [{:name :L :path []}] (b/embedded-tokens "\\\\p{L}")))
+    (is (= "\\\\p\\Qnever\\E"
+           (b/interpolate-matcher {b/bindings-key {:L "never"}} "\\\\p{L}"))))
+  (testing "a real token beside escapes is still interpolated, literally"
+    (is (= "(?<slug>\\p{L}+)-\\QA-1\\E"
+           (b/interpolate-matcher ctx "(?<slug>\\p{L}+)-{orderId}"))))
+  (testing "a bare x{y} is x then the token {y} (J3; as regex it is an error)"
+    (is (= [{:name :y :path []}] (b/embedded-tokens "x{y}"))))))
+
 (deftest matcher-interpolation-missing-binding-throws
   (is (= :bindings/unresolved
          (try (b/interpolate-matcher {} "see {ghost}")

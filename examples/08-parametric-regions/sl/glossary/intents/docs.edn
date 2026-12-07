@@ -1,0 +1,12 @@
+;; Docs — a SPLAT region: the trailing `*` takes zero or more segments, so the
+;; index (/playground/docs) and every page beneath it (/playground/docs/guide/
+;; intro) are one region. The splat must be the last segment and is the only
+;; one allowed — no regex, no optional segments, no query routing.
+;;
+;; Like Item, a splat names a region, not a page: `opens the browser to Docs`
+;; is the same planning error. The feature opens the index by its literal path
+;; and walks down by affordance.
+{:intent "Docs"
+ :location {:web {:path "/playground/docs/*"}}
+ :elements {:heading    {:bindings {:web {:css "[data-testid='heading']"}}}
+            :guide-link {:bindings {:web {:css "[data-testid='guide-link']"}}}}}

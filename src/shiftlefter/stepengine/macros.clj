@@ -181,11 +181,6 @@
 ;; Context Validation
 ;; -----------------------------------------------------------------------------
 
-(defn- outline-pickle?
-  "Check if pickle is from a Scenario Outline (has row-location)."
-  [pickle]
-  (some? (:pickle/row-location pickle)))
-
 (defn- step-has-arguments?
   "Check if step has DocString or DataTable arguments."
   [step]
@@ -197,28 +192,18 @@
 
 (defn- validate-macro-context
   "Validate that a macro call is in a supported context.
-   Returns nil if valid, or an error map if invalid."
-  [pickle step detection]
-  (let [key (:key detection)
-        step-location (:step/location step)]
-    (cond
-      ;; Check 1: Macro in Scenario Outline
-      (outline-pickle? pickle)
-      {:type :macro/scenario-outline-not-supported
-       :message (str "Macro calls are not supported in Scenario Outlines: '" key " +'")
-       :macro-key key
-       :location step-location
-       :pickle-location (:pickle/row-location pickle)}
+   Returns nil if valid, or an error map if invalid.
 
-      ;; Check 2: Macro with DocString/DataTable
-      (step-has-arguments? step)
+   A call in a Scenario Outline, or in a Background before one, is valid
+   (sl-7wye6): an outline's rows are pickles with their values filled in
+   before macros expand, so the call a row makes is ordinary step text."
+  [step detection]
+  (let [key (:key detection)]
+    (when (step-has-arguments? step)
       {:type :macro/argument-not-supported
        :message (str "Macro calls cannot have DocString or DataTable arguments: '" key " +'")
        :macro-key key
-       :location step-location}
-
-      ;; Valid context
-      :else nil)))
+       :location (:step/location step)})))
 
 ;; -----------------------------------------------------------------------------
 ;; Pickle Expansion
@@ -324,7 +309,6 @@
 
    Validates macro call contexts and expands macro steps.
    Phase 2 restrictions:
-   - Macro calls in Scenario Outlines → :macro/scenario-outline-not-supported
    - Macro calls with DocString/DataTable → :macro/argument-not-supported
    - Undefined macros → :macro/undefined
    - Empty macros → :macro/empty-expansion
@@ -362,7 +346,7 @@
                          :macro-summaries macro-summaries
                          :seen-keys seen-keys}
                         ;; Macro call - validate context first
-                        (if-let [ctx-err (validate-macro-context pickle step detection)]
+                        (if-let [ctx-err (validate-macro-context step detection)]
                           {:expanded-steps expanded-steps
                            :errors (conj errors ctx-err)
                            :macro-summaries macro-summaries

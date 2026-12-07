@@ -32,6 +32,7 @@ CLAUDE.md
 # Agent tooling (user-specific)
 .claude/*
 !.claude/settings.json
+!.claude/skills/
 .glance-hue
 
 # bv (beads viewer) local config and caches

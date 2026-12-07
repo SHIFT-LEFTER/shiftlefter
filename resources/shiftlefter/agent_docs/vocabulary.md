@@ -28,6 +28,16 @@ subjects` (use it to pick the right persona); `:wears` binds that persona to
 a costume, resolving instance > type — a type-level `:wears` is an
 inheritable default, a persona's own `:wears` wins, `:wears nil` opts out.
 
+For the derived-denials matrix a type also declares its SESSION, keyed by
+interface instance or type: `:session {:web {:auth :none}}` (anonymous),
+`{:auth {:macro "alice logs in"}}` / `{:auth {:fn my.ns/login}}` (a
+recipe), or `{:auth :costume}` (the profile the type `:wears` is the
+login). `:wears` is a layer, not a login: beside a recipe it means start
+from that profile, then run the recipe; alone it declares no login (the
+type is counted as unprovisionable, never treated as anonymous). The
+matrix logs in as the TYPE, so only the type-level `:wears` counts there.
+The old flat `:session {:auth …}` is an error pointing at the keyed form.
+
 Declare each costume's interface INSTANCE in `shiftlefter.edn`:
 `:costumes {:finance {:interface :web}}`. Plan-time lints then enforce the
 costume doctrine statically: wearing a costume on a different instance than

@@ -108,9 +108,9 @@
 ;;   NOT ON THE CLI DISPATCH PATH (REPL-API only):
 ;;     - repl/{session-ctx,named-contexts,connected-subjects,repl-config}
 ;;   DAEMON-SCOPED USER STATE, PERSISTENT BY DESIGN (sl-s35y, Warden W6):
-;;     - costume/live-drivers — a worn costume's driver surviving between
+;;     - costume/live-wearers — a worn costume's attach surviving between
 ;;       warm invocations IS costume persistence working (sl-tss7/sl-34fu);
-;;       NEVER reset per dispatch. Reapers: costume destroy/relaunch flows,
+;;       NEVER reset per dispatch. Reapers: costume close/destroy flows,
 ;;       `sl daemon stop`, JVM exit. Inspect: `sl daemon status`
 ;;       (custody-status! below).
 ;;   DAEMON CONTROL (this ns — lifecycle, not user state; reset by serve!):
@@ -176,6 +176,16 @@
 ;;   a tick with nothing ledgered takes no lock at all — the shared
 ;;   scheduler thread (which also serves the idle reaper) is never parked,
 ;;   and the split cannot deadlock by construction.
+;;
+;;   STOPS TAKE THE GATE TOO (sl-q0l1): stop! and the idle reaper acquire
+;;   sweep-gate (blocking — a tick holds it for microseconds), THEN
+;;   dispatch-lock. Before this a stop could interleave a tick between its
+;;   read of daemon-state and its write-back, and `(swap! daemon-state
+;;   assoc …)` on the nil'd atom resurrected a partial state; the next
+;;   dispatch NPE'd in reset-idle-timer!, whose throw skipped the unlock in
+;;   dispatch!'s finally, and the run lock leaked for the JVM's life. Three
+;;   guards now: the gate on stops, `update-state!` (nil stays nil), and an
+;;   unconditional unlock.
 (def ^:private ^ReentrantLock dispatch-lock (ReentrantLock.))
 (def ^:private ^ReentrantLock sweep-gate (ReentrantLock.))
 
@@ -266,29 +276,50 @@
 (declare stop-daemon!)
 
 (defn- idle-fire!
-  "Idle-reap candidate for generation `gen`. Takes the dispatch lock (so it can't
-   fire mid-dispatch) and reaps only if `gen` is still current — a dispatch that
-   landed after this task was scheduled bumps the generation and supersedes it."
+  "Idle-reap candidate for generation `gen`. Takes the sweep gate, then the
+   dispatch lock (the lock order), so it can fire neither mid-dispatch nor
+   mid-tick (sl-q0l1 — a stop interleaving a sweep tick's strike-and-close
+   is how the state got resurrected), and reaps only if `gen` is still
+   current — a dispatch that landed after this task was scheduled bumps the
+   generation and supersedes it."
   [gen]
-  (.lock dispatch-lock)
+  (.lock sweep-gate)
   (try
-    (let [st @daemon-state]
-      (when (and st (= gen (:idle-gen st)))
-        (stop-daemon! "idle timeout")))
-    (finally (.unlock dispatch-lock))))
+    (.lock dispatch-lock)
+    (try
+      (let [st @daemon-state]
+        (when (and st (= gen (:idle-gen st)))
+          (stop-daemon! "idle timeout")))
+      (finally (.unlock dispatch-lock)))
+    (finally (.unlock sweep-gate))))
+
+(defn- update-state!
+  "swap! daemon-state through `f` — but NEVER resurrect a stopped daemon:
+   nil stays nil (sl-q0l1). Every writer that read the state, did work, and
+   then wrote back used `(swap! daemon-state assoc …)`; when stop-daemon!
+   had nil'd the atom in between, `(assoc nil …)` left a partial map
+   (`{:sweep-marked #{}}`) behind as a LIVE state with no scheduler and no
+   timeout — the next dispatch! then NPE'd in reset-idle-timer! on
+   `(long nil)` (the 11-error daemon-test run of 2026-10-20)."
+  [f]
+  (swap! daemon-state #(when % (f %))))
 
 (defn- reset-idle-timer!
   "Cancel the pending reap and schedule a fresh one. No-op when no daemon is
-   active (dispatch! is callable directly in tests, with no serve! running)."
+   active (dispatch! is callable directly in tests, with no serve! running)
+   — and no-op on a state that carries no scheduler or timeout (sl-q0l1: a
+   dispatch must never crash on its own timer plumbing; the only way such a
+   state could exist was the resurrection `update-state!` now forbids)."
   []
   (when-let [st @daemon-state]
-    (when-let [^ScheduledFuture old (:idle-future st)]
-      (.cancel old false))
-    (let [gen (inc (:idle-gen st 0))
-          ^ScheduledExecutorService sched (:scheduler st)
-          fut (.schedule sched ^Runnable (fn [] (idle-fire! gen))
-                         (long (:timeout-ms st)) TimeUnit/MILLISECONDS)]
-      (swap! daemon-state assoc :idle-gen gen :idle-future fut))))
+    (when-let [^ScheduledExecutorService sched (:scheduler st)]
+      (when-let [timeout-ms (:timeout-ms st)]
+        (when-let [^ScheduledFuture old (:idle-future st)]
+          (.cancel old false))
+        (let [gen (inc (:idle-gen st 0))
+              fut (.schedule sched ^Runnable (fn [] (idle-fire! gen))
+                             (long timeout-ms) TimeUnit/MILLISECONDS)]
+          (update-state! #(assoc % :idle-gen gen :idle-future fut)))))))
 
 (defn- stop-daemon!
   "Idempotent shutdown: cancel the timer, stop the scheduler + nREPL server,
@@ -392,20 +423,25 @@
    the task on an escaped exception — the sweep must never throw."
   []
   (try
-    (when-let [st @daemon-state]
-      (let [ledger (:session-ledger st)]
-        (when (and (seq @ledger) (.tryLock sweep-gate))
-          (try
+    (when-let [pre @daemon-state]
+      (when (and (seq @(:session-ledger pre)) (.tryLock sweep-gate))
+        (try
+          ;; Re-read UNDER the gate (sl-q0l1): stop! and the idle reaper
+          ;; take the gate too now, so a state seen here is one no stop can
+          ;; nil until the gate is released — the strike-and-close and the
+          ;; write-back below act on a daemon that is still running.
+          (when-let [st @daemon-state]
             (when-not (.isLocked dispatch-lock)
-              (let [handler (:handler (:server st))
+              (let [ledger  (:session-ledger st)
+                    handler (:handler (:server st))
                     doomed  (filter (:sweep-marked st #{}) @ledger)]
                 (doseq [id doomed]
                   (handler {:op "close" :session id :id "sl-daemon-sweep"
                             :transport noop-transport})
                   (binding [*out* *err*]
                     (println (reap-line id))))
-                (swap! daemon-state assoc :sweep-marked @ledger)))
-            (finally (.unlock sweep-gate))))))
+                (update-state! #(assoc % :sweep-marked @ledger)))))
+          (finally (.unlock sweep-gate)))))
     (catch Throwable t
       (print-throwable! t))))
 
@@ -423,9 +459,12 @@
       (do
         (println (str "live costumes (" (count entries) ") — held by this"
                       " daemon; released by `sl daemon stop` (or costume"
-                      " destroy/relaunch):"))
-        (doseq [{:keys [costume driver-alive?]} entries]
-          (println (str "  " costume " — chromedriver "
+                      " close/destroy):"))
+        (doseq [{:keys [costume adapter driver-alive?]} entries]
+          ;; sl-3j7c: a wearer is a WebDriver session (its ChromeDriver) or
+          ;; a Playwright CDP connection.
+          (println (str "  " costume " — "
+                        (if (= :playwright adapter) "Playwright connection " "chromedriver ")
                         (case driver-alive?
                           true "alive"
                           false "DEAD (stale handle)"
@@ -466,10 +505,15 @@
    normally kill the pid from daemon.edn; the shutdown hook then deletes the file.
    Returns the stop reason, or nil if no daemon was running."
   []
-  (.lock dispatch-lock)
+  ;; sweep-gate first, then dispatch-lock (the lock order): a stop never
+  ;; interleaves a sweep tick's strike-and-close (sl-q0l1).
+  (.lock sweep-gate)
   (try
-    (when @daemon-state (stop-daemon! "stopped"))
-    (finally (.unlock dispatch-lock))))
+    (.lock dispatch-lock)
+    (try
+      (when @daemon-state (stop-daemon! "stopped"))
+      (finally (.unlock dispatch-lock)))
+    (finally (.unlock sweep-gate))))
 
 (defn- ensure-shutdown-hook!
   "Register, once per JVM, a hook that deletes daemon.edn on exit — the backstop
@@ -485,7 +529,8 @@
 ;; -----------------------------------------------------------------------------
 
 (def ^:private busy-message
-  "another run is in progress for this project; retry when it completes")
+  (str "another run is in progress for this project; retry when it completes,"
+       " or `sl daemon abort` to end it (`sl daemon stop` ends it and the daemon)"))
 
 (defn- reject-busy!
   "Busy reject (sl-luhn, Chair-ratified over message-and-wait): the dispatch
@@ -509,6 +554,32 @@
       (binding [*out* *err*]
         (println (str "sl: " busy-message))))
     {:exit 2}))
+
+(defn stop-if-idle!
+  "Stop this daemon ONLY if no run is in flight (sl-cqtk). Evaluated by the
+   wrapper's stale path via the --sl-internal-stop-if-idle sentinel, on a
+   fresh session, when bin/sl read_daemon found the daemon stale (jar, sl/lib,
+   java, or the environment signature) and would otherwise have sent a
+   blocking stop — the stop that used to kill an in-flight run ~2 s after a
+   rebuild in another terminal.
+
+   sweep-gate first, then dispatch-lock TRY-acquired (the lock order; never a
+   blocking acquire against a run). Acquired = idle: stop-daemon! runs under
+   the lock and `{:exit 0}` is the answer — the nREPL server closes under the
+   eval, so the client may see EOF instead, which it also reads as stopped.
+   Not acquired = busy: `argv` gets exactly the rejection a second invocation
+   gets (reject-busy!, both output shapes), `{:exit 2}`, and the daemon is
+   left alone. The read and the decision are one tryLock, so there is no
+   window in which an idle read turns into a stop that lands on a run.
+   Chair's rule: no staleness check ever aborts a run."
+  [argv]
+  (.lock sweep-gate)
+  (if-not (try (.tryLock dispatch-lock) (finally (.unlock sweep-gate)))
+    (reject-busy! argv)
+    (try
+      (when @daemon-state (stop-daemon! "stale"))
+      {:exit 0}
+      (finally (.unlock dispatch-lock)))))
 
 (defn dispatch!
   "Execute one CLI invocation inside the warm JVM. Returns ::response.
@@ -564,8 +635,13 @@
         (print-throwable! t)
         {:exit 3})
       (finally
-        (reset-idle-timer!)
-        (.unlock dispatch-lock)))))
+        ;; sl-q0l1: the unlock is unconditional. Until this, a throw from
+        ;; reset-idle-timer! skipped the unlock and the run lock stayed held
+        ;; for the life of the JVM — every later invocation was told
+        ;; "another run is in progress" and every sweep tick skipped.
+        (try
+          (reset-idle-timer!)
+          (finally (.unlock dispatch-lock)))))))
 
 (s/fdef dispatch!
   :args (s/cat :request ::request)

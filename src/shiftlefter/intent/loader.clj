@@ -6,6 +6,8 @@
    ```edn
    {:intent \"Login\"
     :description \"User authentication flow\"
+    :location {:web {:path \"/login\"}}   ;; optional: the region's address
+    :landmark :submit                    ;; optional: seeing this = really here (sl-snuc)
 
     :elements
     {:email
@@ -50,15 +52,17 @@
        (handle-errors (:errors result))))
    ```"
   (:require [babashka.fs :as fs]
-            [clojure.edn :as edn]
             [clojure.set :as set]
             [clojure.string :as str]
             [clojure.spec.alpha :as s]
             [clojure.spec.gen.alpha :as gen]
             [shiftlefter.browser.locators :as locators]
+            [shiftlefter.browser.url-match :as url-match]
             [shiftlefter.edn-lines :as edn-lines]
             [shiftlefter.gherkin.io :as sio]
-            [shiftlefter.intent.shape :as shape]))
+            [shiftlefter.intent.identity :as identity]
+            [shiftlefter.intent.shape :as shape]
+            [shiftlefter.spec-keys :as spec-keys]))
 
 ;; -----------------------------------------------------------------------------
 ;; Specs — :collections / :root schema (acceptance #6; boundary = EDN file load)
@@ -74,12 +78,24 @@
 ;; An intent's optional named location (sl-3jr4): per-interface, each value an
 ;; OPEN map — never a bare string — with an optional :path (leading "/").
 ;; Open-map + optional :path are the forward-compat guards for named bases
-;; (sl-4mv8).
+;; (sl-4mv8). The path is a PATTERN since sl-ltlf: literal segments, `:name`
+;; parameters (`/article/:slug`) and a trailing `*` splat (`/docs/*`) —
+;; nothing else; `url-match/valid-path-pattern?` is the one home of that
+;; grammar.
 (s/def :location/path
-  (s/with-gen (s/and string? #(str/starts-with? % "/"))
+  (s/with-gen (s/and string? url-match/valid-path-pattern?)
     #(gen/fmap (fn [s] (str "/" s)) (gen/string-alphanumeric))))
 (s/def ::location-binding (s/keys :opt-un [:location/path]))
 (s/def :intent/location (s/map-of keyword? ::location-binding :min-count 1))
+
+;; An intent's optional :landmark (sl-snuc, stage 2 sitting ruling S11): one
+;; of its OWN element keywords, or a non-empty set of them (all required).
+;; Seeing the landmark is what makes the browser "really in" the region;
+;; a region with no landmark is recognized by its address alone, a weaker
+;; grade the derived-denials plan shows as weaker. Scenario steps
+;; (`should be on`) do not consult it.
+(s/def :intent/landmark (s/or :one keyword?
+                              :all (s/coll-of keyword? :kind set? :min-count 1)))
 
 ;; One :collections entry. :intent (the referenced component) is required; the
 ;; parent :selector, :cardinality, :optional and :count are all optional.
@@ -94,6 +110,30 @@
                    :collection/optional :collection/count]))
 
 (s/def :region/collections (s/map-of keyword? ::collection))
+
+;; sl-9y56 (a): every key an intent file is read for, at every level, so
+;; `spec-keys/unknown-keys` names the rest — `:rol` / `:nmae` (no identity
+;; check ever ran), `:landmarks` (the page dropped to address-only
+;; recognition), `:locaton`. Values are any? where a validator below owns
+;; the shape.
+(s/def :intent.file/intent any?)
+(s/def :intent.file/reusable any?)
+(s/def :intent.file/description any?)
+(s/def :intent.element/bindings any?)
+(s/def :intent.element/shape any?)
+(s/def :intent.element/role any?)
+(s/def :intent.element/name any?)
+(s/def :intent.element/description any?)
+(s/def :intent.element/collection any?)
+(s/def ::element
+  (s/keys :opt-un [:intent.element/bindings :intent.element/shape
+                   :intent.element/role :intent.element/name
+                   :intent.element/description :intent.element/collection]))
+(s/def :intent.file/elements (s/map-of any? ::element))
+(s/def ::intent-file
+  (s/keys :opt-un [:intent.file/intent :intent.file/elements :region/collections
+                   :region/root :intent/location :intent/landmark
+                   :intent.file/reusable :intent.file/description]))
 
 ;; -----------------------------------------------------------------------------
 ;; Casing Validation
@@ -176,6 +216,20 @@
                      :path file-path)
         element-line (assoc :line element-line)))))
 
+(defn- validate-element-identity
+  "Validate an element's optional `:role` / `:name` identity (sl-37b2) via
+   `intent.identity/validate-declaration`. Returns error or nil; the error
+   carries the element's def-site line, the `:shape` arrangement."
+  [element-key element-def intent-name file-path element-line]
+  (when-let [e (identity/validate-declaration element-def)]
+    (cond-> (assoc e
+                   :message (str "Element " element-key " in intent \"" intent-name
+                                 "\": " (:message e))
+                   :intent intent-name
+                   :element element-key
+                   :path file-path)
+      element-line (assoc :line element-line))))
+
 (defn- validate-element
   "Validate a single element. Returns vector of errors (may be empty)."
   [element-key element-def intent-name file-path element-line]
@@ -183,7 +237,9 @@
            [(validate-element-name element-key intent-name file-path)
             (validate-element-bindings element-key element-def intent-name file-path)
             (validate-element-shape element-key element-def intent-name file-path
-                                    element-line)]))
+                                    element-line)
+            (validate-element-identity element-key element-def intent-name file-path
+                                       element-line)]))
 
 (defn- validate-elements
   "Validate all elements in an intent. Returns vector of errors.
@@ -218,12 +274,85 @@
   "Validate an intent's optional :location. Returns error or nil."
   [location intent-name file-path]
   (when (and (some? location) (not (s/valid? :intent/location location)))
-    {:type :intent/invalid-location
-     :message (str "Intent \"" intent-name "\" :location must be a per-interface "
-                   "map of maps (each with an optional :path starting with \"/\"), "
-                   "got: " (pr-str location))
-     :intent intent-name
-     :path file-path}))
+    ;; sl-ltlf: a well-shaped binding whose :path is a bad PATTERN gets the
+    ;; grammar named, not the shape lecture.
+    (let [bad-path (when (map? location)
+                     (some (fn [[_ binding]]
+                             (let [p (when (map? binding) (:path binding))]
+                               (when (and (string? p)
+                                          (str/starts-with? p "/")
+                                          (not (url-match/valid-path-pattern? p)))
+                                 p)))
+                           location))]
+      {:type :intent/invalid-location
+       :message (cond
+                  ;; sl-v3ef: a hash route has its own words
+                  (and bad-path (str/includes? bad-path "#"))
+                  (str "Intent \"" intent-name "\" :location :path " (pr-str bad-path)
+                       " uses a hash route (#): hash-routed addresses are not supported yet"
+                       " — declare the server path, or wait for sl-tspr")
+
+                  bad-path
+                  (str "Intent \"" intent-name "\" :location :path " (pr-str bad-path)
+                       " is not a path pattern: each segment is a literal, a `:name` "
+                       "parameter (\"/article/:slug\") or a trailing `*` splat "
+                       "(\"/docs/*\") — no regex, optional segments or query routing"
+                       ;; sl-9y56 (d): a literal that could never match says
+                       ;; how to write it
+                       (when-let [advice (url-match/literal-segment-advice bad-path)]
+                         (str "; " advice)))
+                  :else
+                  (str "Intent \"" intent-name "\" :location must be a per-interface "
+                       "map of maps (each with an optional :path starting with \"/\"), "
+                       "got: " (pr-str location)))
+       :intent intent-name
+       :path file-path})))
+
+(defn- validate-landmark
+  "sl-snuc (S11): an intent's optional :landmark names one of its OWN
+   elements, or a set of them. Bare element keywords only — a :collections
+   entry is a count whose zero is a legitimate state of a recognized page
+   (the empty feed), so it may not be a landmark. Returns vector of errors
+   (may be empty); `line` is the :landmark entry's def-site line, may be nil."
+  [landmark elements collections intent-name file-path line]
+  (when (some? landmark)
+    (let [at (cond-> {:intent intent-name :path file-path} line (assoc :line line))
+          names (cond (keyword? landmark) [landmark]
+                      (and (set? landmark) (seq landmark) (every? keyword? landmark)) (vec (sort landmark))
+                      :else nil)]
+      (if (nil? names)
+        [(merge at {:type :intent/invalid-landmark
+                    :message (str "Intent \"" intent-name "\" :landmark must be one of its element"
+                                  " keywords or a non-empty set of them (:landmark :publish, or"
+                                  " :landmark #{:heading :publish}), got: " (pr-str landmark))})]
+        (vec (concat
+              (for [k names
+                   :when (not (contains? (or elements {}) k))]
+               (merge at {:type :intent/unknown-landmark
+                          :landmark k
+                          :message (str "Intent \"" intent-name "\" :landmark names " (pr-str k)
+                                        ", which is not one of its elements"
+                                        (if (contains? (or collections {}) k)
+                                          (str " — it is a collection, and a collection is a count"
+                                               " whose zero is a legitimate state of a recognized"
+                                               " page; name an element")
+                                          (str " (declared: "
+                                               (pr-str (vec (sort (keys (or elements {}))))) ")")))}))
+              ;; sl-9y56 (e): a landmark is LOOKED for — an element with no
+              ;; locator on any interface (a :shape-only one) can never be
+              ;; seen, so the page could never be recognized by it
+              (for [k names
+                    :let [el (get elements k)]
+                    :when (and (map? el)
+                               (not-any? #(and (some? %) (not (and (map? %) (empty? %))))
+                                         (vals (when (map? (:bindings el)) (:bindings el)))))]
+                (merge at {:type :intent/unseeable-landmark
+                           :landmark k
+                           :message (str "Intent \"" intent-name "\" :landmark names " (pr-str k)
+                                         ", which has no locator (its :bindings are empty) — a"
+                                         " landmark is looked for on the page, so it needs one;"
+                                         " give " (pr-str k) " a :bindings locator, or name an"
+                                         " element that has one")}))))))))
 
 (defn- validate-collection
   "Validate one :collections entry. Returns vector of errors (may be empty)."
@@ -277,6 +406,27 @@
              :intent intent-name :name nm :path file-path})
           clashes)))
 
+(defn- unknown-key-errors
+  "sl-9y56 (a): every key the file is not read for — on the intent, an
+   element, a collection or a :location binding — read off ::intent-file
+   by `spec-keys/unknown-keys`: :intent/unknown-key, at the element's line
+   when the key sits in one."
+  [intent-data intent-name file-path def-site]
+  (vec
+   (for [{:keys [path key] :as p} (spec-keys/unknown-keys ::intent-file intent-data)
+         :let [line (case (first path)
+                      :elements (get-in def-site [:elements (name (second path))])
+                      :collections (get-in def-site [:collections (name (second path))])
+                      (:line def-site))]]
+     (cond-> {:type :intent/unknown-key
+              :message (str "Intent \"" intent-name "\": "
+                            (spec-keys/describe (if (seq path) (pr-str path) "the intent") p))
+              :intent intent-name
+              :key key
+              :key-path (conj path key)
+              :path file-path}
+       line (assoc :line line)))))
+
 (defn- validate-intent-structure
   "Validate a parsed intent map. Returns vector of errors (may be empty).
    `def-site` is the intent's sl-u2r0 def-site map (element lines feed the
@@ -311,14 +461,17 @@
       ;; Validate name casing, elements, and (optional) :collections / :root
       :else
       (let [elements (or elements {})]
-        (-> (filterv some? [(validate-intent-name intent-name file-path)
+        (-> (unknown-key-errors intent-data intent-name file-path def-site)
+            (into (filterv some? [(validate-intent-name intent-name file-path)
                             (validate-root root intent-name file-path)
-                            (validate-location location intent-name file-path)])
+                            (validate-location location intent-name file-path)]))
             (into (validate-elements elements intent-name file-path
                                      (:elements def-site)))
             (into (validate-collections collections intent-name file-path))
             (into (validate-no-name-collision elements collections
-                                              intent-name file-path)))))))
+                                              intent-name file-path))
+            (into (validate-landmark (:landmark intent-data) elements collections
+                                     intent-name file-path (:landmark def-site))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; File Loading
@@ -333,11 +486,15 @@
   (let [indexed (::lines (meta intent-data))
         names (fn [m] (into {} (map (fn [[k line]] [(name k) line])) m))
         elements (names (edn-lines/entry-lines indexed [:elements]))
-        collections (names (edn-lines/entry-lines indexed [:collections]))]
+        collections (names (edn-lines/entry-lines indexed [:collections]))
+        ;; sl-snuc: the :landmark entry's own line (a set has one; a bare
+        ;; keyword falls back to the map's, the closest honest position).
+        landmark (get (edn-lines/entry-lines indexed []) :landmark)]
     (cond-> {:file path}
       (:line (meta indexed)) (assoc :line (:line (meta indexed)))
       (seq elements) (assoc :elements elements)
-      (seq collections) (assoc :collections collections))))
+      (seq collections) (assoc :collections collections)
+      landmark (assoc :landmark landmark))))
 
 (defn- read-edn-file
   "Read EDN from a filesystem path.
@@ -351,13 +508,21 @@
         {:error {:type :intent/read-failed
                  :message (str "Failed to read intent file: " (:message content))
                  :path path}}
-        (let [data (edn/read-string content)]
-          ;; sl-u2r0: the def-site line index rides as metadata — the
-          ;; position-tracking read of the same text, or nil when that
-          ;; pass could not vouch for itself (shiftlefter.edn-lines/index).
-          {:ok (if (instance? clojure.lang.IObj data)
-                 (vary-meta data assoc ::lines (edn-lines/index content data))
-                 data)})))
+        (let [{:keys [data trailing-line]} (edn-lines/read-one content)]
+          (if trailing-line
+            ;; sl-9y56 (b): the file is ONE map; a second form was dropped
+            ;; without a word (the loss sl-749r fixed for expectations.edn)
+            {:error {:type :intent/more-than-one-form
+                     :message (str "Intent file holds more than one form; the second starts at line "
+                                   trailing-line " — an intent file is one map")
+                     :path path
+                     :line trailing-line}}
+            ;; sl-u2r0: the def-site line index rides as metadata — the
+            ;; position-tracking read of the same text, or nil when that
+            ;; pass could not vouch for itself (shiftlefter.edn-lines/index).
+            {:ok (if (instance? clojure.lang.IObj data)
+                   (vary-meta data assoc ::lines (edn-lines/index content data))
+                   data)}))))
     (catch Exception e
       {:error {:type :intent/parse-failed
                :message (str "Failed to parse intent EDN: " (ex-message e))
@@ -403,7 +568,10 @@
                 ;; sl-ectw: the analyzed shape (validated upstream, so :ok).
                 (contains? element-def :shape)
                 (assoc :shape (:ok (shape/analyze-shape (name element-key)
-                                                        (:shape element-def)))))))
+                                                        (:shape element-def))))
+                ;; sl-37b2: the declared identity (validated upstream).
+                (identity/declared? element-def)
+                (assoc :identity (identity/declaration element-def)))))
      {}
      (:elements intent-data))))
 
@@ -415,6 +583,9 @@
   [intent-data]
   {:root (:root intent-data)
    :location (:location intent-data)
+   ;; sl-snuc: the landmark as a set of element keywords, or nil (address-only).
+   :landmark (let [l (:landmark intent-data)]
+               (cond (keyword? l) #{l} (set? l) l :else nil))
    :collections (or (:collections intent-data) {})
    :reusable (boolean (:reusable intent-data))
    :elements (set (map name (keys (:elements intent-data))))})
@@ -507,54 +678,74 @@
 ;; -----------------------------------------------------------------------------
 ;; Instance-boundary precompute (§8.1 nearest-enclosing-instance, sl-h7h)
 ;;
-;; For each region K, the :web boundary set is the CSS union of its declared
-;; collections' effective instance selectors (each collection's :selector else
-;; its component's :root — the §7.5 fallback). The resolver passes this union to
-;; `query-all-pruned` so a match inside a nested instance is excluded. Computed
-;; once at load; a :web boundary selector that is not CSS-expressible (e.g.
-;; XPath — `closest()` can't use it) is a loud load error (acceptance #4).
-;; Web-only for 0.5; mobile (XPath ancestor axes) defers.
+;; For each region K, the :web boundary set is the vector of its declared
+;; collections' effective instance selectors, resolved (each collection's
+;; :selector else its component's :root — the §7.5 fallback). The resolver
+;; passes this set to `query-all-pruned`, whose one fused script finds the
+;; boundary ELEMENTS inside the scope and prunes any candidate whose parent
+;; walk to the scope passes one (browser.prune). Computed once at load. Any
+;; CSS kind or XPath is admitted (sl-8c3l — the old CSS-only rule was an
+;; artifact of `closest()`); a locator of any other kind is a loud load error.
+;; Web-only for 0.5; mobile defers.
 ;; -----------------------------------------------------------------------------
 
-(defn- effective-web-boundary-css
-  "The :web boundary CSS for one collection: its `:selector` :web binding else
-   the referenced component's concrete `:root` :web binding. Returns
-   `{:ok css-or-nil}` (nil = no :web instance selector, contributes nothing) or
-   `{:errors [...]}` when a present :web selector is not CSS-expressible."
+(defn- boundary-kind-ok?
+  "A boundary locator the fused pruning script can take: CSS-expressible
+   (:css :id :tag :class :name :testid) or :xpath. Anything else is a loud load
+   error below (Tower pin 2, sl-8c3l) — never a silently skipped boundary."
+  [locator]
+  (or (and (map? locator) (contains? locator :xpath))
+      (boolean (:ok (locators/locator->css locator)))))
+
+(defn- effective-web-boundary
+  "The :web boundary locator for one collection: its `:selector` :web binding
+   else the referenced component's concrete `:root` :web binding, RESOLVED
+   (`locators/resolve-locator` → `{:q …}`). Returns `{:ok resolved-or-nil}`
+   (nil = no :web instance selector, contributes nothing) or `{:errors [...]}`
+   when the locator is malformed or of a kind pruning cannot take. Any CSS kind
+   or XPath is fine (sl-8c3l): the boundary is a set of elements, not a
+   selector for `closest()`."
   [regions parent-name coll-key coll-def]
   (let [selector  (get-in coll-def [:selector :web])
         comp-root (get-in regions [(:intent coll-def) :root])
         root-web  (when (concrete-root? comp-root) (:web comp-root))
         locator   (or selector root-web)]
-    (if (nil? locator)
-      {:ok nil}
-      (let [r (locators/locator->css locator)]
-        (if (:ok r)
-          {:ok (:ok r)}
-          {:errors [{:type :intent/boundary-not-css
-                     :message (str parent-name "." (name coll-key)
-                                   " is an instance boundary whose :web selector "
-                                   "is not expressible as CSS (required for "
-                                   "nearest-enclosing-instance pruning): "
-                                   (pr-str locator))
-                     :intent parent-name :collection coll-key
-                     :component (:intent coll-def)}]})))))
+    (cond
+      (nil? locator) {:ok nil}
+
+      (not (boundary-kind-ok? locator))
+      {:errors [{:type :intent/boundary-locator-unsupported
+                 :message (str parent-name "." (name coll-key)
+                               " is an instance boundary whose :web selector is "
+                               "neither CSS-expressible nor XPath — pruning cannot "
+                               "take it: " (pr-str locator))
+                 :intent parent-name :collection coll-key
+                 :component (:intent coll-def)}]}
+
+      :else
+      (let [resolved (locators/resolve-locator locator)]
+        (if-let [errs (locators/errors resolved)]
+          {:errors (mapv #(assoc % :intent parent-name :collection coll-key
+                                 :component (:intent coll-def))
+                         errs)}
+          {:ok resolved})))))
 
 (defn- region-web-boundary
-  "The :web boundary union for parent K. Returns `{:ok css-string}` (the
-   comma-joined union, possibly \"\") or `{:errors [...]}`."
+  "The :web boundary SET for parent K: the vector of resolved locators, one
+   per declared collection that has a :web instance selector (declaration
+   order), possibly []. Returns `{:ok [...]}` or `{:errors [...]}`."
   [regions parent-name region]
   (let [results (map (fn [[coll-key coll-def]]
-                       (effective-web-boundary-css regions parent-name coll-key coll-def))
+                       (effective-web-boundary regions parent-name coll-key coll-def))
                      (:collections region))
         errors  (mapcat :errors results)]
     (if (seq errors)
       {:errors (vec errors)}
-      {:ok (str/join ", " (keep :ok results))})))
+      {:ok (vec (keep :ok results))})))
 
 (defn- compute-boundaries
-  "Build `{intent-name {:web css-union}}` for every region, validating :web
-   boundary selectors as CSS. Returns `{:ok boundaries}` or `{:errors [...]}`."
+  "Build `{intent-name {:web [resolved-locator …]}}` for every region. Returns
+   `{:ok boundaries}` or `{:errors [...]}`."
   [regions]
   (reduce (fn [acc [parent-name region]]
             (let [r (region-web-boundary regions parent-name region)]
@@ -563,6 +754,50 @@
                 (assoc-in acc [:ok parent-name :web] (:ok r)))))
           {:ok {} :errors []}
           regions))
+
+(defn- element-kind-errors
+  "Element bindings the pruned query cannot take (sl-nldc, Warden 0.5.8):
+   in an intent whose :web boundary set is non-empty (it declares
+   collections), every element resolves through the pruning script, which
+   takes CSS kinds and :xpath only — a bare string or keyword binding
+   passed load and then failed at the step, naming no ref, intent or file.
+   Same rule as a boundary (`boundary-kind-ok?`); a load error with the
+   element's def-site. Intents without collections resolve natively and
+   take any kind the adapter does."
+  [lookup boundaries def-sites]
+  (vec
+   (for [[[intent-name element] {:keys [bindings]}] (sort-by key lookup)
+         :let [loc (:web bindings)
+               pruned? (seq (get-in boundaries [intent-name :web]))
+               ;; sl-9y56 (c): every intent's :web binding is a locator the
+               ;; browser path can resolve — `{:csss …}` loaded, passed the
+               ;; dry run and failed at the step with an untyped message
+               ;; naming no reference. Intents that own collections keep
+               ;; the stricter pruning-script rule.
+               native-errors (when (and (some? loc) (not pruned?)
+                                        ;; an empty map is a :shape-only element
+                                        (not (and (map? loc) (empty? loc))))
+                               (locators/errors (locators/resolve-locator loc)))]
+         :when (or (and pruned? (some? loc) (not (boundary-kind-ok? loc)))
+                   (seq native-errors))
+         :let [site (get def-sites intent-name)
+               line (or (get-in site [:elements element])
+                        (get-in site [:elements (keyword (name element))])
+                        (get-in site [:elements (name element)]))]]
+     (cond-> (if pruned?
+               {:type :intent/element-locator-unsupported
+                :message (str intent-name "." (name element) "'s :web binding " (pr-str loc)
+                              " is neither CSS-expressible nor XPath, and " intent-name
+                              " declares collections, so its elements are resolved by the"
+                              " pruning script, which takes only those kinds")
+                :intent intent-name :element element :binding loc}
+               {:type :intent/element-locator-invalid
+                :message (str intent-name "." (name element) "'s :web binding " (pr-str loc)
+                              " is not a locator: " (:message (first native-errors))
+                              " — a locator is one of :css :xpath :id :tag :class :name :testid"
+                              " ({:css \"#login\"})")
+                :intent intent-name :element element :binding loc})
+       site (assoc :def-site (cond-> {:file (:file site)} line (assoc :line line)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Public API
@@ -614,11 +849,21 @@
             (let [anchor-errors (validate-fallbacks (:regions merged))]
               (if (seq anchor-errors)
                 {:errors anchor-errors}
-                ;; …then precompute :web instance boundaries (§8.1), which also
-                ;; surfaces non-CSS boundary selectors as a loud load error.
-                (let [boundaries (compute-boundaries (:regions merged))]
-                  (if (seq (:errors boundaries))
+                ;; …then precompute :web instance boundary sets (§8.1), which
+                ;; also surfaces a malformed or unsupported boundary locator as
+                ;; a loud load error.
+                (let [boundaries (compute-boundaries (:regions merged))
+                      kind-errors (when-not (seq (:errors boundaries))
+                                    (element-kind-errors (:ok merged) (:ok boundaries)
+                                                         (:def-sites merged)))]
+                  (cond
+                    (seq (:errors boundaries))
                     {:errors (:errors boundaries)}
+
+                    (seq kind-errors)
+                    {:errors kind-errors}
+
+                    :else
                     {:ok {:lookup (:ok merged)
                           :regions (:regions merged)
                           :boundaries (:ok boundaries)
@@ -703,6 +948,14 @@
              :intent intent-name
              :element element-name}}))
 
+(defn get-identity
+  "The declared `:role` / `:name` identity of `intent-name.element-name`
+   (sl-37b2): `{:role \"button\" :name \"Place order\"}` (either key may be
+   absent), or nil when the element declares none or is unknown. nil is
+   the undeclared path: no read, no diagnostic."
+  [intents intent-name element-name]
+  (:identity (get (:lookup intents) [intent-name element-name])))
+
 (defn get-region
   "Return the per-intent region entry (`{:root :location :collections :reusable
    :elements}`) for `intent-name`, or nil if unknown. The nesting schema the
@@ -723,6 +976,13 @@
   [intents intent-name]
   (get-in intents [:regions intent-name :location]))
 
+(defn get-landmark
+  "The declared :landmark of `intent-name` as a set of element keywords, or
+   nil when the region declares none (recognized by address alone) or is
+   unknown (sl-snuc, S11)."
+  [intents intent-name]
+  (get-in intents [:regions intent-name :landmark]))
+
 (defn get-collection
   "Return the :collections entry named `coll-name` (string) within `intent-name`,
    or nil if `intent-name` has no such collection. `coll-name` is looked up as a
@@ -730,17 +990,18 @@
   [intents intent-name coll-name]
   (get-in intents [:regions intent-name :collections (keyword coll-name)]))
 
-(defn get-boundary-css
-  "Return the precomputed instance-boundary CSS union for resolving WITHIN an
-   instance of `intent-name` at `interface` (§8.1, sl-h7h) — the CSS union of
-   the component's declared collections' effective instance selectors.
+(defn get-boundaries
+  "Return the precomputed instance-boundary SET for resolving WITHIN an
+   instance of `intent-name` at `interface` (§8.1, sl-h7h; set form sl-8c3l)
+   — the vector of resolved locators (`{:q …}`, any kind) of the component's
+   declared collections' effective instance selectors, in declaration order.
 
-   Returns \"\" when the component declares no collections, the interface has no
+   Returns [] when the component declares no collections, the interface has no
    boundaries (only :web is precomputed for 0.5), or the intent is unknown — in
-   every case the resolver does no pruning (`query-all-pruned` with a blank
-   boundary == `query-all`)."
+   every case the resolver does no pruning (`query-all-pruned` with empty
+   boundaries == `query-all`)."
   [intents intent-name interface]
-  (or (get-in intents [:boundaries intent-name interface]) ""))
+  (or (get-in intents [:boundaries intent-name interface]) []))
 
 (defn all-intents
   "Returns list of all loaded intent names."

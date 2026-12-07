@@ -13,6 +13,11 @@
                           ;; produced summaries (identical in every group
                           ;; summary of one invocation); absence only ever
                           ;; means an old record
+    :run/step-delay-ms 800 ;; the pause after each step (sl-pc58), present
+                          ;; only on a paced run (--step-delay or
+                          ;; [:runner :step-delay-ms]): step :duration-ms
+                          ;; leave it out; scenario :duration-ms, wall
+                          ;; clocks, hold it
     :run/exit-code 0|1|2|3|4
     :run/status :passed|:failed|:planning-failed|:crashed|:degraded
     :run/results-path \"results/<stamp>[/<group-slug>]\"
@@ -90,14 +95,43 @@
                         ;; the stepdef half only; SVO keys absent, never nil),
                         ;; none on macro wrappers or unbound steps;
                         ;; :step/macro only on wrappers/expanded steps.
+    :matrix {:status :planned|:ran|:skipped|:not-run|:aborted ...}
+                        ;; sl-lqhv/sl-beaw — THE RECORD of the derived-
+                        ;; denials matrix (topic `denials-record`: every
+                        ;; key and value). Present only when the project
+                        ;; has sl/expectations.edn: on a dry run (:planned)
+                        ;; and on the executed summary of the scope the
+                        ;; matrix ran in (the last setup group, or the one
+                        ;; classic suite). :run/exit-code FOLDS the
+                        ;; matrix's verdict in; the scenarios' own code is
+                        ;; :run/scenario-exit-code beside it.
+    :run/scenario-exit-code 0|1|4
+                        ;; sl-beaw: the scenarios' verdict alone, present
+                        ;; only when :matrix rides this summary with a
+                        ;; status of :ran or :aborted (the fold could
+                        ;; differ). [:matrix :result :exit-code] is the
+                        ;; matrix's; :run/exit-code the worst of the two.
+                        ;; :run/status gains no value.
     :planning {...}     ;; present when exit-code 2 (may carry :config-lints
-                        ;; and :glossary-lints)
+                        ;; and :glossary-lints). Its :errors entries are
+                        ;; {:type kw :message \"..\"} plus, when the error
+                        ;; was declared somewhere, :def-site {:file \"..\"}
+                        ;; or {:file \"..\" :line N} (sl-6ux1) — the same
+                        ;; site the console's (file:line) suffix prints.
     :failures [{...}]   ;; present when exit-code 1 or 4; entries may carry
                         ;; :attachments — the failing step's/scenario's own
                         ;; refs, inline for join-free triage — and
                         ;; :poll-counts {:attempts :answered :threw
                         ;; :observation-throws} when the failing step's
                         ;; oracle polled (sl-tcsq); absent otherwise
+    :stale-retries [{:scenario/name \"..\" :scenario/id #uuid \"..\"
+                     :step/id #uuid \"..\" :step/text \"..\"
+                     :refs [\"Feed.post[2]\"]}]
+                        ;; sl-g42r: every step, passed or failed, whose
+                        ;; action found a stale member, looked it up again
+                        ;; and acted once more (the second find is by
+                        ;; position). Absent when none. A failing step's
+                        ;; :failures entry carries the same as :stale-retry.
     :attachments [{:scenario/name \"..\" :scenario/id #uuid \"..\"
                    :attachments [ref ...]     ;; scenario-level claims
                    :steps [{:step/id #uuid \"..\" :step/text \"..\"
@@ -126,11 +160,13 @@
                                         ;; :message maps, e.g. :glossary/
                                         ;; override-flag-ignored), scrubbed.
                                         ;; Absent on clean runs.
+                  :identity-lints [...] ;; sl-37b2 — declared :role/:name vs the
+                                        ;; computed pair, one entry per ref/type/
+                                        ;; reason with :occurrences (warn-only)
                   :capture-lints [...]} ;; sl-3q9r — capture warns (stderr
                                         ;; suppressed under --edn; they ride
                                         ;; here instead, once per run): maps
                                         ;; of :type :capture/unknown-kind |
-                                        ;; :capture/invalid-policy-value |
                                         ;; :capture/no-results-dir |
                                         ;; :capture/adapter-unsupported
                                         ;; (sl-sehc — plan-time, per group:
@@ -192,7 +228,8 @@
    ;; Prints EDN map to stdout
    ```"
   (:require [shiftlefter.runner.reporter :as reporter]
-            [shiftlefter.runner.verdict :as verdict]))
+            [shiftlefter.runner.verdict :as verdict]
+            [shiftlefter.intent.identity :as identity]))
 
 ;; -----------------------------------------------------------------------------
 ;; Error Serialization
@@ -215,6 +252,15 @@
       ;; sl-io05: the scenario a runner crash escaped from — plain data
       ;; {:name :source-file :line}, present only on that crash shape.
       (:scenario error) (assoc :scenario (:scenario error))
+      ;; sl-vkrq: the crash's in-flight scenarios with their step, the
+      ;; never-started count, the cleanup outcomes and the stack — plain
+      ;; data built by the engine and the runner, present only on exit 3.
+      (:in-flight error) (assoc :in-flight (:in-flight error))
+      (:not-started error) (assoc :not-started (:not-started error))
+      (:cleanup error) (assoc :cleanup (:cleanup error))
+      ;; sl-gvuy: every later crash of the run.
+      (:also-crashed error) (assoc :also-crashed (:also-crashed error))
+      (:stack error) (assoc :stack (:stack error))
       (:data error) (assoc :data (:data error))
       (:value error) (assoc :value (:value error))
       ;; sl-kowi: the step/adapter error class, already EDN-native.
@@ -226,6 +272,18 @@
       (:tag-source error) (assoc :tag-source (:tag-source error))
       ;; File attribution for parse/step-load sub-errors (sl-0n6t).
       (:path error) (assoc :path (:path error))
+      ;; sl-6ux1: where a planning error was declared — `{:file "…"}` or
+      ;; `{:file "…" :line N}`, the same site the console prints as its
+      ;; `(file:line)` suffix (expectations.edn issues, the plan's own
+      ;; errors, config lints). A program reading the stream points at the
+      ;; line without parsing the message. Absent when the error has none.
+      (:def-site error) (assoc :def-site (:def-site error))
+      ;; The cause chain of a project-file load failure (setup.clj since
+      ;; sl-csqs, hooks.clj since sl-b6eb): plain data, outermost first,
+      ;; `[{:class :message (:source :line :column)} …]`. Without this line
+      ;; the vector never left the error map — only the `caused by:` lines
+      ;; folded into :message did.
+      (:causes error) (assoc :causes (:causes error))
       ;; Group attribution for setup :start failures (sl-1h03) — which
       ;; group's lifecycle failed, same additive lane as :path above.
       (:group error) (assoc :group (:group error))
@@ -335,7 +393,28 @@
       ;; last poll's digest too — same convention as attachments, the
       ;; duplication is deliberate). Absent when the step never polled.
       (:poll-counts step-result)
-      (assoc :poll-counts (:poll-counts step-result)))))
+      (assoc :poll-counts (:poll-counts step-result))
+      ;; Stale retry (sl-g42r): the failing step's own mark, beside :error.
+      (:stale-retry step-result)
+      (assoc :stale-retry (:stale-retry step-result)))))
+
+(defn- extract-stale-retries
+  "The run's stale-retry index (sl-g42r): one entry per step — PASSED or
+   failed — whose action found a stale member, looked it up again and acted
+   once more: `{:scenario/name :scenario/id :step/id :step/text :refs}`.
+   A passing step publishes nothing else on this stream, so this index is
+   where a consumer learns that a green step acted on a member it had to
+   find twice (the second find is by position)."
+  [scenarios]
+  (vec (for [scenario scenarios
+             :let [pickle (-> scenario :plan :plan/pickle)]
+             step-result (:steps scenario)
+             :when (seq (:stale-retry step-result))]
+         {:scenario/name (:pickle/name pickle)
+          :scenario/id (:pickle/id pickle)
+          :step/id (-> step-result :step :step/id)
+          :step/text (-> step-result :step :step/text)
+          :refs (vec (:stale-retry step-result))})))
 
 (defn- extract-scenario-error
   "Extract a scenario-level hook failure (sl-esq) — the scenario carries
@@ -576,6 +655,10 @@
                       :run/exit-code exit-code
                       :run/status (verdict/exit-code->status exit-code)}
                (:seed opts) (assoc :run/seed (:seed opts))
+               ;; sl-pc58: a paced run says so — its scenario durations are
+               ;; wall clocks that hold the pauses (step durations do not).
+               ;; Absent when unpaced, golden-safe.
+               (:step-delay-ms opts) (assoc :run/step-delay-ms (:step-delay-ms opts))
                ;; sl-7dq5 F11b: envelope → artifacts pointer. Absent when
                ;; the run created no results dir (dry-run, exit 2/3,
                ;; :defaults contexts) — absent-when-unknown, golden-safe.
@@ -594,7 +677,11 @@
       (0 1 4) (let [scenarios (:scenarios result)
                     step-count (reduce + (map #(count (:steps %)) scenarios))
                     exec-diagnostics (execution-diagnostics (:diagnostics opts))
-                    attachment-index (extract-attachments scenarios)]
+                    attachment-index (extract-attachments scenarios)
+                    ;; Identity lints (sl-37b2): one entry per ref/type/reason
+                    ;; across every step; absent when no declared resolution
+                    ;; left a finding (clean summaries stay byte-identical).
+                    identity-lints (identity/aggregate-findings (mapcat :steps scenarios))]
                 (cond-> (assoc base
                                :counts (assoc (:counts result)
                                               :scenarios (count scenarios)
@@ -618,16 +705,36 @@
                   (seq attachment-index)
                   (assoc :attachments attachment-index)
 
+                  ;; Stale-retry index (sl-g42r): absent unless an action
+                  ;; was retried on a stale member (golden-safe).
+                  (seq (extract-stale-retries scenarios))
+                  (assoc :stale-retries (extract-stale-retries scenarios))
+
                   ;; Include :diagnostics only if non-empty (no noise on clean runs)
                   exec-diagnostics
                   (assoc :diagnostics exec-diagnostics)
+
+                  ;; sl-37b2: warn-level truth from the run itself, beside the
+                  ;; planning-time lints — never the exit code.
+                  (seq identity-lints)
+                  (update :diagnostics #(assoc (or % {}) :identity-lints identity-lints))
 
                   ;; Observe-plane drop count for this run-scope (sl-d7ks):
                   ;; absent when zero (anomaly-marker convention — golden
                   ;; safety). Executed summaries only; exits 2/3 publish
                   ;; nothing / keep bus-close!'s warn.
                   (:dropped-events opts)
-                  (assoc :dropped-events (:dropped-events opts))))
+                  (assoc :dropped-events (:dropped-events opts))
+
+                  ;; sl-beaw (S23): the derived-denials record, absent
+                  ;; without an expectations file (golden-safe); beside it,
+                  ;; when the matrix ran or aborted, the scenarios' own
+                  ;; exit code so a reader tells the halves apart (pin P3).
+                  (:matrix opts)
+                  (assoc :matrix (:matrix opts))
+
+                  (and (:matrix opts) (contains? #{:ran :aborted} (:status (:matrix opts))))
+                  (assoc :run/scenario-exit-code (:scenario-exit-code opts))))
 
       ;; Planning failure - include diagnostics. Counts ride EVERY summary
       ;; (sl-7c7i AC): nothing executed, so all zeros — a consumer can read
@@ -641,7 +748,15 @@
           ;; :planning (the :halted precedent for machine-decided facts).
           ;; Additive-when-triggered: absent on every other exit 2.
           (:unshifted-suite (:diagnostics opts))
-          (assoc :unshifted-suite (:unshifted-suite (:diagnostics opts))))
+          (assoc :unshifted-suite (:unshifted-suite (:diagnostics opts)))
+          ;; sl-gsua (Warden D3): the scenarios held at planning (@wip/@skip
+          ;; tags, --hold-unplannable) ride the exit-2 summary the way they
+          ;; ride the dry-run one — top-level :held plus :counts :held — so
+          ;; the census names where every selected scenario went. Absent
+          ;; when nothing was held: every other exit 2 is byte-identical.
+          (seq (:held (:diagnostics opts)))
+          (-> (assoc :held (vec (:held (:diagnostics opts))))
+              (assoc-in [:counts :held] (count (:held (:diagnostics opts))))))
 
       ;; Crash - include error. Zero counts (sl-7c7i): no completed verdict
       ;; exists; per-scenario truth for a mid-run crash is unknowable here.
@@ -685,7 +800,7 @@
    The 4-arity is the plain live-run form."
   ([run-id seed exit-code group-results]
    (invocation-summary run-id seed exit-code group-results {}))
-  ([run-id seed exit-code group-results {:keys [dry-run? halted results-path]}]
+  ([run-id seed exit-code group-results {:keys [dry-run? halted results-path matrix step-delay-ms]}]
    (let [status (if (and dry-run? (zero? exit-code))
                   :dry-run
                   (verdict/exit-code->status exit-code))
@@ -709,8 +824,14 @@
        ;; seed; the guard only spares direct callers (build-summary's
        ;; discipline).
        seed (assoc :run/seed seed)
+       ;; sl-pc58: absent unpaced, golden-safe.
+       step-delay-ms (assoc :run/step-delay-ms step-delay-ms)
        halted (assoc :halted halted)
-       results-path (assoc :invocation/results-path results-path)))))
+       results-path (assoc :invocation/results-path results-path)
+       ;; sl-lqhv: the derived-denials plan of a dry run, invocation-wide
+       ;; (derived from the whole declared plan) — additive, absent without
+       ;; sl/expectations.edn.
+       matrix (assoc :matrix matrix)))))
 
 ;; -----------------------------------------------------------------------------
 ;; Output
@@ -763,6 +884,8 @@
                      ;; sl-08f7: the invocation seed rides the :run-end
                      ;; payload — core-record family, always present.
                      :seed (:seed run-summary)
+                     ;; sl-pc58: nil unpaced — skipped by the cond->.
+                     :step-delay-ms (:step-delay-ms run-summary)
                      ;; nil when absent — build-summary's cond-> skips it,
                      ;; so absent-when-zero survives the threading (sl-d7ks).
                      :dropped-events (:dropped-events run-summary)
@@ -776,7 +899,11 @@
                      ;; only in multi-group invocations — nil threads as
                      ;; absent, same discipline.
                      :group-label (:group-label run-summary)
-                     :group-index (:group-index run-summary)}))
+                     :group-index (:group-index run-summary)
+                     ;; sl-beaw: the derived-denials record and the
+                     ;; scenarios' own code, same discipline.
+                     :matrix (:matrix run-summary)
+                     :scenario-exit-code (:scenario-exit-code run-summary)}))
     nil))
 
 (defn make-reporter

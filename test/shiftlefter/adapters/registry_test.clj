@@ -141,9 +141,9 @@
   "The exact user-facing remedy text, byte-pinned (Tower condition on
    sl-gcdu) so message-template refactors can't drift the two remedies or
    the sizing clause."
-  (str "Playwright is supported but not bundled (the driver bundle alone is ~200MB)"
+  (str "Playwright is supported but not bundled (the driver bundle alone is ~230MB)"
        " — use :etaoin (bundled), or add com.microsoft.playwright/playwright"
-       " {:mvn/version \"1.50.0\"} to your deps.edn, or drop the resolved jars"
+       " {:mvn/version \"1.65.0\"} to your deps.edn, or drop the resolved jars"
        " in sl/lib/ (docs/INSTALL-TIERS.md)"))
 
 (deftest test-playwright-declares-not-bundled-data
@@ -275,13 +275,15 @@
     (is (every? #(fn? (:fn %)) (vals (registry/capture-kinds :etaoin))))))
 
 (deftest test-playwright-capture-contract
-  (testing "playwright contributes exactly the two pull-at-capture kinds (sl-sehc)
-            — no :console: impossible in the drain shape (no browser-side
-            buffer; Playwright console is listener events; design is sl-lam0)"
-    (is (= #{:screenshot :page-source}
+  (testing "playwright contributes the same three kinds as etaoin: the two
+            pull-at-capture kinds (sl-sehc) and :console, the subscription
+            shape — a listener's buffer drained at capture (sl-lam0)"
+    (is (= #{:screenshot :console :page-source}
            (set (keys (registry/capture-kinds :playwright))))))
-  (testing "neither kind is a drain — no scenario-scoped flags"
-    (is (not-any? :scenario-scoped? (vals (registry/capture-kinds :playwright)))))
+  (testing ":console is the drain — scenario-scoped, as on etaoin; the others are not"
+    (is (:scenario-scoped? (registry/capture-spec :playwright :console)))
+    (is (not (:scenario-scoped? (registry/capture-spec :playwright :screenshot))))
+    (is (not (:scenario-scoped? (registry/capture-spec :playwright :page-source)))))
   (testing "every kind's :fn is callable"
     (is (every? #(fn? (:fn %)) (vals (registry/capture-kinds :playwright))))))
 

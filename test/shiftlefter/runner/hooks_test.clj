@@ -184,7 +184,25 @@
       (fn [dir]
         (let [path (spit-file dir "hooks.clj" "(ns hooks)\n(def hooks [{:name")
               {:keys [error]} (hooks/load-hooks path {})]
-          (is (= :hooks/load-failed (:type error))))))))
+          (is (= :hooks/load-failed (:type error)))
+          (testing "sl-b6eb: the reader's own complaint rides the message, one `caused by:` line per cause (setup.clj's shape)"
+            (is (str/includes? (:message error) "Failed to load hooks.clj: Syntax error reading source at"))
+            (is (str/includes? (:message error) "\n  caused by: java.lang.RuntimeException: EOF while reading"))
+            (is (= 2 (count (:causes error))) "compiler wrapper + the reader error")
+            (is (= "clojure.lang.Compiler$CompilerException" (:class (first (:causes error)))))
+            (is (pos-int? (:line (first (:causes error)))) "the compiler's own location keys are carried")))))))
+
+(deftest load-hooks-unresolved-symbol-names-the-symbol
+  (testing "sl-b6eb: an eval error (unresolved symbol) in hooks.clj names the symbol in the cause chain"
+    (with-temp-dir
+      (fn [dir]
+        (let [path (spit-file dir "hooks.clj" "(ns hooks)\n(def hooks (no-such-fn 1))")
+              {:keys [error]} (hooks/load-hooks path {})]
+          (is (= :hooks/load-failed (:type error)))
+          (is (str/includes? (:message error) "caused by:"))
+          (is (str/includes? (:message error) "Unable to resolve symbol: no-such-fn"))
+          (is (= "clojure.lang.Compiler$CompilerException" (:class (first (:causes error)))))
+          (is (some #(str/includes? (str (:message %)) "no-such-fn") (:causes error))))))))
 
 ;; -----------------------------------------------------------------------------
 ;; attach-hooks — resolution, ordering, dedupe, planning errors

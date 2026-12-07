@@ -1,0 +1,5 @@
+;; The access error shown IN PLACE. A region with a landmark and no address:
+;; recognized by its landmark alone, on whatever page shows it.
+{:intent "AccessError"
+ :landmark :message
+ :elements {:message {:bindings {:web {:css "#access-error"}}}}}

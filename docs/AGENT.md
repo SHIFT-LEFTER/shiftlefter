@@ -105,12 +105,13 @@ sl run sl/features/ --hold-unplannable
 ```
 
 `--hold-unplannable` deselects, at planning, every scenario that an undefined
-step, an ambiguous step or a binding error would fail; runs the rest with its
+step, an ambiguous step, a vocabulary error (an unknown subject, verb or
+object — the typo) or a binding error would fail; runs the rest with its
 ordinary verdict; and counts the held ones on every surface (`N held` on the
 console verdict line, `:held` records under `--edn`, `<skipped message="held:
-…">` in JUnit), each held entry naming what held it. It is a per-run CLI flag,
-never a config key — a suite cannot quietly configure its way out of being
-finished.
+…">` in JUnit), each held entry naming what held it — the typo is listed with
+its def-site, never silenced. It is a per-run CLI flag, never a config key — a
+suite cannot quietly configure its way out of being finished.
 
 Lifecycle lands the same way: global Befores, screenshot capture, and
 per-scenario seeding each have a home in hooks (`sl agent-doc hooks`, its
@@ -118,7 +119,7 @@ porting note), one slice at a time.
 
 ### Where this stands
 
-The table stakes a commercial suite leans on are in place — JUnit XML and HTML
+The table stakes a commercial suite leans on are in place — HTML and JUnit XML
 reporting, tag filtering, scenario Before/After hooks. First-class declarative
 test fixtures are not (see `docs/README.md` § What 0.5 is (and isn't)).
 If you are weighing a production migration, `docs/FIT.md` is the honest read
@@ -148,7 +149,8 @@ Core commands:
 - `sl doctor` probes the MACHINE (orient's machine-side counterpart):
   chromedriver↔Chrome version lockstep, `~/.shiftlefter/config.edn` validity,
   extra-dependency adapters present when configured, daemon health, orphaned
-  chromedriver processes, `sl/lib` jar sanity. `sl doctor --list` prints
+  chromedriver processes, `sl/lib` jar sanity, `lsof` when a costume is
+  declared (costume custody's owner check needs it). `sl doctor --list` prints
   exactly what is and isn't checked; `--edn` is machine-readable. Exit 0 =
   healthy, 1 = issues found. When runs fail for machine-shaped reasons
   (browser won't start, versions drifted), run doctor before debugging.
@@ -181,6 +183,13 @@ Core commands:
   file covers only the groups that ran and can be all green beside exit 2 —
   so gate CI on the process exit code, not the report's presence or
   greenness (see ERRATA E009).
+- A project with `sl/expectations.edn` runs its derived-denials matrix after
+  the scenarios, and the result is in every report: `--edn` carries the
+  record as `:matrix` on the summary form (the `denials-record` topic is its
+  reference; `:run/exit-code` folds the matrix in, `:run/scenario-exit-code`
+  is the scenarios' alone), the JUnit file gains a `derived denials` suite,
+  the HTML report a section. `sl run --skip-denials` runs the scenarios
+  alone and every surface says the matrix was skipped by the filter.
 - `sl run <path> --html PATH` also writes a self-contained HTML run report
   (config mirror `[:runner :report :html]`; the flag wins). One file, no
   external requests — open it via double-click/`file://`, attach it to CI
@@ -191,11 +200,13 @@ Core commands:
   (thousands of scenarios) build a big DOM and will scroll sluggishly.
 - `sl run <path> --capture kind=policy,…` captures artifacts into the run's
   results directory (config mirror `[:runner :capture]`; the flag wins as a
-  whole value). Kinds are adapter-contributed — the WebDriver backend
-  (`:etaoin`, the default) provides `screenshot`, `console`, `page-source`;
-  the Playwright backend provides `screenshot` and `page-source` but not
-  `console` (no browser-side buffer to drain there — Playwright console is
-  listener events; the subscription-shape design is sl-lam0). A configured
+  whole value; a policy other than `never`, `on-failure` or `every-step`,
+  in the flag or the config, is a planning error). Kinds are adapter-contributed — both browser backends
+  (`:etaoin`, the default, and `:playwright`) provide `screenshot`,
+  `console`, `page-source`. `console` reads the browser's own log under
+  WebDriver and a ShiftLefter-kept buffer under Playwright (the newest 1000
+  messages per browser; drops are the file's first line) — docs/hooks.md
+  has the differences. A configured
   kind supported by none of a group's adapters gets a per-group plan-time
   warning (`:capture/adapter-unsupported`, visible in dry-run previews);
   policies are `never` (default),
@@ -218,8 +229,18 @@ Core commands:
   wall-clock changes. Scenarios tagged `@serial` are exclusive: they run one
   at a time after the parallel batch (a feature-level `@serial` marks each
   scenario individually, NOT the feature as an atomic block). Scenarios that
-  wear costumes or touch a shared-impl interface are auto-serialized the same
-  way (a notice line says so).
+  wear costumes, use an interface attached through `:cdp-endpoint`, or touch
+  a shared-impl interface are auto-serialized the same way (a notice line
+  says so).
+- `sl run <path> --step-delay 800ms` paces a run for a person watching: every
+  step that ran (passed, failed or pending; each step of a macro) ends with
+  the pause (config mirror `[:runner :step-delay-ms 800]`, an integer in ms;
+  the flag needs its unit, `ms` or `s`, and wins; `0ms` turns a configured
+  pace off). Step `:duration-ms` leave the pause out; scenario durations are
+  wall clocks and hold it, so a paced record carries `:run/step-delay-ms`
+  (also the HTML header, a console line, a JUnit property). Not paced: the
+  derived-denials matrix, hooks, a dry run. Headless runs pause too. Never
+  pace a run whose timings you will compare against an unpaced one.
 - `sl fmt --check <path>` checks that features parse and match canonical formatting.
 - `sl verify` is a framework-development tool: in a consumer project it prints a
   notice to stderr and exits 2 (the un-runnable-invocation code — never a silent
@@ -229,6 +250,18 @@ Core commands:
 `sl orient --edn` dumps the entire project projection as one EDN value — the
 machine-readable feed for a planning or disposable sub-agent reasoning over the
 project's whole shape (coverage, negative space) rather than editing it.
+The value's `:not-checked` key says what orient did not look at:
+`[{:what :features :gate "sl run --dry-run"}]`. `:status :ok` is a verdict on
+the project's config, glossaries, step definitions, macros, setup
+declarations, `hooks.clj` and `expectations.edn`, never on the features; the
+dry run is the gate for those. A fact that needs no feature (a config error,
+an adapter whose dependency is not on the classpath, a `hooks.clj` that does
+not compile, an invalid `expectations.edn`) is reported the same by `sl
+orient` and by the run: both call the same project check.
+`sl orient` exits 0 when the project checks are clean, 1 when the
+projection's `:status` is `:error`, and 2 when it cannot tell which project
+it is in. The exit code is the same with and without `--edn`; `--edn` prints
+the whole value either way.
 
 Costume custody (projects using `:wears`): the wardrobe
 (`.shiftlefter/wardrobe/`) holds live credentials — a costume is as sensitive
@@ -301,7 +334,9 @@ and binds honestly: a group declares its custom adapters as pure data
 (`:adapters [{:name .. :provides [..]}]`, the delta vs the default registry);
 the preview binds against the declarations and the registry `:start` returns
 is verified to match them (mismatch = planning error
-`:setup/registry-mismatch`). An undeclared `:start`-returned registry still
+`:setup/registry-mismatch`). The returned registry is laid over the built-in
+adapters by name, a whole entry at a time: a built-in it names is replaced,
+one it leaves out is still there, so no group can remove a built-in. An undeclared `:start`-returned registry still
 works this release with a preview-blind warning (deprecated shape). The warm
 daemon re-load-files `setup.clj`
 per dispatch — the framework re-derives everything and sees your file fresh;
@@ -346,11 +381,33 @@ protective wardrobe line to `.gitignore`.
 
 ### Environment variables
 
-`SL_NO_DAEMON=1` runs cold for the shell session; **any** `SHIFTLEFTER_*`
-variable also forces the cold path (daemon env is frozen at spawn);
-`NO_COLOR` disables ANSI; `TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN` are the
-Twilio adapter's credential fallback. `SL_USER_CWD` is internal — don't set
-it.
+`SL_NO_DAEMON=1` runs cold for the shell session; `NO_COLOR` disables ANSI;
+`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN` are the Twilio adapter's credential
+fallback. `SL_USER_CWD` is internal — don't set it.
+
+**Your environment reaches warm runs by respawn.** The warm daemon is a JVM,
+and a JVM's environment is frozen at start, so `System/getenv` in `setup.clj`
+or a step sees the environment the daemon spawned with. The wrapper hashes your
+environment at spawn and compares on every call: when it differs and the daemon
+is idle, the next call respawns it, so `MY_VAR=x sl run` sees `MY_VAR` from the
+next call onward (an exported variable persists, so that is one respawn per
+change, not per call). Per-terminal and per-pane noise is excluded from the
+hash — `PWD`, `OLDPWD`, `SHLVL`, `_`, `COLUMNS`, `LINES`, `WINDOWID`, `STY`,
+and by pattern every `*_SESSION_ID` (`CLAUDE_CODE_SESSION_ID` among them),
+`TERM_SESSION*`, `*_WINDOW_ID`, `*_PANE*`, `*_SURFACE_ID` and VS Code's
+`VSCODE_*IPC*` sockets, so two agents in two panes do not respawn each other's
+daemon — and every other variable counts, `SHIFTLEFTER_*` included. When the daemon is busy, a call with a
+changed environment gets the busy rejection (exit 2), never a cold run beside
+the warm one; no staleness check ever aborts a run. `sl daemon status` says
+whether your shell matches the daemon.
+
+**`localhost` is one address.** The JVM resolves `localhost` to `127.0.0.1`
+first and connects to the first address only, while dev servers often bind
+`[::1]` alone (or the reverse); a readiness check in `setup.clj` that dials
+`localhost` can then report a server down that a browser reaches fine. Probe
+both families, or dial a literal address (`127.0.0.1`, `[::1]`) and give the
+browser the same one. A framework readiness helper that dials every address of
+a hostname is sl-xiur.
 
 ---
 
@@ -454,6 +511,26 @@ Never wrap a mutation in it; never poll a bare negation (waiting-for-gone =
 poll a negated predicate, explicitly). `(step/timing ctx)` reads the budget
 without polling.
 
+**Negative checks never wait — assert a settled marker first.** `should not
+see X` answers at once: present → fail, absent → pass, whether X is a plain
+element or a scoped one (inside a collection instance, under an intent
+`:root`, in an intent that owns a collection). There is no "wait until X is
+gone" frame. So an absence asserted right after an action can pass against
+the page that has not re-rendered yet. Assert a POSITIVE marker of the
+settled state first — it polls — then the absence:
+
+```gherkin
+When :visitor clicks Feed.previews[3].readMore
+And :visitor waits for Article.title             # the settled marker — polls
+Then :visitor should not see Article.commentBody  # the absence — answers at once
+```
+
+Every positive frame polls on absence of any kind until the step deadline — a
+plain element the driver cannot find, a scoped element whose container is not
+rendered yet — and a deadline that passes with the element still absent is a
+FAILED verdict on both backends. On Playwright the driver's own auto-wait is
+bound to the same deadline, never its 30 s default.
+
 Footnote — the nil-to-continue form (`(step/poll-until ctx #(when done? …))`,
 no `:until`) still works, since the default test is truthiness, but it
 **leaves `:last-value` empty on timeout**: a predicate that returns nil to
@@ -502,14 +579,20 @@ alone.
 (config, features, glossaries, steps) lives in the project's `sl/` directory,
 and config-declared paths resolve from it (so `"steps/"` means `sl/steps/`).
 Note `:step-paths` lives **under `:runner`** — a top-level `:step-paths` is
-ignored. This is one instance of a general lint: any plausible key placed at
-the top level (`:step-paths`, `:junit-xml`, `:dialect`, `:unknown-subject`,
-…) is ignored by every reader, and the runner warns with the correct nested
-path (`did you mean [:runner :step-paths]?`); a key it cannot place gets a
-plain unknown-key warning. Warnings, never errors — a newer config must
-still run on an older version. Under `--edn` the same lints ride the record
-as `:config-lints`, and `sl orient` reports them too. (Warned since 0.5.2;
-older versions ignore silently.)
+refused. Every config key is checked, at every level: a key its block does
+not read is a planning error (exit 2) naming where it sits, what that block
+takes, and the likeliest key you meant. A known nested key placed at the top
+level gets the path it belongs at (`did you mean [:runner :step-paths]?`); a
+misspelled one inside a block gets the near spelling (`[:runner] has unknown
+key :max-paralel — … did you mean :max-parallel?`). Values are checked
+against their spec too (`[:runner :halt-on-observation-failure] must be
+false or true or one of :group :run, got: :runn`). Two warnings remain
+warnings: `:default` written as a key inside a full interface map, and a
+costume declared on an adapter that cannot wear one. Under `--edn` those
+ride the record as `:config-lints`, `sl orient` reports them too, and the
+HTML report lists them under "Warnings"; the JUnit file carries the same
+lines as `<system-err>` on each feature suite. (Top-level keys warned from
+0.5.2 to 0.5.7; refused since 0.5.8.)
 
 ```clojure
 {:runner {:step-paths ["steps/"]}
@@ -577,12 +660,45 @@ the message — because exit 0 is existential.
 |-------|-----|
 | `(defstep #"..." [n] ...)` | `(defstep #"..." [ctx n] ...)` — `ctx` is always first |
 | Forget to return `ctx` | Return `ctx` or `(assoc ctx ...)` from every step |
-| `:step-paths` at config top level (warned since 0.5.2, ignored either way) | Nest it under `:runner` |
+| `:step-paths` at config top level (a planning error since 0.5.8) | Nest it under `:runner` |
 | `When :login-form submits` | Subjects are actors: `When :user/alice clicks Login.submit` |
 | Compare a capture as a number | `(parse-long n)` first — captures are strings |
 | Hand-roll `Thread/sleep` or a polling loop in a step | `(step/poll-until ctx observe {:until done?})` — rides the `:timing` ladder, fails legibly with the last observation aboard |
 | Poll with a predicate that returns nil to keep going | Return what you observed and pass `:until` — a nil-idiom timeout carries no `:last-value` (the record's `:hint` says so) |
 | Retry a click/type/send that "flakes" | Mutations never retry — fix the oracle before it, or the app |
+| `clears X` then `fills X with '…'` to set a field | `fills` already replaces (both backends); reach for `types '…' into X` only when the page reacts per keystroke (typeahead, masked inputs) — it appends with real key events |
+| Empty a field and save it | `clears X`, then the save. On both backends the page hears an `input` event, so a form that keeps its own model (Angular, React, Vue) saves the empty value. A read-only or disabled field is refused, not skipped |
+
+### Handing a page from one actor to another
+
+When one actor makes or reaches a thing and another must open the same
+thing (Alice publishes an article, Bob visits it), the page ADDRESS is the
+handle. Capture it from the first actor's browser and hand the binding to
+the second:
+
+```gherkin
+When :member/alice clicks Editor.publish
+And  :member/alice captures the page address path matching /(?<articleAddress>\/article\/.+)/
+And  :member/bob   opens the browser to {articleAddress}
+Then :member/bob   should be on {articleAddress}
+```
+
+- A `(?<name>...)` group in the pattern becomes the `{name}` binding. The
+  dry run checks every `{name}` has a producer before anything runs.
+- The capture polls, so a single-page app that moves the address after the
+  click returns is waited for (the verification budget, 3 s by default).
+- A captured path or whole address goes straight into `opens the browser
+  to {name}` and `should be on {name}`.
+- Write a pattern only the DESTINATION matches. The step reads the address
+  the browser has now, and a pattern that also fits the address being left
+  binds the old value at once.
+- Each actor has its own browser session; nothing else is shared, so the
+  binding is the only thing that crosses.
+
+The frames (whole address, path, a query parameter raw or decoded,
+fragment) are in `sl agent-doc builtins` under "captures the page
+address"; the long form for a person is `docs/multiple-actors.md`,
+"Handing a page from one member to another".
 
 ### URL assertions beyond the built-in frames
 
@@ -590,13 +706,22 @@ the message — because exit 0 is existential.
 string ignored (query is state, not region), host ignored, trailing slash
 normalized. **Quoted = literal, always; bare = ref**: a bare intent name
 (`should be on Feed`) resolves via the intent's `:location`; a quoted value
-(`should be on '/feed'`) is a literal. `should be on exactly '<url>'` asserts the exact resource + state
+(`should be on '/feed'`) is a literal. A path pattern (`/article/:slug`,
+`/docs/*`) is declared on an intent's `:location :path` and reached by the
+bare name; in a quoted value or a captured `{binding}`, `*` and `:slug` are
+just characters (`should be on '/files/*'` is on the region only at
+`/files/*`). `should be on exactly '<url>'` asserts the exact resource + state
 structurally: full URL required, path and fragment exact, query compared as a
 multimap — cross-key order insignificant, duplicate-key value order
 significant. It takes a quoted literal or a captured `{binding}` token
 (`should be on exactly {resetLink}`); bare intent names stay region-only.
 
-Anything more exotic — percent-encoding normalization, host-case rules,
+Both frames read the address the browser reports, which is already in the
+form the URL standard gives it. A few characters it leaves raw, such as
+`|`, `{`, `}` and `^` in a query, or a `%` that starts no escape, are
+percent-encoded for the comparison only, on both sides. So `/a|b` and
+`/a%7Cb` compare equal; nothing else is normalized and nothing is
+decoded. Anything more exotic — percent-encoding normalization, host-case rules,
 byte-exact string comparison — is deliberately not built in. Write a custom
 step assertion (`defstep` + the browser's current URL) for the case at hand,
 or petition for a third frame if the need is general.
@@ -759,7 +884,31 @@ validation warns with "Did you mean Login (unquoted)?" (under the same
 lives at `/login`, you're naming *every URL that counts as being there* — with
 tracking parameters, with a `?next=` redirect target, with a session token in
 the query string. `should be on Login` asks one question: is the browser
-somewhere in that region? That's almost always what a scenario means.
+somewhere in that region? That's almost always what a scenario means. A
+declared path may be a pattern: `/article/:slug` names a region whose second
+segment is any one non-empty value, and a trailing `*` (`/docs/*`) takes
+whatever follows, zero or more segments, so `/docs` itself is on-region —
+nothing else is admitted (no regex, optional segments or query routing; a
+bad spelling is a load error naming the file, and another router's
+parameter spelling — `/article/<slug>`, `/a/[id]`, `/a/$id` — or a raw space
+is refused with how to write it: a parameter is a whole `:name` segment, a
+space is percent-encoded). `should be on Article` then
+matches any slug, while `opens the browser to Article` is a planning error
+naming the intent's def-site, because nothing fills the parameter — reach such
+a region by affordance (click the link that leads there), or let a fixture
+assemble the URL programmatically through `resolve-location-with-params`,
+which inserts values verbatim, with no percent-encoding. An intent may also
+name its LANDMARK — `:landmark :publish`, one of its own elements or a set
+of them — the thing that, seen, means the browser is really there; the
+derived-denials matrix recognizes a page by address AND landmark and grades
+a page without one as address-only. The landmark is looked for, so it must
+be an element with a locator (a `:shape`-only element is refused). Scenario
+steps do not consult it: `should be on Login` is the address test,
+unchanged. An intent file is one map, and every key in it is one the loader
+reads: a second form, or a key such as `:rol`, `:landmarks` or `:locaton`, is
+a load error naming the file and the likeliest key you meant; every
+element's `:web` binding must be a locator (`{:css …}`, `{:xpath …}`,
+`{:id …}`, `{:testid …}` …), so `{:csss …}` fails at load, not at the step.
 
 **`should be on exactly` compares one URL value, character by character** —
 scheme, host, path, fragment, and the full query string. That's the right tool
@@ -831,8 +980,60 @@ name that carries a single-group shape must be lowerCamel (`smsCode`, not
 `sms-code`), because binding names are; element names otherwise read in kebab
 or lowerCamel.
 
-Three steps share the matcher slot, and they divide cleanly by what happens
-to named groups:
+#### Declared identity — the role and name beside the binding
+
+An element can also declare what it *is*, beside how it is *found*: the
+accessibility role and accessible name the browser computes for the control.
+
+```edn
+{:intent "Checkout"
+ :elements {:submit {:bindings {:web {:testid "checkout.submitOrder"}}
+                     :role "button"
+                     :name "Place order"}}}
+```
+
+The binding finds the element; the declared pair confirms it is still the
+control you meant. The pair is read live on every resolution of a declared
+element, on both browser backends, before the step's own action and without
+caching: a page that still has the attribute but has lost the button behind
+it is a regression the attribute alone would stay green through. Either key
+suffices — `:role` alone checks the role, `:name` alone the name, both check
+both. Names compare exactly after whitespace normalization; `:role` must be
+a WAI-ARIA role (`button`, `textbox`, `link`, `heading`, …), validated when
+the glossary loads. A declared key whose live value is absent (no role, an
+empty name) is the same finding as a mismatch: missing means different.
+
+Every declared resolution ends in one of three visible outcomes: confirmed
+(nothing printed), drift or missing (the pair differs or is absent), or
+unverified (the read could not complete — a stale element, a driver error,
+or an element the pre-read did not see that the step then found). When a
+read cannot complete the occurrence is reported as unverified, never
+assumed. Every finding is reported the same way at every level: one stderr
+line per element per run with the occurrence count, an `:identity-lints`
+entry under the EDN summary's `:diagnostics`, and the finding on the step in
+the HTML report. The `:identity-drift` enforcement kind decides what else
+happens. `:warn` (the default): the step still acts and its status never
+changes. `:error`: a drift or a missing value FAILS the step — the read
+polls within the step's own deadline first (a label mid-render may settle;
+the verify default is 3000 ms), then the step fails as an assertion with the
+finding as its error (`identity drift for Checkout.submit: declared button
+"Place order", found button "Pay now"`) and the op never runs on that
+element; the scenario is `:failed`, exit 1, later scenarios continue. An
+unverified read (stale, detached, a driver error after the reader's own
+retry) at `:error` polls the same way, then fails the step before the op
+runs, as an OBSERVATION (`:error/class :observation`, message
+`identity unverified for Checkout.submit: identity unverified — element
+stale at read time`): the read was never made, so nothing about the app
+was shown wrong — the scenario reads `:error`, the run exits 4. A read that
+becomes possible inside the deadline passes. An element that is not there
+yet keeps the op's own error at every level. At `:warn` an unverified read
+is reported and never changes the step. `:off` skips the read. `:all
+:error` and `:all :off` reach this kind; a named `:identity-drift` key wins
+over `:all`. An element that declares neither key takes exactly the path it
+took before: no read, no extra driver command, nothing reported.
+
+Four step families share the matcher slot, and they divide cleanly by what
+happens to named groups:
 
 - `captures Checkout.total` — assert **and bind** by the element's declared
   shape: the step fails unless the element's text matches, and every named
@@ -855,6 +1056,20 @@ to named groups:
 - `receives an SMS … matching Reset.smsCode` (or `matching /code (\d+)/`) —
   the polling assertions accept either shape; all-unnamed inline just earns
   a notice, since `/(\d+)/` plausibly meant `/(?<code>\d+)/`.
+- `captures the page address matching /(?<articleAddress>\/article\/.+)/` —
+  **bind from the browser's address**, not an element: the whole address as
+  the browser reports it, or with `the page address path`, `the page address
+  parameter 'tab'` (RAW, as in the address, so it replays unchanged; `?flag`
+  and `?tab=` are present and empty), `the decoded page address parameter
+  'tab'` (WHATWG-decoded: `+` a space, `%XX` UTF-8, for text) and `the page
+  address fragment`, one part of it. The pattern is inline `/…/` or
+  `Intent.element` for its `:shape` (an element with an empty `:web`
+  binding, as on the SMS step), the same poll as `captures` on an
+  element (a single-page app moves the address after the click returns),
+  the same all-unnamed error. The step reads the address the browser has
+  now — match only the destination, or put `should be on …` first. A
+  captured address or path goes straight into `opens the browser to {name}`
+  and `should be on {name}`.
 
 A shape is read through the element's binding on the interface that runs the
 step: `captures` on the web wants a `:web` binding, an SMS receive wants
@@ -957,6 +1172,16 @@ costume and a docstring: `{:id :alicia :desc "Spanish-first admin reviewer"
 subjects` (use it to pick the right persona); `:wears` binds that persona to
 a costume, resolving instance > type — a type-level `:wears` is an
 inheritable default, a persona's own `:wears` wins, `:wears nil` opts out.
+
+For the derived-denials matrix a type also declares its SESSION, keyed by
+interface instance or type: `:session {:web {:auth :none}}` (anonymous),
+`{:auth {:macro "alice logs in"}}` / `{:auth {:fn my.ns/login}}` (a
+recipe), or `{:auth :costume}` (the profile the type `:wears` is the
+login). `:wears` is a layer, not a login: beside a recipe it means start
+from that profile, then run the recipe; alone it declares no login (the
+type is counted as unprovisionable, never treated as anonymous). The
+matrix logs in as the TYPE, so only the type-level `:wears` counts there.
+The old flat `:session {:auth …}` is an error pointing at the keyed form.
 
 Declare each costume's interface INSTANCE in `shiftlefter.edn`:
 `:costumes {:finance {:interface :web}}`. Plan-time lints then enforce the
@@ -1076,6 +1301,89 @@ to an owned, intent-named contract over incidental structure. Carry the
 philosophy, not the literal web ranking.
 
 Full justification and the change-behavior evidence table: `docs/LOCATORS.md`.
+
+### Nested matches: the nearest enclosing instance
+
+A collection's component may nest inside another instance of the same shape
+(a post that quotes a post). When two instances share a binding, **a match
+belongs to its nearest enclosing instance**: resolving `Thread.posts[1].author`
+excludes the quote's author, although both are `span.author`; a count of
+`Thread.posts[1].author` is 1; `Thread.posts[1].quoted[1].author` is the
+quote's author.
+
+- Pruning happens only at DECLARED collections — the boundary is the set of
+  the component's declared collection selectors, so it is structure you wrote
+  down, not a guess. An undeclared lookalike inside the instance is a loud
+  ambiguous-element error: declare it or address it.
+- The same holds for a plain element anywhere (sl-jmks): a step that needs
+  ONE element — a click, a fill, `should see X`, every `with text` / `value`
+  / `attribute` / `enabled` / `matching` read, `should not see X` — fails
+  with `:intent/ambiguous-element` when its locator (an intent element or a
+  raw `{:css …}`) matches two or more, on both backends, at once (it is not
+  waited out). Index it (`[1]`), narrow the locator, or use the count step
+  (`should see 2 X elements`), which counts every match.
+- Any locator kind works for elements and for collection selectors (CSS,
+  `:testid`, XPath, …). The boundary is a set of elements, not a CSS
+  selector; one script per hop on both backends, a fixed number of driver
+  messages however many candidates.
+- An XPath inside an instance never returns an element outside it, on both
+  backends, whether or not the instance's component declares collections. An
+  absolute `//li` keeps the instance's own matches; a document-positional
+  `(//li)[1]` usually matches nothing inside an instance (write `.//li[1]`);
+  an upward `../h2` finds nothing.
+
+The long form with the worked example is `docs/LOCATORS.md` § Nested matches;
+the live example is the locator playground's nesting page
+(`/playground/nesting`, "Quoted posts") and `examples/05-nested-self-rooted` /
+`examples/06-nested-parent-anchored`.
+
+### One root, one instance
+
+An intent's `:root` locates THE instance of that intent, and a collection
+declared `:cardinality :one` holds one. When either finds several, the step
+fails at once (never waited out, never the first) — `:intent/ambiguous-root`
+or `:intent/ambiguous-collection` — and the message names the count and the
+ways out (sl-xcrv). On a page with a header mini-cart and the page cart, both
+`.cart`, an intent `Cart` with `:root {:web {:css ".cart"}}` refuses
+`Cart.total`:
+
+- **Different things that share a selector** (the usual case: a mini-cart is
+  not the cart) are different intents, each with a root that matches only it:
+  a tighter selector, or one anchored inside a parent (`header .cart` /
+  `main .cart`). An XPath that forces the position
+  (`(//div[contains(@class,'cart')])[2]`) is the last resort.
+- **Instances of the same thing** are a collection of a parent intent,
+  indexed: `{:intent "Page" :collections {:cart {:intent "Cart"}}}` makes
+  `Page.cart[2].total` the second cart (with no `:selector` the collection
+  finds its instances by `Cart`'s own `:root`; with one, by that).
+- A `:cardinality :one` collection that finds two says the page broke the
+  declaration: index it, or tighten its `:selector` (or the component's
+  `:root`).
+
+Against an app you cannot change there is always a way to force the
+position, and the index grammar is it. The long form is `docs/LOCATORS.md`
+§ One root, one instance.
+
+### A `[*]` address is a set
+
+`Feed.post[*].badge` names **every match of the rest of the address in every
+instance, flattened in page order**. Inside each instance, a bare last segment
+takes every match, and an indexed one takes that match if the instance has it.
+An instance where a step finds nothing contributes nothing. A broken reference
+in any instance (ambiguous hop, unknown name, bad locator) is an error for the
+whole address. On a page whose three posts show 1, 0 and 1 badges:
+
+- **Count steps** count the set: `should see 2 Feed.post[*].badge elements`
+  passes; `should see 3 …` fails with `Expected 3 elements but found 2`.
+- **`should not see`** passes only when no member is visible (an empty set
+  passes): `should not see Feed.post[*].badge` fails with `Expected element to
+  NOT be visible: Feed.post[*].badge (2 of 2 matches visible)`.
+- **Every other element step** needs one element and refuses `[*]` at once
+  with `:browser/target-cardinality` (`should see Feed.post[*].badge`). Index
+  it (`[1]`) or use the count step.
+
+The long form with the example page is `docs/LOCATORS.md` § A `[*]` address
+is a set.
 
 ---
 
@@ -1414,6 +1722,100 @@ feature in two groups = warning). Tag filtering happens at planning time —
 deselected scenarios are never bound. Planning does not promise any
 assertion passes.
 
+**Derived denials, the plan half.** A project with `sl/expectations.edn`
+beside its config (a sibling, fixed name, like `setup.clj`) declares who
+is allowed at which page and what should happen to everyone else who
+arrives there: a page-keyed `:allowed` section (`"Editor" #{:member
+:admin}`, `:any` for every declared subject type, `#{}` for nobody), a
+mandatory fail-closed `:default`, the project's own denial classes with
+their browser-observable signatures, and sparse rows for what differs from
+the default (a graded class for a page × type). A control may be a key in
+`:allowed` too (`"Nav.newArticle" #{:member}`): who is shown it is declared,
+and everyone else gets a refusal check by the `:element` default. The
+allowed set is declared, never read off the scenarios: a scenario's
+subject label says who the agent is in the world, not what the system
+recognizes the session as, so the planner never reads a feature file. The
+plan phase validates the file (an unknown page, subject or class, `:expect
+:allowed` anywhere but the `:allowed` section, a type both allowed and
+denied on one page, a duplicate row, a missing default, a `:region-visible`
+naming a region with neither an address nor a landmark, or the words
+`:allow` / `:grant` / `:permit` / `:policy` as keys anywhere = planning
+error naming the file and line) and enumerates every pair: for each page
+`:allowed` mentions, an ALLOWED check per allowed type (arrive, expect the
+page recognized) and a DENIAL check per other type, plus the declared
+presence checks. A page with a door that `:allowed` never mentions is
+UNMEASURED — named, warned, never a failure.
+
+Who each subject type IS to the browser is declared on the type in the
+subjects glossary, keyed by interface: `:session {:web {:auth …}}` where
+the key is a configured interface instance or a type (its default
+instance) and `:auth` is `:none` (anonymous), `{:macro "name"}` or `{:fn
+my.ns/login}` (a recipe), or `:costume` (the profile the type `:wears` is
+already logged in). `:wears` by itself is a layer — the saved browser
+profile the session starts from — and says nothing about login: beside a
+recipe it means start from the profile, then run the recipe; alone it
+means no login declared, so the type is unprovisionable, counted by name,
+never treated as anonymous. The session key is also where the type exists:
+a type is enumerated only on the instances it names (an always-printed
+`sessions` table shows every type × instance and how it logs in). The flat
+`:session {:auth …}` form, `:auth :costume` without a type-level `:wears`
+(a persona's `:wears` does not count — the matrix logs in as the type),
+and a declared costume worn on another instance than its `:costumes` entry
+names are planning errors naming the glossary line.
+
+A page declares its LANDMARK on the intent — `:landmark :publish`, one of
+its own elements or a set of them — and is recognized when its address
+matches AND the landmark is visible; with none it is recognized by address
+alone, a weaker grade (`address-only`) the plan shows and that cannot
+prove a login. The grade is per door: a landmark element with no binding
+for an instance makes that door address-only. Scenario steps (`should be
+on`) do not consult the landmark; their behavior is unchanged. For each
+type that logs in, its PROVING pages are the pages it is allowed on at
+landmark grade where every anonymous type on the same instance is denied —
+the proof that the login took is the difference between two checks already
+in the plan. The plan orders that type's checks as a bracket: one proving
+page first, its denial and element checks, its remaining allowed pages,
+a proving page last (a type with one proving page visits it again). A type
+with a login and no proving page is a planning error (exit 2, dry run and
+live alike) naming the type and the fix — the page that would prove it
+with a landmark, or that no anonymous type is declared on its instance.
+
+`--dry-run` prints that plan after the ordinary one, leading with what it
+does not measure (regions with no door, unmeasured pages, address-only
+pages, parametric-only doors, subjects it cannot provision, web only,
+object level untested), then the sessions table,
+the matrix one line per page with its recognition grade, the checks in
+session order with the proving marks, and a summary counting allowed,
+denial and element checks apart beside the address-only pages; `--edn`
+carries it as `:matrix` — the same RECORD a live run fills in, with
+`:status :planned` (topic `denials-record`). `--skip-denials` builds no
+plan and says so on every surface.
+
+**Derived denials, the run half.** A live run EXECUTES that plan after the
+scenarios — inside the last `setup.clj` group before its `:stop` (the app
+is still up), or after the one suite — in fresh browsers no scenario
+touched, in the interface's own settings (headless only when the interface
+sets it): one per user type, anonymous or logged in by its declared
+macro recipe (a recipe that fails fails the run). Each check opens its
+page, names the visit by the settle rule (refusal kinds first, then address
+plus landmark; the same answer at two looks a settle time apart; else
+unclassified) and judges it; a type's denials count only if it was let into
+a proving page first and last. Controls are looked for on a page the type
+was let into, one visit per page; an absent control counts as a
+demonstrated denial only when some type's "shown" check for it matched in
+the same run (a wrong locator is absent for everyone). The matrix runs
+inside the scope's report stage, before its run-end, so ONE record — the
+`:matrix` section — reaches every reporter: the `--edn` summary form of
+that scope carries it and folds its verdict into `:run/exit-code` (the
+scenarios' own code stays beside it as `:run/scenario-exit-code`), the
+HTML report renders a section from it, the JUnit file a `derived denials`
+suite, and the console block prints from it after the ordinary summary,
+bounds first. A session the executor's own throw ends is `ABORTED` and the
+run exits 4; the scenarios' reports are still written in full. The whole
+of it — the file, the signatures and the guard, the three bins, vacuous,
+the result, the three surfaces, the skip flag, the exit code — is the
+`denials` topic; the record key by key is `denials-record`.
+
 The plan phase never invokes `:start`, `:stop`, or hooks, and never
 captures. `setup.clj` IS `load-file`'d so the plan is knowable — keep its
 top level pure; side effects belong inside `:start`. Custom adapters stay
@@ -1421,7 +1823,9 @@ visible to this phase via the group's `:adapters` declaration (pure data,
 the delta vs the default registry): the preview binds against the declared
 shapes, and the registry `:start` returns is verified to match them
 (mismatch = planning error `:setup/registry-mismatch`; an undeclared
-returned registry is a deprecated shape that warns).
+returned registry is a deprecated shape that warns). The returned registry is
+laid over the built-in adapters by name, so a built-in can be replaced and
+never removed: the adapters `sl orient` lists are the adapters the run has.
 
 ### The execution weave
 
@@ -1439,6 +1843,22 @@ group (declared order, one at a time)
     capability cleanup
   :stop                       ← in a finally — even when scenarios failed
 ```
+
+**Waiting for a server inside `:start`.** The JVM resolves a hostname to a
+list and connects to the FIRST address only; `localhost` is `127.0.0.1` then
+`::1`, and dev servers often bind one family alone (`ng serve` binds
+`[::1]`), so a hand-written probe says "down" while the browser connects
+fine. Use the optional helper instead of writing the fallback:
+`(shiftlefter.readiness/wait-for "http://localhost:4200/" {:deadline-ms
+60000})` dials every address of the host until one answers, returning
+`{:address :url …}` (`:address` the literal that answered, e.g. `::1`;
+`:url` your URL unchanged, so its TLS name, Host header and browser origin
+are the ones you wrote) or throwing a setup error that names every address
+tried and each refusal. A URL needs its scheme (`localhost:4200` is refused
+with "add http://"); a host with an underscore (`http://app_web:4200`) is
+fine. Never a default; nothing in the framework calls it. `sl doctor`'s
+`:base-url-families` probe reports which family a configured `:base-url`
+answers on, for a loopback host only (doctor dials nothing remote).
 
 Without `setup.clj` there is one implicit suite, no `:start`/`:stop`, same
 scenario weave. Befores run before provisioning (they see no capabilities; a
@@ -1493,6 +1913,17 @@ envelope.
   carries `:halted {:reason :aborted :after-scenario N}`. A second Ctrl-C:
   cold = the crash row (exit 3); warm = the client detaches (130) and the
   daemon finishes the unwind.
+- ShiftLefter's own code throws (a runner crash) → **exit 3**, record
+  first: the exception, its stack, the crashed scenario and every in-flight
+  scenario with its step are written before anything is cleaned up (the
+  `sl-crash` JUnit suite, the HTML crash line, stderr). Then every running
+  scenario stops at its step boundary, runs its Afters and browser clean-up
+  (the crashed one's too), and the runner waits up to 30 s — a ceiling
+  that ends as soon as they finish — before exiting; whatever still runs is
+  named in the record and interrupted. Those scenarios read as
+  *interrupted*, never as failed; the group's `:stop` runs after the wait.
+  Clean-up is best effort: if the environment looks wrong afterwards,
+  reset it.
 - After hook throws or its attachments claim is malformed → scenario
   `:error` even when every step passed. One failing After doesn't stop the
   unwind.
@@ -1512,6 +1943,121 @@ envelope.
   verdicts about the app; 2/3/4 are three ways the run failed to be a
   measurement (your request / SL's code / the observation channel).
 
+### Attaching to a running app
+
+The Playwright backend can drive a Chromium, or a desktop app built on
+Electron, that is ALREADY RUNNING, instead of launching a browser. Start
+the app with its debugging port open (`--remote-debugging-port=9333`) and
+name the address on the interface:
+
+```clojure
+;; sl/shiftlefter.edn
+{:interfaces {:app {:type :web
+                    :adapter :playwright
+                    :config {:cdp-endpoint "http://127.0.0.1:9333"}}}}
+```
+
+`setup.clj` is where the app starts and stops: `:start` launches it and
+waits for the port, `:stop` ends it (`:stop` runs in a `finally`, see the
+weave above).
+
+```clojure
+;; sl/setup.clj
+(ns setup)
+
+(defn- answering? [port]
+  (try (slurp (str "http://127.0.0.1:" port "/json/version")) true
+       (catch java.io.IOException _ false)))
+
+(defn- start-app [_config]
+  (let [app (.start (ProcessBuilder. ["/path/to/the-app" "--remote-debugging-port=9333"]))]
+    (loop [tries 100]
+      (cond (answering? 9333) nil
+            (zero? tries) (do (.destroy app)
+                              (throw (ex-info "the app never opened port 9333" {})))
+            :else (do (Thread/sleep 200) (recur (dec tries)))))
+    {:stop (fn [] (.destroy app))}))
+
+(def setups
+  [{:label "app" :start start-app :features ["features/"]}])
+```
+
+What to expect:
+
+- **Don't use derived denials on an attached interface.** The matrix gives
+  each user type its own fresh browser; here every type would share the one
+  running app, so its results mean nothing. Not refused yet.
+- **Each scenario connects and disconnects; the app stays up.** Nothing is
+  relaunched or reloaded between scenarios, so whatever one scenario left
+  (a dialog, a logged-in user, a half-filled form) is what the next one
+  finds. Resetting state is the suite's job: a Before hook, or steps.
+- **A scenario may begin with a click.** The app already shows a page, so
+  no "opens the browser to" step is needed.
+- **The app keeps its own color scheme.** An attached run sees and
+  photographs the app in the scheme its user has (dark stays dark). A
+  browser the run launches is always light, Playwright's default. One
+  limit: at each connect Playwright applies its light default before
+  ShiftLefter can take it off, so a dark app turns light for a moment
+  (about 35 ms, measured) at the start of each scenario.
+- **With one window open, steps run on it.** With several open, say which
+  one first; see "An app with several windows" below.
+- **One user per endpoint, per interface.** A second subject on the same
+  interface in one scenario is refused (`:cdp/already-attached`): both
+  would act in one app window.
+- **Scenarios on it run one at a time**, whatever `--max-parallel` says
+  (the notice line counts them under `cdp-attach`).
+- **Launch settings are refused beside it** at planning (exit 2):
+  `:headless`, and `:adapter-opts` `:browser-type`, `:channel` and
+  `:headless`. The app is already running, so none of them would do
+  anything. A costume cannot be declared on such an interface either.
+- **Playwright only.** On an `:etaoin` interface the key is a planning
+  error that says so.
+- The app's Chromium may be older or newer than the one Playwright ships.
+  Attaching is measured against Chrome 147 to 158 with Playwright 1.65.
+
+To run one suite against two installs of the app, keep one config and let
+`setup.clj` choose the executable from an environment variable.
+
+#### An app with several windows
+
+A desktop app often has several windows (a main one, a panel, an overlay),
+each with the same title, opened and closed as the app is used. Their
+order is not stable, so name a window by its **address**:
+
+```gherkin
+Background:
+  When :user/alice switches to the window whose address contains '/panel'
+
+Scenario: the main window, whatever screen it is on
+  When :user/alice switches to the window whose address matches /#\/(settings|login)?$/
+```
+
+- `contains '<text>'`: the address contains the text. `matches /<regex>/`:
+  the regex is found somewhere in the address; anchor it with `^` and `$`.
+- **The step waits** for exactly one open window to fit, up to the
+  interface's verify deadline (3 seconds unless `:timing` says otherwise).
+  If none fits by then, or several still do, the step fails and lists
+  every open window's address.
+- **The choice is remembered by its rule.** If the app closes that window
+  and makes it again (signing out and back in), the next step finds the
+  new one by the same rule; no second switch step is needed. While the
+  window stays open it stays chosen, whatever its address becomes.
+- **An attached app refuses to guess.** With several windows open and none
+  chosen yet, every step fails at once with the open addresses and the
+  step to write: `the app has 4 windows open: …; say which with 'switches
+  to the window whose address contains ...'`. A Background is the usual
+  place for the switch.
+- The step brings the chosen window to the front.
+- `switches to the next window` still works and also counts as choosing,
+  but it follows the app's window order.
+
+The two steps work on any Playwright interface, launched or attached (a
+sign-in popup, a link that opens a new tab). They are **Playwright only**:
+on the WebDriver backend the step fails with `switching to a window by its
+address is Playwright-only; set :adapter :playwright on the interface`.
+Reading another window's address there means visiting it, which moves
+focus and dismisses an alert open on it.
+
 ### Parallelism
 
 Groups are sequential (declared order). `--max-parallel N` is
@@ -1519,8 +2065,8 @@ scenario-grain within one process (default 1; results identical to a
 sequential run — only wall-clock changes). Exclusive scenarios run one at a
 time after the parallel batch: `@serial`-tagged, scenarios carrying a
 `:requires-serial` hook (reports show the derived `@serial` with the hook
-named), and costume-wearing or shared-impl-interface scenarios (notice line
-says so). There is no built-in CI-level suite sharding.
+named), and costume-wearing, attached-interface (`:cdp-endpoint`) or
+shared-impl-interface scenarios (notice line says so). There is no built-in CI-level suite sharding.
 
 ### Capture timing
 
@@ -1536,7 +2082,10 @@ never capture.
 ### The run seed
 
 Every invocation gets ONE seed (positive 64-bit long, decimal): `--seed N`
-beats config `:runner {:seed N}` beats generated. Recorded always —
+beats config `:runner {:seed N}` beats generated. Any seed the runner
+printed is accepted back; anything else in the config (`-8`, `0`, a
+string) is a planning error, exit 2 — a run reproducing a seed never
+quietly runs with another. Recorded always —
 `:run/seed` in every group's `--edn` summary, `:seed` in run-ctx, the HTML
 header, one stderr line (`run seed: N`). One deliberate exception: the
 daemon's busy-reject summary (exit 2, nothing ran) carries no `:run/seed`
@@ -1578,7 +2127,7 @@ decision procedure; the reasoning lives in `docs/architecture/exit-codes.md`.
 | Code | Status | Meaning |
 |---|---|---|
 | 0 | `:passed` | Existential pass: ≥1 scenario selected, every selected scenario ran to a tolerated outcome, none failed or errored (pending tolerated only under `:allow-pending?` — the counts still confess). |
-| 1 | `:failed` | ≥1 scenario `:failed` — the app answered and the answer missed the expectation (including `:sut`-classed errors: the app answered *with* an error). Or pending under strict mode. Or a stale `@blocked` claim (XPASS: a `@blocked=REF` scenario passed — the test's claim about the app is what is wrong; still a failing corpus). |
+| 1 | `:failed` | ≥1 scenario `:failed` — the app answered and the answer missed the expectation (including `:sut`-classed errors: the app answered *with* an error; and a declared identity that read wrong under `:identity-drift :error` — the control found is not the control declared, class `:assertion`). Or pending under strict mode. Or a stale `@blocked` claim (XPASS: a `@blocked=REF` scenario passed — the test's claim about the app is what is wrong; still a failing corpus). |
 | 2 | `:planning-failed` | Invalid before execution: config/parse/discovery/binding errors, an un-runnable invocation, an empty selection. Pre-execution exclusive — nothing ran. |
 | 3 | `:crashed` | Runner crash — an uncaught throwable in ShiftLefter's own code, including one that escapes a scenario's execution machinery (never a scenario verdict; the same exit at every `--max-parallel`, and the crash names the scenario). Anywhere; wins over everything. |
 | 4 | `:degraded` | ≥1 scenario `:error` — either the harness's own machinery broke (hook throw, capability provisioning, capture; counted `error`) or a step's adapter classified its failure `:observation` — no answer existed (counted `unobserved`). The verdict about the app is unavailable for those scenarios. |
@@ -1604,7 +2153,12 @@ exit (absent in single-group streams, where the lone summary's
   valid — a fresh element-not-found at runtime (exit 1) may be glossary
   rot or app regression; triage, don't assume.
 - **3** — ShiftLefter itself crashed. Trust nothing in the run; file a
-  framework bug.
+  framework bug. The crash record (JUnit `sl-crash` suite, HTML crash
+  line, stderr) is written before any clean-up and names every scenario
+  that was in flight and the step it was on; those scenarios then stop at
+  their step, run their After hooks and browser clean-up within a fixed
+  30 s ceiling, and read as *interrupted*, not failed. That clean-up is
+  best effort: if the environment looks wrong after an exit 3, reset it.
 - **4** — ≥1 scenario got no answer. Do not touch product code; check the
   environment, then rerun. Exit 4 withholds the indictment of the product
   because the evidence never reached it.
@@ -1646,33 +2200,1116 @@ groups, `:run` skips every group not yet started — its `:start` never
 runs, its aggregate row says `:run/status :skipped` — while `:group`
 halts only the group that went dark and lets the siblings run.
 
-A classified driver failure's record (`Data:` on the console, `:error :data`
-under `--edn`) carries the driver's answer only: what was asked (`:type
-:status :method :path :host :port`) and what it answered (`:response {:value
-{:error … :message …}}`), plus the classification keys — never the driver's
-process map or its native stacktrace. If you ever need the full driver data,
-file an issue saying what you needed it for. Meanwhile it is one `ex-cause`
-away at the REPL — the step runner catches a step's throw into a result map,
-so go through the browser protocol directly (on the test classpath,
-`java -cp "$(clojure -Spath -A:test)" clojure.main`):
+Every driver failure — classified or not — crosses one boundary at the
+adapter, so what the step records is a composed line (`click! Login.submit
+({:q {:css "#go"}}) — no such element: Unable to locate element: …`: the op,
+the reference the step named with the resolved target beside it — a locator
+typed straight into the step is named once, `click! {:id "nope"} — …` — the
+W3C error code, the driver's own text) and a trimmed record: what was asked
+(`:type :status :method :path :host :port :op :target :ref`) and what
+the driver answered (`:response {:value {:error … :message …}}`), plus the
+classification keys where a classifier added them. The console `Data:` line
+and the rendered HTML report show that and nothing more — never the driver's
+process map or its native stacktrace. The FULL original driver map is kept
+under `:raw` on the error in the `--edn` stream (`:error :data :raw`; for a
+poll timeout, `:error :data :last-error :raw`), and therefore inside the HTML
+report's embedded EDN island too (view-source, grep `:raw`). There is no
+flag: `sl run --edn > run.edn` is the complete record. At the REPL the same
+is one `ex-data` away (on the test classpath, `java -cp "$(clojure -Spath
+-A:test)" clojure.main`):
 
 ```clojure
 (require '[shiftlefter.adapters.etaoin :as eta]
-         '[shiftlefter.browser.protocol :as bp]
-         '[shiftlefter.browser.errors :as errors])
+         '[shiftlefter.browser.protocol :as bp])
 (def cap (:ok (eta/create-browser {:headless true :page-load-timeout-ms 3000})))
-;; the raw driver exception, unclassified:
+;; the composed error; :raw is the whole driver map, the cause is the driver's own exception
 (try (bp/open-to! (:browser cap) "http://127.0.0.1:59999/")
-     (catch clojure.lang.ExceptionInfo e (ex-data e)))
-;; or the classified record with the full data as its cause:
-(try (errors/classify-navigation #(bp/open-to! (:browser cap) "http://127.0.0.1:59999/")
-                                 "http://127.0.0.1:59999/")
-     (catch clojure.lang.ExceptionInfo e (ex-data (ex-cause e))))
+     (catch clojure.lang.ExceptionInfo e [(ex-message e) (:raw (ex-data e)) (ex-data (ex-cause e))]))
 (eta/close-browser cap)
 ```
 
+### The derived-denials matrix
+
+A project with `sl/expectations.edn` runs its access matrix after the
+scenarios (topic `denials`). Its own code folds into the run's, worst wins
+(2 > 4 > 1 > 0): **2** for a user type with a login and no proving page,
+or listed for a control on a page that denies it (planning errors before
+any browser opens, dry run and live alike); **1** for any escalation,
+broken entitlement (a page refused to its user, or a control not shown to
+one), class mismatch or unclassified visit, and for a declared login recipe
+the app answered and refused (`UNPROVISIONED`); **4** for a visit the
+browser could not observe (the app never answered the navigation — a dead
+app is `UNOBSERVED` on every check, zero findings — or its transport died
+mid-visit — a degraded measurement, like an unobserved scenario), for a
+login the app never answered the same way, and for a session the executor's own throw ended
+(`ABORTED`: nothing was found, the runner is intact, the reports are
+written). Triage of an aborted session: it is the matrix's "error" count —
+contained, no verdict about the app for that user; read the exception's
+class and the first frame the row carries (`:aborted :frames`, the first
+`shiftlefter.*` frame printed beside the message): if that frame is
+ShiftLefter's own code, it is a framework bug to file, not an environment
+problem to rerun. Vacuous matches (a denial of a session never shown to be logged
+in), unprovisionable types, a control not reached, an absence nobody
+corroborated, an unmeasured page and a matrix skipped by `--skip-denials`
+never move the code by themselves; there is no floor. The EDN summary form
+of the scope the matrix ran in carries the record as `:matrix`; its
+`:run/exit-code` folds the matrix in and `:run/scenario-exit-code` is the
+scenarios' alone (topic `denials-record`).
+
 Related topics: `lifecycle` (failure semantics by stage, the execution
-weave), `builtins` (the pre-classified built-in step families).
+weave), `builtins` (the pre-classified built-in step families), `denials`
+(the matrix and what it claims), `denials-record` (the `:matrix` record).
+
+---
+
+## Derived Denials
+
+A project that declares WHO IS ALLOWED WHERE gets, for free, a check of
+everyone else: the framework opens every page as every declared user type
+and reports who was let in, who was refused and how, and who could not be
+told apart. This topic is the whole of it: the file, the sessions, the
+landmarks, the refusal signatures, how a visit is named, what the result
+means, where it is written, and what moves the exit code. Related:
+`denials-record` (the `:matrix` record key by key), `lifecycle` (where the
+matrix sits in a run), `vocabulary` (subjects and intents), `exit-codes`.
+
+### The file
+
+`sl/expectations.edn`, beside `shiftlefter.edn`. Four parts:
+
+```clojure
+{:expectations/version 1
+ :default {:expect :denied/redirect                  ; fail closed: what a stranger gets at a page
+           :element :denied/absent}                  ; … and at a control
+ :denial-classes                                      ; the ways THIS app refuses
+ {:denied/redirect  {:desc "sent to Login"
+                     :signatures {:web {:url-not :region :region-visible "Login"}}}
+  :denied/cancelled {:desc "navigation cancelled; nothing renders"
+                     :signatures {:web {:url-not :region}}}
+  :denied/absent    {:desc "the control is not rendered"
+                     :signatures {:web {:element-absent true}}}}
+ :allowed                                             ; who is allowed, page by page — and control by control
+ {"Home"           :any
+  "Login"          #{:visitor}
+  "Editor"         #{:member}
+  "Nav.newArticle" #{:member}}
+ :cells                                               ; what differs from the default
+ [{:region "Login" :subject :member :expect :denied/cancelled}]}
+```
+
+Every page in `:allowed` × every declared subject type is a CHECK: an
+allowed check for the types listed (arrive; expect the page recognized)
+and a denial check for the rest (arrive; expect the default refusal, or
+the row's). A key with a dot (`"Nav.newArticle"`) is a CONTROL: for the
+types listed, a check that the control is SHOWN; for every other type, a
+check that it is refused by the `:element` default (or a `:cells` row
+naming that control and type). A file with controls in `:allowed` and no
+`:element` default is a load error; the element default must be an element
+class — one whose every `:web` alternative is `{:element-absent true}` or
+`{:element-disabled true}` (§ Controls). A page with a door that
+`:allowed` never mentions is UNMEASURED — warned, never a failure; a page
+the author declares under `:not-checked` with a reason is named in the
+bounds and never warned (§ Controls, S20). The plan phase validates the
+file and names the line of every problem.
+
+`:defaults` (plural, optional) gives ONE subject type its own page
+refusal. `:defaults {:member {:expect :denied/forbidden}}` says a member
+refused a page gets that class (a "not allowed" screen, say), while
+`:default` (sent to Login) still covers every other type. For a page and a type, the refusal
+expected is the first of these that exists: a `:cells` row naming that
+page and type; the type's `:defaults` entry; the file-wide `:default
+:expect`. `:defaults` covers PAGES only: a control is refused by `:default
+:element` or by a control `:cells` row, never by `:defaults`. Each entry
+is `{:expect <a page class>}`; the type must be in the subjects glossary
+and the class declared, and `:expect :allowed` is refused there (who is
+allowed belongs in `:allowed`). The record says which of the three
+answered, in `:expected-from`: `:cell`, `:subject-default` or `:default`.
+
+### Sessions: how a type becomes a browser
+
+On the type, in the subjects glossary, keyed by interface instance:
+
+```clojure
+{:subjects
+ {:visitor {:session {:web {:auth :none}}}
+  :member  {:session {:web {:auth {:macro ":member/alice logs in"}}}}}}
+```
+
+`:auth :none` is a fresh anonymous browser. `{:macro "name"}` is a login
+RECIPE: a macro whose steps log the browser in through the app's own form;
+the matrix runs it once per type, in a browser no scenario has touched. A
+declared recipe that fails — a step cannot bind, or does not pass — FAILS
+THE RUN (exit 1), named `UNPROVISIONED` with the recipe, the step and its
+error. A type with no session anywhere is `unprovisionable`: named,
+counted, its checks not run, never a failure (say nothing, and nothing is
+claimed). The session key is also where the type EXISTS: a type is checked
+only on the instances it names. One session per instance: two keys that
+name the same instance (a type and its instance's name, `:web` and
+`:storefront`) are a load error naming both.
+
+`{:fn my.ns/login}` is a login FUNCTION: project code, for a login the
+app's form does not give (a token door, a seeded cookie, an SSO popup).
+The matrix opens the fresh anonymous browser for the type, resolves the
+symbol (a `setup.clj` namespace is loaded before the matrix; anything on
+the classpath works) and calls it once with ONE map:
+
+```clojure
+(defn token-login [{:keys [browser type instance base-url]}]
+  (bp/open-to! browser (str base-url "/enter/" (case type :admin "token-ada" :user "token-uma"))))
+```
+
+`:browser` is the `IBrowser` the session will use, `:type` the user type,
+`:instance` the interface instance, `:base-url` its configured base URL.
+The function fails ONLY by throwing: its return value is ignored (a login
+that ends in a click returns nil), and the proof that the login worked is
+the proving page, as for a macro. A throw is `UNPROVISIONED` with the
+symbol and the message (exit 1); a throw that is a driver answer the app
+never gave — the address refused, the transport dead — is `UNOBSERVED`,
+exit 4, as for a macro. A symbol that resolves to nothing is
+`UNPROVISIONED` too, saying so.
+
+Not runnable in this release: `:auth :costume` and a `:wears` layer,
+beside any login (costume logins and the costume layer, sl-tewr, 0.5.9).
+They are declared today and validated at plan time. Like a type that
+declares no login, each is a gap known before the run, and it is warned
+as soon as it is seen: a line at planning, on dry and live runs before any
+browser opens, and a line under the summary and in the HTML report, each
+counting the checks it costs —
+`derived denials warning: 3 checks not run: :reviewer wears a costume
+(:reviewer-jacket); the costume layer arrives in 0.5.9`. The session row
+reads `unprovisionable (… — the costume layer arrives in 0.5.9)`, the
+JUnit login case is `<skipped>`, and the exit code does not move, so no
+type has to be commented out — not even one with no proving page, which
+for a type this release can run is the planning error below. Every such
+type is named on the bounds line `subjects unprovisionable:` and counted
+in the summary's `unprovisionable`, with the types that declare no
+session, so the count matches the checks marked `[subject
+unprovisionable]`; the run counts the same types. Both browser backends can wear a costume. A `:wears`
+type whose session is on an interface whose adapter cannot (one with no
+costume attach, such as an SMS adapter) is a PLANNING ERROR, exit 2,
+naming the interface and the cause:
+
+```
+expectations error: subject :admin wears costume :admin-sso on interface :web (adapter :sms-mock) — that adapter cannot wear a costume (no :costume-attach); run this type on a browser interface or drop :wears (glossary/subjects.edn:14)
+```
+
+### Landmarks: what "really on the page" means
+
+Every page in the matrix should name a LANDMARK — one of its own elements
+(or a set of them) that is visible only when the page is really showing:
+
+```clojure
+{:intent "Editor"
+ :location {:web {:path "/editor"}}
+ :landmark :publish
+ :elements {:publish {:bindings {:web {:xpath "//button[normalize-space(.)='Publish Article']"}}} …}}
+```
+
+A page is RECOGNIZED when its address matches and its landmark is visible.
+A page with no landmark is recognized by address alone: the weaker grade,
+`address-only`, shown in the plan and the result, and it cannot prove a
+login (below). Pick a landmark a refused visitor never sees, and one the
+refused version of the page does not show: a landmark showing under an
+in-place refusal makes the visit unclassified (below). Conduit's Editor
+uses the Publish button, which only a member gets. Scenario steps
+(`should be on`) do not consult the landmark; it is the matrix's test.
+
+### Refusal signatures: the short form, the long form, and the guard
+
+A refusal class names what a refusal LOOKS like in the browser, as
+conditions that must all hold (`:any-of [{…} {…}]` for alternatives):
+
+| Condition | Holds when |
+|---|---|
+| `:url-not :region` | the address has LEFT the page under test (its door no longer matches) |
+| `:url-not "/admin"` | the path does not start with `/admin` |
+| `:region-visible "Login"` | Login is RECOGNIZED — by the same test as "let in": its address and its landmark |
+| `:element-absent true` | (controls only) the control is not visible once its page is recognized |
+
+Every address here is the one the matrix navigates to: the interface's
+`:base-url` joined to the path, as a door is. Under `:base-url
+"http://h/app"`, Admin's door `/admin` is `http://h/app/admin`, Login is
+recognized at `/app/login`, and `:url-not "/admin"` means "not under
+`/app/admin`". A path in the expectations file is an app path, like a
+`:location :path`. Note that this is NOT the rule for a quoted path in a
+step, where `'/login'` resolves against the base by URL rules and
+`http://h/app` gives `http://h/login`.
+
+The address is compared as `should be on` compares it: a `|` or `{` the
+browser reports raw does not stop the page being recognized. An address
+that still cannot be read, or one with no path such as `about:blank`, is a
+failed look: the check is unclassified and the run exits 1. It is never
+read as "the address left the page".
+
+The loader refuses these shapes, which would otherwise read wrong in silence:
+
+- A key the file does not read, at any level — the top, `:default`, a
+  `:defaults` row, a class, its `:signatures`, a `:cells` row — is an
+  error at its line, with the likeliest key you meant: `:cell` for
+  `:cells` would have dropped every graded row, a row's `:interfce` would
+  have widened it to every instance.
+- A class name is namespaced (`:denied/redirect`); a bare `:redirect` is
+  refused, with that spelling suggested, so the record can name it. The
+  bare words `:allowed`, `:let-in`, `:present`, `:absent` and `:disabled`
+  get their own message: those are the matrix's own answers, and a class
+  called `:let-in` would read a refusal as entry.
+- `:cells` is a vector; a list is refused, since the other checks read
+  only a vector.
+- A class is a page refusal or an element refusal, not both: one whose
+  conditions mix the two (in one map, or across `:any-of`) is refused —
+  on a control the page condition would never be read, and on a page the
+  element condition is always false.
+- `:any-of` stands alone in its map; a condition beside it would never be
+  read, so put it inside each alternative.
+- `expectations.edn` is ONE map. A second form after it is an error at its
+  line; comments, whitespace and `#_` after the map are fine.
+- Every slot that names a class takes the right KIND of class: a page slot
+  (`:default :expect`, a `:defaults` row, a page `:cells` row) a page class
+  (`:region-visible` / `:url-not`), a control slot (`:default :element`, a
+  control `:cells` row) an element class (`:element-absent` /
+  `:element-disabled`); a class with no `:web` signature fits neither.
+- A page `:cells` row whose page is under `:not-checked`, or that
+  `:allowed` never mentions, could never run: an error at the row. So
+  could a control (an `:allowed` control line or a control `:cells` row)
+  whose page is under `:not-checked`: a control is looked for on its own
+  page, which is never visited — an error at the control's line.
+- Every line named is the entry's own, `"Login" :any` and each
+  `:not-checked` reason included.
+- `:timing :settle-ms` must leave room to arrive and hold on every web
+  interface: at most `:deadline-ms - 3 × :interval-ms` (4000 and 100 allow
+  3700). Otherwise an answer that appears at the second look could never
+  hold for one settle time before the deadline.
+
+Two ways to write "sent to the login page", side by side:
+
+```clojure
+;; SHORT form: "Login is showing"
+:denied/redirect {:signatures {:web {:region-visible "Login"}}}
+
+;; LONG form: "the address left the page under test AND Login is showing"
+:denied/redirect {:signatures {:web {:url-not :region :region-visible "Login"}}}
+```
+
+Refusal kinds are tried BEFORE recognition, in the order the file declares
+them, so a refusal in place — right address, right chrome, an error in the
+middle — is named a refusal, not "let in", while the page's own landmark
+is NOT showing (when it is, see below). That order needs THE
+GUARD: while checking page P, a condition `:region-visible P` counts as
+NOT matching. Being shown P is never a refusal of P. Example: the visitor
+is allowed on Login and the short form above is declared. The visitor
+opens Login; Login is showing; without the guard "Login is visible" would
+match and the visit would read as a refusal — the visitor wrongly locked
+out of Login. With the guard the short form behaves like the long form,
+which never needed it: on a visit to Login the address has not left.
+
+A refusal IN PLACE is just another class:
+
+```clojure
+:denied/inline {:desc "the page loads with an access error in the middle"
+                :signatures {:web {:region-visible "AccessError"}}}
+```
+
+where `AccessError` is an ordinary intent whose landmark is the error
+message (a region with a landmark and no address is recognized by its
+landmark alone). A `:region-visible` naming a region with neither an
+address nor a landmark is a planning error.
+
+When a refusal in place matches, the page's own landmark is looked at
+too. If both are showing — an error notice over the page's content, a
+toast over a leak — the look is neither answer: the visit, once that
+holds a settle time, is UNCLASSIFIED, `landmark and refusal: the page's
+landmark and refusal :denied/inline were both showing (the browser was at
+/editor)`. A counted failure, never a demonstrated denial and never an
+escalation: the matrix cannot tell a leak from a page that leaves its
+content up under the notice, so it says what it saw. A refusal whose
+address has left the page (a redirect) never reads the landmark, and a
+page with no landmark has none to show. If the content goes and the
+notice stays, the refusal settles on its own, and the record keeps the
+look that showed the landmark (`:flash`).
+
+### How a visit is named
+
+The browser opens the page's address, then LOOKS repeatedly until a
+deadline — the verification deadline `should see` has (`:timing
+:deadline-ms`, class default 3000 ms). Each look sorts what the browser
+shows into one of three bins:
+
+1. **Let in** — the address matches and the landmark is visible.
+2. **Refused, of a declared kind** — a declared signature matches.
+3. **Neither** — not the page asked for, and not any declared refusal.
+
+Only the first two are answers. A visit is NAMED when the same answer has
+been seen at two looks at least one SETTLE TIME apart with no different
+answer between them (`:timing :settle-ms`, default 500 ms, resolved like
+the other timing keys: instance > interface > global). Pages move after
+they load — a single-page app shows `/editor` for a moment, then its guard
+sends the visitor to Login — so the first look never decides. A "neither"
+look is no answer yet: it never settles and never resets the clock.
+
+At the deadline with nothing named the visit is **UNCLASSIFIED**, in one
+of two shapes:
+
+- `matched nothing declared; the browser was at /error, no declared landmark visible` — no answer was ever seen: a blank page, a server error, a spinner that never finished, a "not found" nobody declared, or a refusal shape the project has not declared yet. Calling it refused would be a false green (a crashed server would count as a denial); calling it let in would be a false red. The fix is to declare the look.
+- `never settled: Editor at 0.2 s, :denied/redirect at 0.9 s, Editor at 1.4 s` — answers came and went (a redirect loop).
+
+A look that FAILS is unclassified at once, never read as "not there", with
+one of two named reasons:
+
+- `ambiguous: …`: a landmark or control matched two elements.
+- `look failed: …`: the reference could not be resolved, the driver gave an
+  answer other than "no such element" (a Playwright look that timed out
+  included: the matrix has no step deadline, so that timeout is a page that
+  did not answer), or the element went stale at every look.
+
+Either one counts as a failure, and the matrix goes on. Only the driver's
+"no such element", or the resolver's own "not on the page", reads as
+absent. A browser that stopped answering is UNOBSERVED (exit 4), as for a
+page visit.
+
+| The browser shows, at the deadline | Landmark? | A declared refusal? | Answer |
+|---|---|---|---|
+| The Login page | no | yes | refused, redirect |
+| The Editor with its publish button | yes | no | let in |
+| The Editor with its publish button and an access error over it | yes | yes, in place | unclassified |
+| A blank white page | no | no | unclassified |
+| A server error page | no | no | unclassified |
+| A spinner that never finishes | no | no | unclassified |
+| A "not found" screen nobody declared | no | no | unclassified |
+| Home, when only redirect-to-Login is declared | no | no | unclassified |
+
+### Controls: who is shown what
+
+A control in `:allowed` yields two kinds of check. For a type listed, the
+control must be SHOWN (`:present`): never seen is a BROKEN ENTITLEMENT, a
+failure. For every other type it must be refused by the element default:
+seen is an ESCALATION. Both are looked for on a page: the control's own
+page when its region has an address; a shared region's control (a header
+link) on a page the type was let into — its first proving page, else its
+first allowed page — and the plan says which (`presence on Editor`). A
+session's controls that share a page are looked for in ONE visit: the page
+settles once as recognized, then every control is looked for together,
+on one clock from that settle. A refused control is WATCHED for a fixed
+quiet period, 5 s after the page settles, before its verdict is judged
+(`watched 5.0 s after settle`); it must stay negative the whole time: one
+enabled look inside the period is a sighting, as anywhere else. The
+period is one constant, not a `:timing` key, and it is paid once per page
+visit, not per control; a visit with no refused control does not wait. It
+is long so that a sighting by another user, whose own page may settle
+later, cannot vouch for a look that ended too soon (sl-20ek). A control
+that must be shown is looked for until the verification deadline (the
+app may render it late). If the type is refused the page, the check
+is `not reached: refused at Editor` — said so, counted apart, not a
+demonstrated denial. A type listed for a control whose own page (a region
+with an address) denies that type is a planning error, exit 2, naming both
+lines; shared regions are exempt.
+
+An absent control proves little on its own: a wrong locator is absent for
+everyone. So an absence is DEMONSTRATED only when it is CORROBORATED — some
+type's "shown" check for the same control matched in the same run, within
+the window the absence was looked through. Absences nobody was shown
+(a `#{}` control, a hand-written `:cells` row for a control `:allowed` does
+not list) stay `absent, not corroborated`: never a failure, never counted
+as demonstrated, named in the summary with the reason. A `:cells` row with
+`:element` is still accepted as the hand form; for a control that
+`:allowed` lists, such a row is the exception for that type's refusal class.
+Derived checks never act: the matrix opens addresses and reads; it clicks
+nothing, so what the page OFFERS a user is measured, not what the server
+would do if asked.
+
+**The disabled control (S16).** A second element condition,
+`{:element-disabled true}`: the control is rendered and the browser
+reports it NOT enabled — grayed out for this user. Declare a class with it
+and name that class on the row (`{:element "Members.invite" :subject :user
+:expect :denied/disabled}`); "absent or disabled" is a set of the two
+classes on the row, or two `:any-of` alternatives (one signature map
+cannot carry both: a load error). Each look at a control is now `present`
+(visible and enabled), `disabled` (visible, not enabled) or nothing; an
+ENABLED look wins at once, otherwise the LAST look's state at the window's
+end decides — so a control disabled while its form loads and enabled a
+moment later is `present`, one rendered then taken away is `absent`, one
+that arrives disabled and stays so is `disabled`. The verdicts: a refusal
+class accepts the answer its signature names (`absent` for
+`:element-absent`, `disabled` for `:element-disabled`), the other answer
+is a CLASS MISMATCH (refused the wrong way), `present` is an ESCALATION
+whatever the class. A SHOWN check that sees the control disabled is a
+MATCH, reported `shown, disabled`: a control disabled for an allowed user
+is ordinary (a Save button on an empty form), and since derived checks
+never act, "disabled by state" cannot be told from "wrongly refused" —
+only an absent control is a broken entitlement. A disabled refusal needs
+its own witness: it is DEMONSTRATED only when some allowed type's shown
+check saw the same control ENABLED in this run (finding it proves the
+locator, not that the disabling is about who is looking); otherwise it is
+`VACUOUS (no allowed user saw it enabled)`, never a failure.
+
+What the two browser backends report, measured (Chrome 157, Playwright
+1.50): a control with the native `disabled` attribute, one inside a
+`<fieldset disabled>`, a disabled `<input>` — not enabled on BOTH. A
+control with `aria-disabled="true"` and no native disabled state — enabled
+on WebDriver (its "Is Element Enabled" reads the native HTML state only),
+NOT enabled on Playwright (its `isEnabled` counts `aria-disabled` too).
+The two backends differ BY DESIGN: each keeps its own framework's meaning
+of "enabled", and ShiftLefter does not paper over it (Chair, 11-15; the
+errata entry is sl-d5c4 in `docs/INSTALL-TIERS.md` § Errata, with the
+measured table, why neither is wrong, and the ways out). A project that
+needs one answer declares `:element-disabled` only for controls the app
+disables natively, or tests on one backend. A live test pins the
+difference as it stands.
+
+**A page nobody is allowed on (S22).** `"Retired" #{}` loads, and gives a
+denial check for every type. No declared type is ever let in, so the page
+itself is never seen — its landmark is the author's say-so; what exists is
+an ADDRESS, and the claim "every type we have is refused here" is what the
+checks make. Every such check carries the label, verbatim: `match (only
+the refusal was seen: no user type is let in here)`. They still count as
+demonstrated denials. "Nobody" means nobody we have: a type this project
+cannot log in as (a super-admin whose password the test environment does
+not hold) is the uncomfortable case the empty set hides; declaring such a
+type without a login is sl-unzo.
+
+**Pages declared not checked (S20).** A page the matrix cannot reach cold
+— Checkout needs a cart, Confirm needs a draft — would be a permanent
+UNMEASURED warning, which teaches people to ignore warnings. Say so in the
+file instead:
+
+```clojure
+:not-checked {"Confirm" "needs a draft; no cold door"}
+```
+
+The page must be a declared intent, the reason a non-blank string, and a
+page under both `:allowed` and `:not-checked` is a load error. No check is
+planned, no warning is printed, and every surface names the page and the
+reason in the bounds (`pages declared not checked (reason in source):
+Confirm (needs a draft; no cold door)`). It is the inverse of the warning:
+the limit is in source where a reader of the file sees it. Reaching such a
+page through its state (a recipe to run first) is the contracts work of
+0.6; when it lands, delete the line and add the page to `:allowed`.
+
+**An app that logs the user out when it refuses (S21).** Some apps end
+the session on a forbidden request — by design (treating it as tampering)
+or by accident, the commoner case: the server answers a refused request
+with "not signed in" (401) instead of "forbidden" (403) and the front
+end's blanket handler wipes the token. Such a run is RED and counts no
+denial: after the first refusal every later check reads "refused", the
+type's remaining allowed pages are broken entitlements, and its closing
+proof fails, so every match is `VACUOUS (session lost during the run)`.
+Nothing is built for it; the report says enough to recognize it — the
+vacuous clause names the bracket and what was checked between: `member:
+session lost during the run — somewhere after Editor [proved] and before
+Settings [failed]; checked since: Admin, Reports, Nav.admin`. An author
+who sees every check after the first denial read "refused" will know. A
+refusal kind that declares it ends the session (`:ends-session true`) is a
+later, additive key.
+
+A page can move on while its controls are looked for (a delayed redirect).
+At the last look of a page's controls the page's own recognition is
+checked again: address and landmark, or address alone. If it no longer
+holds, every one of those checks is `page lost: …`, an unclassified cell
+that credits neither denial nor escalation. **Limit (errata, sl-t7l1):** a
+page that re-renders while its controls are looked for, and keeps its
+address and landmark, cannot be detected; that window counts. A page with
+no landmark is checked by its address alone.
+
+### Verdicts, proving pages, vacuous
+
+Each named visit is judged against the expectation:
+
+| Expected | Seen | Verdict |
+|---|---|---|
+| allowed | let in | match |
+| allowed | a refusal | BROKEN ENTITLEMENT (fail) |
+| class X | refusal X (or X in a declared set) | match |
+| class X | refusal Y | CLASS MISMATCH (fail) — declare both if both are acceptable |
+| class X | let in | ESCALATION (fail) — the finding |
+| any | unclassified | UNCLASSIFIED (fail, counted apart) |
+| control refused (`:denied/absent`) | absent / present | match / ESCALATION |
+| control refused (`:denied/disabled`, S16) | disabled / present | match (demonstrated only when some allowed type saw it enabled; else vacuous) / ESCALATION |
+| control refused, either class | the other of absent / disabled | CLASS MISMATCH (fail) — a set of the two classes accepts both |
+| control shown (`:present`) | present / disabled / absent | match / match (`shown, disabled`) / BROKEN ENTITLEMENT (fail) |
+
+A denial check for a logged-in type counts only if the same browser, in
+the same run, was LET INTO a PROVING PAGE: a page that type is allowed on,
+at landmark grade, where every anonymous type is refused. The proof that
+the login took is the difference between two checks already in the plan;
+nothing is declared per user. Each type's checks run as a BRACKET: a
+proving page first, its denial and control checks, its remaining allowed
+pages, a proving page last (a type with one proving page visits it again).
+Refused at the first — the login did not take — or the last — the session
+was lost — makes that allowed check fail, and the type's MATCHING denials
+are then VACUOUS by name: never a pass, never counted as demonstrated, and
+never the reason the run is red (it is red already). A failing result is
+never relabeled: an escalation, class mismatch or unclassified visit in
+such a session keeps its verdict, fails the run, and its line carries the
+caveat (`→ ESCALATION (never seen logged in)`). Vacuous is a label that
+explains why some denials were not counted; it never decides an exit code.
+
+A type with a login and NO proving page is a PLANNING ERROR — exit 2
+before any browser opens, the dry run printing the same (a type that is a
+gap known before the run, above, is its gap line instead):
+
+```
+expectations error: user type :auditor has a login but no proving page on web — Dashboard would prove it: add :landmark to the intent — a denial of a user never shown to be logged in proves nothing (glossary/subjects.edn:14)
+```
+
+The fix is one `:landmark` on one page that logged-in users reach and the
+anonymous visitor does not (one such page serves every type allowed on
+it); or, when no anonymous type is declared on the instance, declaring
+one. An app whose every page is public (login only adds controls) cannot
+be checked this way yet — a control as proof is a later addition. There is
+no floor: zero of eight demonstrated is exit 0 with the headline saying
+so.
+
+### The console result
+
+Printed on stderr after the ordinary run summary, inside the last setup
+group before its `:stop` (the app is still up), or after the one suite:
+
+```
+derived denials (run, inside setup group "conduit"):
+  bounds: …                                   ← what the matrix does NOT measure, first; its last line the scope line (S25)
+  sessions (type · instance · result):
+    visitor   web       anonymous browser (0.4 s)
+    member    web       logged in by ":member/alice logs in" (2.1 s)
+  checks (page/element · subject · expected · seen · verdict), in session order:
+    Editor           visitor  :denied/redirect  refused :denied/redirect at 0.3 s, settled 0.8 s → match
+    Nav.newArticle   visitor  :denied/absent    absent (on Home, watched 5.0 s after settle) → match (corroborated by member)
+    Editor           member   :allowed          let in (landmark) at 0.6 s, settled 1.1 s → match  [proves first]
+    Nav.newArticle   member   :present          present (on Editor, visible after 0.0 s) → match
+    …
+  unclassified:
+    Reports · visitor — matched nothing declared; the browser was at /error, no declared landmark visible
+  summary: page denials demonstrated: 4 of 4; 0 vacuous · control denials demonstrated: 2 of 2 · allowed: 6 of 6 let in; controls shown: 2 of 2
+  failed: escalation 0 · broken entitlement 0 · class mismatch 0 · unclassified 0 · logins failed 0
+  not measured: unobserved 0 · logins unobserved 0 · aborted 0 · unprovisionable 0
+  settle: 500 ms · a refused control is watched 5.0 s after its page settles
+```
+
+The headline is a ratio of PAGE denials; control denials are a second
+ratio, never mixed into the first, and count only corroborated refusals —
+the rest are named: `control denials demonstrated: 0 of 2; 2 absent, not
+corroborated (no user was shown Nav.newArticle, Nav.settings)`, or, when
+the control appeared for its user later than the absence was looked for,
+`(Nav.settings: looked until 5.0 s after the page settled; the control
+appeared 6.4 s after it for member)` (possible only with a deadline above
+the 5 s watch). Each ratio's denominator is the PLAN's count — the same number
+on every run — and checks whose session never ran (a failed login, an
+unprovisionable type, a session aborted before them) are named: `0 of 4;
+0 vacuous; 2 unobserved; 2 not run`. The last three lines are labeled
+for what they list: what FAILED (exit 1), what was NOT MEASURED (exit 4,
+`unprovisionable` apart, which is a count), the settle time. `--dry-run`
+prints the plan instead (nothing opens). Before the
+matrix opens a browser one line says so — `derived denials: running the
+matrix (14 checks, 2 sessions)…` — because the ordinary summary now prints
+after it. The matrix runs on every live run of a project with an
+expectations file, a narrowed run included; `--skip-denials` is the way
+out (below).
+
+### The record, the three reports, the skip flag
+
+The console block is a VIEW. The record is the `:matrix` section of the
+run's data, and the console, the HTML section and the JUnit suite are all
+built from that one structure, so they cannot disagree. Its every key and
+value is the `denials-record` topic; in short:
+
+- **`--edn`.** The record rides the summary form of the scope the matrix
+  ran in (the last `setup.clj` group, or the one classic suite) as
+  `:matrix`, with `:status :ran`, the bounds, the timing, every session
+  and how it logged in, every check with what was seen and its verdict and
+  marks, and `:result` (the counts and the matrix's own `:exit-code`). The
+  form's `:run/exit-code` FOLDS the matrix in; the scenarios' own code is
+  `:run/scenario-exit-code` beside it, so a reader tells the halves apart
+  without arithmetic. A dry run carries the same shape with `:status
+  :planned` and no run half. The console block still goes to stderr under
+  `--edn`.
+- **`--html`.** A "Derived denials" section after the features: the
+  status, the headline, the BOUNDS first, the sessions, then a grid of
+  pages (a row per page, a column per user type, each cell the verdict in
+  words and color over what was expected; a failing or unclassified cell
+  says what was seen) and a second grid of controls, kept apart. Nothing
+  interactive.
+- **`--junit-xml`.** One extra suite, `derived denials`: a test case per
+  session (`login · member`; a failed login is a `<failure
+  type="unprovisioned">`) and per check (`Editor · visitor`,
+  `Nav.newArticle · member`; a failing verdict is a `<failure>` typed by
+  the verdict with the console's line as its message; unobserved is an
+  `<error>`; vacuous, not reached and not corroborated are `<skipped>`
+  with the reason). The bounds ride as suite properties
+  (`denials.bounds.unmeasured` …). So a run that exits 1 on an escalation
+  or a wrong password is red on the build page too.
+- **`sl run --skip-denials`** runs the scenarios alone: no check is
+  planned or run, no browser opens for the matrix, and every surface says `matrix skipped
+  by filter (--skip-denials)` — the console line, `:matrix {:status
+  :skipped :reason :filter}` in the stream, the JUnit suite reduced to one
+  skipped case carrying that text, the HTML section one sentence. Per run,
+  never a config key; a narrowed run without it still runs the matrix. The
+  expectations file and the glossaries are still read and validated in
+  full, the proving-page rule included: a planning error there stops the
+  run, exit 2, with the flag as without it.
+- **When the matrix's group never reached its checks** (its `:start`
+  threw, planning failed, a halt skipped it) the record is `:status
+  :not-run` with the reason; on the stream it is a supplementary form
+  after the group forms, since no executed summary exists to carry it.
+- **When the application is dead** — nothing listens on its address, or
+  the driver itself has died — a visit reads `UNOBSERVED`: a navigation the
+  browser itself reports as refused (`net::ERR_CONNECTION_REFUSED` and its
+  kin, on either backend; a page-load timeout) is the same observation
+  failure the navigation step classifies, never a verdict about the app.
+  Nothing is demonstrated, nothing is a finding: the headline says
+  `page denials demonstrated: 0 of 4; 0 vacuous; 4 unobserved`, the JUnit
+  cases are `<error type="unobserved">`, exit 4. A login the app never
+  answered reads the same (`UNOBSERVED (the app never answered the login
+  …)`, the row's `:class :observation`, exit 4) — a wrong password is
+  still `UNPROVISIONED (fails the run)`, exit 1. A page the app SERVED —
+  a 404, a 500, a blank shell — is an answer and stays classified or
+  unclassified as before.
+- **The scope line** is the last bounds line on every surface, verbatim
+  (ruling S25): `Page and control level. It shows what the page offers
+  each user, not what the server would do if asked. It does not yet test
+  whether one user can reach another user's data, and it does not test the
+  API.`
+- **When the executor itself throws** inside a session (not an observation
+  failure — those are `UNOBSERVED` visits), that session's row is
+  `ABORTED` naming the error and the check in flight, its matches so far
+  do not count (`VACUOUS (session aborted before its proof closed)`), the
+  matrix goes on to the next session, and the run exits 4: the measurement
+  was never made. A throw outside any session is `:status :aborted` on the
+  record, the same exit. Either way the scenarios' reports are written in
+  full.
+
+### Exit code
+
+The matrix's own code folds into the run's, worst wins (2 > 4 > 1 > 0):
+
+- **2** — a user type with a login and no proving page (a type this release can run), a type listed for a control on a page that denies it, or a `:wears` type whose session is on an interface whose adapter cannot attach a costume (planning errors, like every other mistake in the expectations file: nothing runs, scenarios included).
+- **1** — any escalation, broken entitlement (a page refused to its user, or a control not shown to one), class mismatch or unclassified visit (the caveat of an unproven session does not soften it); or a declared login that failed (`UNPROVISIONED`).
+- **4** — a visit the browser could not observe (the app never answered the navigation, or its transport died mid-visit), a login the app never answered, or a session the executor's own throw ended (`ABORTED`): a degraded measurement, like an unobserved scenario — nothing was found, and the runner is intact.
+- **0** — everything else. Vacuous matches, unprovisionable types, controls not reached, absences not corroborated, unmeasured pages and a matrix skipped by `--skip-denials` never move it by themselves.
+
+---
+
+## The Derived-Denials Record
+
+The `denials` topic says what the matrix does. This one says what it
+WRITES: the `:matrix` section of the run's data, key by key, every value
+each key may take, what each means, and which combinations occur. Nothing
+here is to be inferred: a value not in these tables does not exist in this
+release, and a test holds every table to the code that emits it.
+
+### Where the record rides
+
+- **The `--edn` stream.** On a live run, on the summary form of the scope
+  the matrix ran in — the LAST selected `setup.clj` group, or the one
+  classic suite — as `:matrix`. That form's `:run/exit-code` folds the
+  matrix's verdict in. On a dry run, on the one form that carries the plan
+  (the group summary of a single-declared-group project; the invocation
+  aggregate when the project declares more than one group), with
+  `:status :planned`. When the matrix's group never reached its checks, a
+  supplementary form `{:run/id … :group … :matrix {:status :not-run …}}`
+  after the group forms (it carries no `:run/exit-code`: it is not a
+  summary).
+- **The HTML report.** The island's `:summary` carries the same map; the
+  "Derived denials" section is rendered from it.
+- **The JUnit file.** The `derived denials` suite is rendered from it: one
+  test case per session and per check, the bounds as suite properties.
+- **The console.** The `derived denials (run …)` block is rendered from it.
+- **In process.** `shiftlefter.runner.core/execute!` returns it as
+  `:matrix` on the result (classic path) or on the group's entry under
+  `:groups`.
+
+One shape for every path. A dry run and a live run differ by `:status`
+and by the run half being present or absent — never by the shape of a key.
+
+### Which half failed
+
+A run's `:run/exit-code` is the worst of two verdicts: the scenarios' and
+the matrix's. The record keeps them readable apart, without arithmetic:
+
+| Question | Key |
+|---|---|
+| Did the scenarios pass? | `:run/scenario-exit-code` on the summary form (0, 1 or 4) — present only when `:matrix` is `:ran` or `:aborted`, the cases where the fold could differ; absent means `:run/exit-code` is the scenarios' alone |
+| Did the matrix pass? | `[:matrix :result :exit-code]` (0, 1 or 4), or `:status :aborted` (4) |
+| The run as a whole? | `:run/exit-code`, `:run/status` |
+
+`:run/status` gains no value: 0 is `:passed`, 1 `:failed`, 4 `:degraded`,
+as before. `:counts` is the scenarios' alone; no matrix check is ever a
+scenario.
+
+### The envelope
+
+<!-- values: status -->
+| `:status` | When | Carries |
+|---|---|---|
+| `:planned` | `sl run --dry-run` | the plan half |
+| `:ran` | a live run executed the matrix | the plan half and the run half |
+| `:skipped` | `sl run --skip-denials` | `:reason :filter`, `:text` |
+| `:not-run` | the matrix's setup group never reached its checks (its `:start` or planning failed, a halt skipped it, it did not run) | `:reason`, `:text` |
+| `:aborted` | the executor threw OUTSIDE any session (a session that dies is a row of its own, see `:sessions`) | the plan half, `:reason :exception`, `:text` |
+
+`:group` — the `setup.clj` group the matrix runs or would run inside (a
+string), `nil` on the classic path (no `setup.clj`).
+
+<!-- values: reason -->
+| `:reason` | With `:status` | Meaning |
+|---|---|---|
+| `:filter` | `:skipped` | `--skip-denials` was given |
+| `:group-did-not-run` | `:not-run` | the group never started |
+| `:group-skipped` | `:not-run` | a halt or an abort skipped the group before it started |
+| `:group-planning-failed` | `:not-run` | the group's `:start` threw or its scenarios failed planning |
+| `:exception` | `:aborted` | the executor threw before any result was recorded |
+
+`:text` — the sentence the console prints for the same fact. An `:aborted`
+record also carries `:error`, `:class` and `:frames` (the same shape as a
+session's `:aborted`, below) for the throw that ended the matrix outside
+any session.
+
+The plan half: `:group :bounds :timing :sessions :pages :controls :checks
+:summary :gaps :warnings :errors`. The run half: a session's `:status` past
+`:planned` with its `:login` / `:unprovisioned` / `:unprovisionable` /
+`:aborted`; a check's `:seen`, `:verdict` and marks; `:result`.
+
+### `:bounds`
+
+What the matrix does NOT measure — first on every surface. Names are the
+project's own (region names, subject types), so the values are open:
+
+| Key | Value |
+|---|---|
+| `:regions-no-door` | regions with no `:location` on any web instance (never visited) |
+| `:components-no-door` | components (no door by design) |
+| `:unmeasured` | pages with a door that `:allowed` never mentions — warned, never a failure |
+| `:not-checked` | `[{:page :reason}]`, in file order — pages the author declared no check for, each with its reason in source (`:not-checked {"Checkout" "needs a cart; no cold door"}`, ruling S20); no check, no warning; printed on every surface as `pages declared not checked (reason in source)` |
+| `:no-allowed-type` | pages declared `#{}` — every type denied; each denial check there carries `:nobody-let-in true` (S22) |
+| `:address-only` | `[{:page :interface}]` — pages recognized by address alone (no landmark; cannot prove) |
+| `:underivable-no-instance` | regions whose only door is parametric — no checks |
+| `:unprovisionable` | subject types this release cannot run where they are declared: no session anywhere, or a session that is a gap known before the run (`:auth :costume`, a `:wears` layer, a recipe acting as a wearing persona), in type order |
+| `:no-proving-page` | the sessions with a login and no proving page that are gaps (above) — for any other type it is a planning error before any record exists, so the entries here are always gap types |
+| `:interfaces` | the web instances the plan enumerated over |
+| `:interface-sentence`, `:object-sentence` | the two bounds sentences, verbatim: what interface is probed (web; the API is not) and the object level (not tested until the object axis builds) |
+| `:flash-sentence` | what the matrix does not check, verbatim: `The matrix does not check for flashes: a page seen before its refusal is recorded when it is seen, and seeing none proves nothing; flash checks belong in explicit regression tests.` |
+| `:scope` | the scope line, verbatim and the same on every surface — the last bounds line: `Page and control level. It shows what the page offers each user, not what the server would do if asked. It does not yet test whether one user can reach another user's data, and it does not test the API.` |
+| `:circumstance` | the config's canonical circumstance map with its `:id`, or `nil` |
+
+### `:timing`
+
+Per instance, `{:deadline-ms :interval-ms :settle-ms :quiet-ms :sources}` —
+the values the run used (or, on a dry run, would use): the verification
+deadline a shown check looks to, the look interval, the settle time a
+visit must hold an answer for, and the quiet period a refused control is
+watched for after its page settles (sl-20ek: a constant, 5000, never from
+config). `:sources` names the config rung each of the first three came
+from.
+
+### `:sessions`
+
+One row per user type × instance that declares a `:session`, in declared
+order, plus one row per type with no session anywhere. Keys: `:subject`,
+`:interface` (`nil` for a type with no session), `:auth` and `:wears` as
+declared, `:status`, and the one of `:login` / `:unprovisioned` /
+`:unprovisionable` / `:aborted` the status calls for.
+
+<!-- values: session-status -->
+| `:status` | Meaning | Carries |
+|---|---|---|
+| `:planned` | a dry run; nothing opened | — |
+| `:provisioned` | the browser was opened and, for a recipe, the recipe passed | `:login` |
+| `:unprovisioned` | the declared login failed — the run fails (exit 1), unless the app never answered it or its browser could not be started (`:class :observation`: exit 4, like an unobserved visit) | `:unprovisioned {:kind :recipe :step :error :class :stage}` (`:step` for a macro only; `:stage :launch` when the browser itself never started) |
+| `:unprovisionable` | this release cannot log the type in; counted by name, never a failure | `:unprovisionable {:kind}` |
+| `:aborted` | the executor threw inside this session (not an observation failure) — exit 4; the matrix went on to the next session | `:aborted {:error :class :frames :at}` |
+
+<!-- values: login-kind -->
+| `:login :kind` | Meaning | Other keys |
+|---|---|---|
+| `:anonymous` | a fresh browser, `:auth :none` | `:ms` — the time to open it |
+| `:macro` | the declared recipe macro ran and passed | `:recipe` (the macro's name), `:ms`, `:instance` (the instance it logged in on) |
+| `:fn` | the declared login FUNCTION (`{:fn my.ns/login}`) was called with the fresh browser and returned without throwing (sl-tf6n) | `:recipe` (the symbol, as a string), `:ms`, `:instance` |
+
+<!-- values: unprovisionable-kind -->
+| `:unprovisionable :kind` | Meaning |
+|---|---|
+| `:costume` | `:auth :costume` — the costume layer arrives in 0.5.9 (sl-tewr) |
+| `:costume-layer` | a `:wears` layer, beside any login — the costume layer arrives in 0.5.9 (sl-tewr); or the login recipe acts as a persona that wears a costume, with `:persona` and `:wears` naming it (the matrix opens only fresh browsers) |
+| `:undeclared` | a `:session` with none of the above |
+| `:no-session` | the type declares no session on any instance |
+
+A dry run's record already marks a session that is a gap known before the
+run (`:auth :costume`, a `:wears` layer, a recipe acting as a wearing
+persona) `:unprovisionable` with the kind the run will give it (sl-pr19).
+
+A failed `:fn` login is `:unprovisioned {:kind :fn :recipe :error}` — the
+function threw (its message), or the symbol resolved to nothing — with
+`:class` as for a macro when the throw carries a class or is a driver
+answer the app never gave (`:observation`, exit 4).
+
+`:unprovisioned :class` is the failing step's error class when the step
+carried one — absent when the recipe did not bind at all:
+
+<!-- values: error-class -->
+| `:unprovisioned :class` | Meaning | The row reads |
+|---|---|---|
+| `:observation` | the app never answered the step (a navigation refused by the network, a dead driver): nothing about the app was observed; with `:stage :launch`, the login's browser could not be started at all (a capability provisioning failure: the driver missing or the wrong version) | `UNOBSERVED (the app never answered the login …)` or `UNOBSERVED (the browser could not be started …)`, `<error type="unobserved">`, exit 4 |
+| `:assertion` | the app answered and the step's expectation missed (a wrong password: the welcome never came) | `UNPROVISIONED (fails the run)`, `<failure type="unprovisioned">`, exit 1 |
+| `:sut` | the app answered with an error of its own | `UNPROVISIONED (fails the run)`, exit 1 |
+
+`:aborted :at` is `{:page :subject}` or `{:control :subject}` — the check
+in flight when the throw came, absent when the session died before its
+first check. `:aborted :frames` is the top of the throw's stack, at most
+eight `{:class :method :line}` frames (`:line` `nil` when unknown), with
+ShiftLefter's own frames never trimmed away: when none of the top eight is
+a `shiftlefter.*` class, the first one that is follows them. Read the
+class and the first `shiftlefter.*` frame: ShiftLefter's own code there is
+a framework bug to file, not an environment to rerun. A WebDriver
+session's `:aborted :drivers` is `[{:capability :driver-port :driver-pid
+:driver-alive?}]`: its own ChromeDriver at the moment of the abort, read
+before the close. A session that died with "invalid session id" while its
+ChromeDriver was `:driver-alive? false` lost its driver, not its page. A session the run's
+interrupt reached before it started carries `:frames []` and says so in
+`:error`. The session's results judged so far ride `:checks` with every
+match `:vacuous :session-aborted`.
+
+### `:gaps`
+
+The gaps known BEFORE the run (sl-pr19): one entry per subject type and
+reason, in check order, `{:subject :interfaces :kind :checks}` — the web
+instances it is enumerated on and how many of the plan's checks it costs
+(revisits not counted) — plus `:wears`, and `:recipe :persona` for a login
+recipe that acts as a costume-wearing persona. Every surface says each
+one as soon as it is seen: a `derived denials warning:` line at planning
+(dry run and live, before any browser), a line under each summary and in
+the HTML report — `3 checks not run: :reviewer wears a costume
+(:reviewer-jacket); the costume layer arrives in 0.5.9`. A gap never
+moves the exit code; its JUnit login case is `<skipped>`. `[]` when none.
+
+<!-- values: gap-kind -->
+| `:kind` | Meaning |
+|---|---|
+| `:costume` | `:auth :costume` — the costume layer arrives in 0.5.9 |
+| `:costume-layer` | a `:wears` layer, or a recipe acting as a wearing persona — the costume layer arrives in 0.5.9 |
+| `:no-session` | the type declares no session on any instance |
+
+### `:pages` and `:controls`
+
+The matrix table, pages and controls apart (as the counts are). A page
+line: `{:page :recognition :landmark :any? :allowed :denied}`; a control
+line: `{:control :any? :allowed :denied}`. `:allowed` is the declared
+types in declared order; `:any?` says the line was `:any`; `:denied` is
+`[{:subject :expected :interface}]`, one entry per distinct refusal the
+line's checks expect.
+
+<!-- values: recognition -->
+| `:recognition` | Meaning |
+|---|---|
+| `:landmark` | every door of the page has a `:landmark` binding on its instance — a let-in visit can prove a login |
+| `:address-only` | the page is recognized by address alone — a weaker grade that cannot prove |
+
+### `:checks`
+
+Every check of the plan, in session order (types in declared order,
+instances sorted; a logging-in session's checks bracketed by its proving
+pages). Keys on every check: `:check`, `:subject`, `:interface`,
+`:expected`, `:expected-from`, `:expected-at`. A page check adds `:page`
+and `:door` (the path opened); a control check adds `:control` and
+`:on-page` (the page it is looked for on; `nil` when the type is allowed
+nowhere). `:proves` and `:revisit` when they apply. After a run: `:seen`,
+`:verdict`, and the marks that apply.
+
+<!-- values: check -->
+| `:check` | What is expected | Derived from |
+|---|---|---|
+| `:allowed` | the page recognized (`:expected :allowed`) | the type is in the page's `:allowed` set |
+| `:denial` | a refusal class or a set of them | every other type at a page |
+| `:shown` | the control rendered (`:expected :present`) | the type is in the control's `:allowed` set |
+| `:refusal` | the element class (`:denied/absent` or the project's) | every other type at a control |
+
+`:expected` is `:allowed`, `:present`, one declared denial class
+(`:denied/redirect`) or a set of them (a `:cells` row that declared a set).
+
+<!-- values: expected-from -->
+| `:expected-from` | Meaning |
+|---|---|
+| `:allowed` | the `:allowed` line (an allowed or shown check) |
+| `:cell` | a `:cells` row naming this page or control and type |
+| `:default` | the file's `:default :expect` |
+| `:subject-default` | the type's entry in `:defaults` (pages only) |
+| `:element-default` | the file's `:default :element` (controls only) |
+
+`:expected-at` — the line of the expectations file the expectation came
+from (`nil` when the file carries no positions).
+
+<!-- values: proves -->
+| `:proves` | Meaning |
+|---|---|
+| `:first` | the session's opening proof: let in here means the login took |
+| `:last` | the session's closing proof: let in here means the session survived |
+
+`:revisit true` — the closing visit of a session with one proving page: the
+same identity again, judged, excluded from every count. Absent otherwise.
+
+`:nobody-let-in true` — on every denial check of a page whose `:allowed` is
+`#{}` (S22): no declared type is ever let in, so the page itself is never
+seen; the claim is about an ADDRESS. Every view prints the label `only the
+refusal was seen: no user type is let in here` after the verdict. The
+check still counts as a demonstrated denial when it matches. Absent
+otherwise.
+
+#### `:seen`
+
+What the browser showed.
+
+<!-- values: outcome -->
+| `:outcome` | Meaning | Other keys |
+|---|---|---|
+| `:named` | the visit was named by the settle rule (or the control was looked for) | `:answer`; a page visit: `:grade`, `:first-seen-ms`, `:settled-ms`, `:looks`, `:first-url`, `:last-url`, and `:flash {:landmark-seen-at :refusal-first-seen-at}` (ms from the visit's start) only when a visit named as a refusal was seen let in (or showing its landmark under a refusal, sl-i5a2) at an earlier look — what was seen, never how long the page was shown, and never a failure; a control: `:on-page`, `:visible-after-ms` (in ms from the page settle — every control on a page is looked for together, on that one clock: for `:present` when it was first seen enabled; for `:disabled` when it was first seen rendered; `nil` when absent), `:window-ms`, `:page-settled-ms`, `:looked-for-ms` (the time of its last look, from the settle), `:cycle-ms` (the longest poll cycle of the page's controls: every time above is good to about that) |
+| `:unclassified` | the deadline passed with nothing named | `:unclassified {:reason …}`, `:elapsed-ms`, `:on-page` for a control |
+| `:not-reached` | the control was never looked for: its page refused this type, or there was no page | `:reason`, `:text`, `:on-page`, `:refusal` (the class seen) |
+| `:unobserved` | the browser's transport died mid-visit | `:error` |
+
+<!-- values: answer -->
+| `:answer` | Meaning |
+|---|---|
+| `:let-in` | the page was recognized (address and landmark) |
+| `:present` | the control was visible and enabled at some look within the window — an enabled look wins at once |
+| `:disabled` | the control was visible at the window's end and the browser reported it NOT enabled at every look that found it (S16): rendered, grayed out. The backend's own `enabled?`: the native disabled state on both backends; an `aria-disabled="true"` element reads disabled on Playwright and enabled on WebDriver — by design, each framework's own meaning (errata sl-d5c4) |
+| `:absent` | the control was not visible at the window's end (never, or taken away) |
+
+Or a declared denial class (`:denied/redirect`): its signature matched.
+The rule for a control (Tower's pin P3 on sl-tf6n): any enabled look →
+`:present` at once; otherwise the LAST look's state at the window's end.
+
+<!-- values: grade -->
+| `:grade` | Meaning |
+|---|---|
+| `:landmark` | the landmark was seen — this let-in can prove a login |
+| `:address-only` | recognized by address alone |
+
+<!-- values: unclassified-reason -->
+| `:unclassified :reason` | Meaning | Other keys |
+|---|---|---|
+| `:nothing-declared` | no answer was ever seen | `:url` — where the browser was |
+| `:never-settled` | answers came and went; none held a settle time | `:seen [{:at :answer}]` — the changes (an `:answer` of `{:landmark-and-refusal <class>}` is a look that showed both, sl-i5a2) |
+| `:ambiguous-element` | a landmark or control matched two or more elements — the glossary's mistake, never read as absent (sl-jmks) | `:text` — the reference and the count |
+| `:observation-failed` | a look at a landmark or control failed — a reference the resolver could not read, a driver answer that is not "no such element" (a Playwright timeout included, sl-59jn), a node stale at every look; never read as absent (sl-b2fz) | `:text` — the reference and what failed |
+| `:landmark-and-refusal` | the page's own landmark AND an in-page refusal were both showing, at the page's door, and that held a settle time: never a demonstrated denial and never an escalation (sl-i5a2) | `:refusal` — the class that matched; `:url` — where the browser was; `:text` — `the page's landmark and refusal <class> were both showing` |
+| `:page-lost` | the page a control group was looked for on no longer passed its own recognition (address and landmark, or address alone) at the group's last look; the window is discarded, crediting neither denial nor escalation (sl-t7l1) | `:url` — where the browser was; `:text` — the page and the address |
+
+<!-- values: not-reached-reason -->
+| `:not-reached :reason` | Meaning |
+|---|---|
+| `:no-page` | the type is allowed nowhere, so there is no page to look on |
+| `:no-door` | the page to look on has no address on this instance |
+| `:refused` | the page refused this type (`:refusal` says how) |
+
+#### `:verdict` and the marks
+
+<!-- values: verdict -->
+| `:verdict` | Meaning | Exit |
+|---|---|---|
+| `:match` | what was seen is what was expected | 0 |
+| `:escalation` | a denial expected, let in — or a control expected absent, present | 1 |
+| `:broken-entitlement` | allowed, refused — or a control expected shown, absent | 1 |
+| `:class-mismatch` | a refusal of another declared kind | 1 |
+| `:unclassified` | nothing named by the deadline | 1 |
+| `:unobserved` | the transport died | 4 |
+| `:not-reached` | the control was never looked for | 0 |
+
+<!-- values: vacuity-reason -->
+| `:vacuous` / `:caveat` | Meaning |
+|---|---|
+| `:never-seen-logged-in` | the session's opening proof did not match: the login was never shown to have taken |
+| `:session-lost` | the closing proof did not match: the session did not survive the run (the `:vacuous-by` entry says where, S21) |
+| `:session-aborted` | the executor's throw ended the session before its proof closed |
+| `:nobody-saw-it-enabled` | a refusal control seen DISABLED that no allowed type's shown check saw enabled in this run (S16, pin P2): finding it proved the locator, not that the disabling is about who is looking |
+
+`:vacuous` is on a MATCH of a session that failed its proof: the result
+came back looking fine and does not count. `:caveat` is on a FAILING
+result of the same session: the verdict stands (a failure is never
+relabeled), with the note that the user was never shown to be logged in.
+Allowed and shown checks carry neither. `:nobody-saw-it-enabled` is the one
+vacuity that is not about the session: it is on a disabled match alone.
+
+`:corroborated {:by [types]}` — on a matching refusal. For an ABSENCE: the
+types whose shown check saw the same control rendered (enabled or
+disabled — either proves the locator), on the same instance, within the
+window the absence was looked through. For a DISABLED match: the types
+whose shown check saw the same control ENABLED, any time in the run. Only
+a corroborated refusal is a demonstrated control denial.
+
+<!-- values: not-corroborated-reason -->
+| `:not-corroborated :reason` | Meaning | Other keys |
+|---|---|---|
+| `:nobody-shown` | no type's shown check for this control matched in this run | — |
+| `:late` | some type saw the control, but later than this absence was looked for | `:text` — "looked until 5.0 s after the page settled; the control appeared 6.4 s after it for member" (only with a deadline above the 5 s watch, sl-20ek) |
+
+### Which combinations occur
+
+| `:check` | `:expected` | `:seen :answer` | `:verdict` |
+|---|---|---|---|
+| `:allowed` | `:allowed` | `:let-in` | `:match` |
+| `:allowed` | `:allowed` | a class | `:broken-entitlement` |
+| `:denial` | class X or a set | X, or a member of the set | `:match` |
+| `:denial` | class X | another class Y | `:class-mismatch` |
+| `:denial` | any | `:let-in` | `:escalation` |
+| `:shown` | `:present` | `:present` | `:match` |
+| `:shown` | `:present` | `:disabled` | `:match` — shown, disabled (a Save button on an empty form; pin P1) |
+| `:shown` | `:present` | `:absent` | `:broken-entitlement` |
+| `:refusal` | an element class accepting `:absent` (`{:element-absent true}`) | `:absent` | `:match`, with `:corroborated` or `:not-corroborated` |
+| `:refusal` | an element class accepting `:disabled` (`{:element-disabled true}`) | `:disabled` | `:match`, with `:corroborated` or `:vacuous :nobody-saw-it-enabled` |
+| `:refusal` | an element class | the other of `:absent` / `:disabled` | `:class-mismatch` — refused the wrong way (a set of classes, or `:any-of`, accepts both) |
+| `:refusal` | an element class | `:present` | `:escalation` |
+| any | any | `:seen :outcome :unclassified` | `:unclassified` |
+| `:shown` or `:refusal` | any | `:seen :outcome :not-reached` | `:not-reached` |
+| any | any | `:seen :outcome :unobserved` | `:unobserved` |
+
+`:vacuous` appears only with `:match` on a `:denial` or `:refusal` check;
+`:caveat` only with a failing verdict; `:corroborated` and
+`:not-corroborated` only on a `:refusal` with `:match`; `:proves` only on
+an `:allowed` check of a logging-in session; `:nobody-let-in` only on a
+`:denial` check.
+
+### `:summary` and `:result`
+
+`:summary` is the plan's counts, on every status that has a plan:
+`:cells` (checks counted, the revisit excluded), `:allowed-checks`,
+`:denial-checks`, `:element-checks` (shown and refusal together),
+`:control-shown-checks`, `:exception-cells` (denials a human graded by a
+row or a per-subject default), `:unmeasured`, `:not-checked`,
+`:underivable-no-instance`, `:unprovisionable`, `:address-only-pages`.
+
+`:result` is the run's numbers, `:ran` only:
+
+| Key | Value |
+|---|---|
+| `:page-denials` | `{:of :demonstrated :vacuous :unobserved :not-run}` — `:of` is the PLAN's count, the same on every run (sl-tf6n); demonstrated = matching, not vacuous; unobserved = the app never answered (counted apart, never a finding); not-run = planned checks whose session never ran (unprovisioned, unprovisionable, aborted before them) |
+| `:control-denials` | `{:of :demonstrated :not-corroborated :present :not-reached :vacuous :unobserved :not-run}` — `:of` the plan's; demonstrated = matching AND corroborated (an absence vouched for by a sighting, or a disabled control some allowed type saw enabled) |
+| `:not-corroborated-by` | `[{:element :interface :reason :text}]` |
+| `:controls-shown` | `{:of :shown :not-run}` — `:of` the plan's; a shown check seen disabled counts as shown |
+| `:allowed` | `{:of :let-in :not-run}` — `:of` the plan's; not-run = planned allowed checks whose session never ran |
+| `:failures` | `{:escalation :broken-entitlement :class-mismatch :unclassified :unobserved}` — non-vacuous failing verdicts by kind |
+| `:vacuous-by` | `[{:subject :interface :reason …}]` — one per (type, instance, reason); a `:session-lost` entry adds `:proved-at` (the opener's page), `:failed-at` (the closer's) and `:since` (the pages and controls checked between them, in order — S21: what an app that logs out on refusal would have spoiled); a `:nobody-saw-it-enabled` entry adds `:control` |
+| `:unprovisioned`, `:aborted` | session counts by status |
+| `:unprovisionable` | how many TYPES have an `:unprovisionable` session row — the dry run's count of the same types |
+| `:logins-unobserved` | how many of the `:unprovisioned` were logins the app never answered (`:class :observation`) |
+| `:exit-code` | the matrix's own verdict: 4 when any visit was unobserved, any login unobserved or any session aborted; else 1 when a login failed or any non-vacuous check carries a failing verdict; else 0 |
+
+### `:warnings` and `:errors`
+
+The plan's own, as the planning stage reports them: each
+`{:type :message :def-site …}`. `:errors` is always `[]` on a record —
+a plan with errors is exit 2 before any record exists.
+
+### How the record grows
+
+Three paths, all additive; none changes an existing key's meaning or type:
+
+1. a new MEMBER of a documented set (a new refusal kind's answer, a new
+   verdict) — a new row in its table, in the same commit (the drift test
+   holds the table to the code, both ways);
+2. a new optional KEY on a check or a session (a label, a note) — absent
+   until it applies;
+3. a new KEY in `:bounds` (a new thing the matrix declares it does not
+   measure).
+
+A consumer reads the keys it knows and skips the rest; an unknown value in
+a documented set means a newer release wrote the record. No key is ever
+repurposed (the REPORTS.md rule).
 
 ---
 
@@ -1833,7 +3470,7 @@ _Verbatim from `examples/svo-demo/sl/glossary/subjects.edn`._
 
 ### Macro registry (INI)
 
-Domain actions are MACROS, not interface verbs: "logs in" is a contraction of several interface steps (fill, fill, click) wearing a domain name, authored as data in an INI registry and invoked from Gherkin with a trailing ` +` provenance marker (`When Alice logs in +`). Enable via `:runner {:macros {:enabled? true :registry-paths [...]}}`. The match is fixed text today (no subject/argument parameterization — named-argument macros are roadmapped); never declare a domain action as a glossary verb, which types a word nothing can run.
+Domain actions are MACROS, not interface verbs: "logs in" is a contraction of several interface steps (fill, fill, click) wearing a domain name, authored as data in an INI registry and invoked from Gherkin with a trailing ` +` provenance marker (`When Alice logs in +`). Enable via `:runner {:macros {:enabled? true :registry-paths [...]}}`. The match is fixed text today (no subject/argument parameterization — named-argument macros are roadmapped); never declare a domain action as a glossary verb, which types a word nothing can run. A macro call works in a Scenario Outline and in a Background before one; a row value may be part of the call (`When :user/alice tops up by <n> +` needs one macro for each value of `n`), but it does not reach the macro's own steps.
 
 _Verbatim from `examples/svo-demo/sl/macros/login.ini`._
 
@@ -1945,7 +3582,7 @@ _Verbatim from `examples/06-nested-parent-anchored/sl/glossary/intents/rating.ed
 
 ### Feature: intent refs and nested addresses
 
-Built-in steps driving the parent-anchored intents above. Note the single-quoted literals (double quotes are reserved) and that no selector ever appears in step text.
+Built-in steps driving the parent-anchored intents above. Note the single-quoted literals (double quotes are reserved) and that no selector ever appears in step text. Two collection levels — an indexed instance that is itself a collection root, then an index and an element inside it, as in example 05's `Thread.post[1].comment[2].author` — are the promised depth on both browser backends; deeper addresses resolve by the same walk but are incidental: unpromised, unasserted.
 
 _Verbatim from `examples/06-nested-parent-anchored/sl/features/catalog.feature`._
 
@@ -1991,6 +3628,79 @@ Feature: Login page
     And :user clicks {:css "button[type='submit']"}
     Then :user should see 'Welcome, alice!'
     And :user should be on '/dashboard'
+```
+
+### Expectations: derived denials
+
+Who is allowed where, declared once in `sl/expectations.edn` beside the config: the refusal classes and their signatures, the `:allowed` map keyed by page and `Page.control`, the pages declared `:not-checked` with a reason, and the `:cells` that override a default. The run derives every denial from it and checks each one in a browser as each user type (`sl agent-doc denials`; the record, `sl agent-doc denials-record`).
+
+_Verbatim from `examples/09-derived-denials/sl/expectations.edn`._
+
+```edn
+;; Who is allowed where on the access fixture (sl-93gh; slice two of
+;; sl-nmrc, sl-tf6n: the disabled control and the pages declared not checked).
+;;
+;; Not here, on purpose: Members.archive (aria-disabled, no native disabled
+;; state — the control the two browser backends read differently, sl-d5c4);
+;; a live test declares it in a copy to pin today's divergence.
+{:expectations/version 1
+
+ :default {:expect :denied/redirect
+           :element :denied/absent}
+
+ :denial-classes
+ {;; SHORT form: "Login is showing". Every type is allowed on Login, so the
+  ;; guard (being shown P is never a refusal of P) is what keeps those
+  ;; visits from reading as refusals.
+  :denied/redirect  {:desc "sent to the login page"
+                     :signatures {:web {:region-visible "Login"}}}
+  ;; Short form again; Forbidden is open to everyone too.
+  :denied/forbidden {:desc "sent to the separate forbidden page"
+                     :signatures {:web {:region-visible "Forbidden"}}}
+  :denied/inline    {:desc "same address, the page's own chrome, an access error in the middle"
+                     :signatures {:web {:region-visible "AccessError"}}}
+  :denied/absent    {:desc "the control is not rendered"
+                     :signatures {:web {:element-absent true}}}
+  ;; S16: rendered, and the browser reports it not enabled
+  :denied/disabled  {:desc "the control is rendered, greyed out"
+                     :signatures {:web {:element-disabled true}}}}
+
+ :allowed
+ {"Home"      :any
+  "Login"     :any
+  "Forbidden" :any
+  "Members"   #{:user :admin}
+  "Admin"     #{:admin}
+  "Reports"   #{:admin}
+  "Preview"   #{:user :admin}
+  "Late"      #{:user :admin}
+  "Retired"   #{}
+
+  ;; controls in the shared nav
+  "Nav.members" #{:user :admin}
+  "Nav.admin"   #{:admin}
+  "Nav.logout"  #{:user :admin}
+  "Nav.login"   #{:guest}
+  ;; controls on an owned page
+  "Members.audit"  #{:admin}
+  "Members.invite" #{:admin}
+  "Late.export"    #{:admin}}
+
+ ;; S20: pages no check is planned for, the reason in source. Confirm is
+ ;; reached only through state (a draft); Restless and Stuck end
+ ;; unclassified on purpose — a live test adds each to :allowed to produce
+ ;; that verdict.
+ :not-checked
+ {"Confirm"  "needs a draft; no cold door"
+  "Restless" "flips forever; the unclassified case is made on purpose by a test"
+  "Stuck"    "never arrives; the unclassified case is made on purpose by a test"}
+
+ :cells
+ [{:region "Admin"   :subject :user            :expect :denied/forbidden}
+  {:region "Retired" :subject #{:user :admin}  :expect :denied/forbidden}
+  {:region "Reports" :subject #{:guest :user}  :expect :denied/inline}
+  ;; S16: the invite button is rendered for user, disabled
+  {:element "Members.invite" :subject :user :expect :denied/disabled}]}
 ```
 
 ### Run-level orchestration: setup.clj
@@ -2117,7 +3827,7 @@ source.
 #### Adapters
 
 - `:etaoin` — provides `:shiftlefter.browser.protocol/IBrowser`
-- `:playwright` — provides `:shiftlefter.browser.protocol/IBrowser` (not bundled — add com.microsoft.playwright/playwright {:mvn/version "1.50.0"} to your deps.edn, or drop the resolved jars in sl/lib/; see docs/INSTALL-TIERS.md)
+- `:playwright` — provides `:shiftlefter.browser.protocol/IBrowser` (not bundled — add com.microsoft.playwright/playwright {:mvn/version "1.65.0"} to your deps.edn, or drop the resolved jars in sl/lib/; see docs/INSTALL-TIERS.md)
 
 #### Verbs
 
@@ -2133,14 +3843,24 @@ source.
 - frame `:at-exactly` — schema (not a step): S is on exactly O — O: literal URL
   - bind with: `:alice should be on exactly '/dashboard?tab=1'`
 
-##### `:capture` — Observe an element's text and bind its declared shape's named groups
+##### `:capture` — Observe an element's text or the page address and bind the pattern's named groups
 
+- frame `:address` — schema (not a step): S captures the page address matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address`
+  - bind with: `:alice captures the page address matching /(?<articleAddress>\/article\/.+)/`
+- frame `:decoded-parameter` — schema (not a step): S captures the decoded page address parameter NAME matching MATCH — args `:name` (literal or `{binding}`), `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-parameter-decoded`
+  - bind with: `:alice captures the decoded page address parameter 'q' matching /(?<q>.*)/`
 - frame `:default` — schema (not a step): S captures O
   - bind with: `:alice captures Checkout.total`
+- frame `:fragment` — schema (not a step): S captures the page address fragment matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-fragment`
+  - bind with: `:alice captures the page address fragment matching /(?<anchor>.*)/`
 - frame `:matching` — schema (not a step): S captures O matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings)
   - bind with: `:alice captures {:id "total"} matching /(?<amount>[0-9.]+)/`
+- frame `:parameter` — schema (not a step): S captures the page address parameter NAME matching MATCH — args `:name` (literal or `{binding}`), `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-parameter`
+  - bind with: `:alice captures the page address parameter 'tab' matching /(?<tab>.*)/`
+- frame `:path` — schema (not a step): S captures the page address path matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:page-address-path`
+  - bind with: `:alice captures the page address path matching /(?<articlePath>\/article\/.+)/`
 
-##### `:clear` — Clear input field contents
+##### `:clear` — Empty an input field so the page hears about it (an input event fires, as when a person deletes the text)
 
 - frame `:default` — schema (not a step): S clears O
   - bind with: `:alice clears {:id "search"}`
@@ -2165,9 +3885,9 @@ source.
 - frame `:to` — schema (not a step): S drags O to TARGET — args `:target`
   - bind with: `:alice drags {:id "card"} to {:id "done-column"}`
 
-##### `:fill` — Enter text into an input field
+##### `:fill` — Replace the field's text with the given value
 
-- frame `:with` — schema (not a step): S fills O with VALUE — args `:value` (literal or `{binding}`)
+- frame `:with` — schema (not a step): S fills O with VALUE — args `:value` (literal or `{binding}`) — note: the two browser backends type differently: WebDriver empties the field with real key presses and then sends a key event per character; Playwright sets the value with one input event and no key events (use `types … into` for per-character key events on both)
   - bind with: `:alice fills {:id "email"} with 'alice@example.com'`
 
 ##### `:hover` — Hover the mouse over an element (delegates to the move-to kernel op)
@@ -2205,7 +3925,7 @@ source.
 - frame `:invisible` — schema (not a step): S does not see O
   - bind with: `:alice should not see {:id "error"}`
 
-##### `:press` — Press a single keyboard key; the key is the object
+##### `:press` — Press a single keyboard key — to the focused element, or the page when nothing is focused; the key is the object
 
 - frame `:default` — schema (not a step): S presses O — O: key name (closed W3C KeyboardEvent.key set) or quoted single character
   - bind with: `:alice presses Enter`
@@ -2242,9 +3962,9 @@ source.
   - bind with: `:alice should see {:id "link"} with attribute 'href' equal to '/home'`
 - frame `:count` — schema (not a step): S sees COUNT O — args `:count`
   - bind with: `:alice should see 3 {:css ".row"} elements`
-- frame `:disabled` — schema (not a step): S sees O disabled
+- frame `:disabled` — schema (not a step): S sees O disabled — note: the two browser backends differ on an aria-disabled control (WebDriver: the native HTML state; Playwright: also aria-disabled) — docs/INSTALL-TIERS.md § Errata, sl-d5c4
   - bind with: `:alice should see {:id "submit"} disabled`
-- frame `:enabled` — schema (not a step): S sees O enabled
+- frame `:enabled` — schema (not a step): S sees O enabled — note: the two browser backends differ on an aria-disabled control (WebDriver: the native HTML state; Playwright: also aria-disabled) — docs/INSTALL-TIERS.md § Errata, sl-d5c4
   - bind with: `:alice should see {:id "submit"} enabled`
 - frame `:matching` — schema (not a step): S sees O matching MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings)
   - bind with: `:alice should see {:id "total"} matching /\d+ items/`
@@ -2273,8 +3993,17 @@ source.
 
 ##### `:switch-window` — Switch to another browser window or tab
 
+- frame `:address-contains` — schema (not a step): S switches to the window whose address contains TEXT — args `:text` (literal or `{binding}`) — implicit object `:window`
+  - bind with: `:alice switches to the window whose address contains '/panel'`
+- frame `:address-matches` — schema (not a step): S switches to the window whose address matches MATCH — args `:match` (`/regex/`, or `Intent.element` for its declared `:shape`; `(?<name>...)` produces `{name}` bindings) — implicit object `:window`
+  - bind with: `:alice switches to the window whose address matches /#\/(settings|login)?$/`
 - frame `:default` — schema (not a step): S switches to the next window — implicit object `:window`
   - bind with: `:alice switches to the next window`
+
+##### `:type` — Append text with one key event per character (typeahead, masked inputs)
+
+- frame `:into` — schema (not a step): S types VALUE into O — args `:value` (literal or `{binding}`)
+  - bind with: `:alice types 'ada' into {:id "search"}`
 
 ##### `:wait` — Pause until a condition is met or a duration elapses
 
@@ -2296,6 +4025,11 @@ source.
 - `:([\w./-]+) accepts the alert` → `:accept-alert`/`:default` `(type :web)`
 - `:([\w./-]+) captures ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:capture`/`:default` `(type :web)`
 - `:([\w./-]+) captures ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\}) matching (/.+/|[^\s/]\S*)` → `:capture`/`:matching` `(type :web)`
+- `:([\w./-]+) captures the decoded page address parameter ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\}) matching (/.+/|[^\s/]\S*)` → `:capture`/`:decoded-parameter` `(type :web)`
+- `:([\w./-]+) captures the page address fragment matching (/.+/|[^\s/]\S*)` → `:capture`/`:fragment` `(type :web)`
+- `:([\w./-]+) captures the page address matching (/.+/|[^\s/]\S*)` → `:capture`/`:address` `(type :web)`
+- `:([\w./-]+) captures the page address parameter ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\}) matching (/.+/|[^\s/]\S*)` → `:capture`/`:parameter` `(type :web)`
+- `:([\w./-]+) captures the page address path matching (/.+/|[^\s/]\S*)` → `:capture`/`:path` `(type :web)`
 - `:([\w./-]+) clears ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:clear`/`:default` `(type :web)`
 - `:([\w./-]+) clicks ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:click`/`:default` `(type :web)`
 - `:([\w./-]+) dismisses the alert` → `:dismiss-alert`/`:default` `(type :web)`
@@ -2333,6 +4067,9 @@ source.
 - `:([\w./-]+) switches to frame ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:switch-frame`/`:into` `(type :web)`
 - `:([\w./-]+) switches to the main frame` → `:switch-frame`/`:main` `(type :web)`
 - `:([\w./-]+) switches to the next window` → `:switch-window`/`:default` `(type :web)`
+- `:([\w./-]+) switches to the window whose address contains ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\})` → `:switch-window`/`:address-contains` `(type :web)`
+- `:([\w./-]+) switches to the window whose address matches (/.+/|[^\s/]\S*)` → `:switch-window`/`:address-matches` `(type :web)`
+- `:([\w./-]+) types ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\}) into ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:type`/`:into` `(type :web)`
 - `:([\w./-]+) waits (\d+(?:\.\d+)?) seconds?` → `:wait`/`:duration` `(type :web)`
 - `:([\w./-]+) waits for ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\})` → `:wait`/`:for-element` `(type :web)`
 - `:([\w./-]+) waits for ([A-Z][A-Za-z0-9_-]*(?:\.[a-z][A-Za-z0-9_-]*(?:\[-?\d+\]|\[\*\])?)+|\{[^}]+\}) to show ('(?:[^']|'')+'|\{[A-Za-z][A-Za-z0-9]*(?:\.[A-Za-z][A-Za-z0-9]*)*\})` → `:wait`/`:for-text` `(type :web)`

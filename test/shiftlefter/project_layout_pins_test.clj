@@ -14,17 +14,21 @@
    that file. Prose cells stay prose.
 
    Three checks per pin: the file exists; the range is inside the file; the
-   anchor occurs within the range. A fourth check closes the guard hole: a
+   anchor occurs within the FIRST `anchor-window` (5) lines of the range
+   (sl-s4w0) — a range starts at what it names, a leading comment or
+   docstring line or four allowed. A fourth check closes the guard hole: a
    bare `path:digits` pin with no anchor is refused, so no unguarded pin can
    be added later.
 
    Flap-proof by construction: pure reads of committed files (docs/, src/,
    bin/, release/ are all in the public export's allowlist, so this
-   hard-asserts everywhere), no timing, no environment. It reds only when a
-   cited range no longer contains its anchor — which is exactly drift — and
-   a line shift that keeps the anchor inside the range passes. The failure
-   message names the row, the pin, and the nearest line where the anchor
-   DOES occur, so the remedy is a re-pin, never a hunt."
+   hard-asserts everywhere), no timing, no environment. It reds when a cited
+   range no longer STARTS at its anchor — which is exactly drift. Before
+   sl-s4w0 it asked only that the anchor sit somewhere inside the range, so
+   a range that slid until its anchor was at the bottom edge passed: 17
+   pins had drifted that way unseen. The failure message names the row, the
+   pin, and the line where the anchor DOES occur, so the remedy is a re-pin,
+   never a hunt."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
@@ -68,6 +72,12 @@
         claimed-heads (set (map #(second (re-find #"^(`[^`]+`)" %)) claimed))]
     (vec (remove claimed-heads (re-seq bare-pin-re row)))))
 
+(def anchor-window
+  "sl-s4w0: the anchor's first occurrence must be in the range's first this
+   many lines — the measured honest maximum was 4 lines of leading comment
+   or docstring (5 lines counting the anchor's own)."
+  5)
+
 (defn check-pin
   "nil when the pin holds, else a one-line problem naming the fix.
    `read-lines` is (fn [path] -> vector of lines or nil) — injected so the
@@ -79,8 +89,15 @@
         (> to n)
         (str path ":" from "-" to " is past the end of the file (" n " lines)")
 
-        (some #(str/includes? % anchor) (subvec lines (dec from) to))
+        (some #(str/includes? % anchor) (subvec lines (dec from) (min to (+ (dec from) anchor-window))))
         nil
+
+        (some #(str/includes? % anchor) (subvec lines (dec from) to))
+        (let [at (+ from (first (keep-indexed (fn [i l] (when (str/includes? l anchor) i))
+                                              (subvec lines (dec from) to))))]
+          (str path ":" from "-" to " has `" anchor "` " (- at from) " lines in (line " at
+               ") — a range starts at what it names (at most " (dec anchor-window)
+               " leading lines); re-pin to start at or just above line " at))
 
         :else
         (let [hits (keep-indexed (fn [i l] (when (str/includes? l anchor) (inc i))) lines)]
@@ -140,6 +157,19 @@
     (testing "a bare pin with no anchor is a guard hole and is refused"
       (is (some #(str/includes? % "unanchored pin `src/shiftlefter/sieve/store.clj:9,20-33`") problems)
           (pr-str problems)))
+    (testing "sl-s4w0: a range that slid until its anchor sat at the bottom
+              edge is drift, named with the line to re-pin to"
+      (let [fake-setup (vec (concat (repeat 759 "(stuff)") ["(defn lint-setups"] (repeat 30 "  body")))
+            problems (appendix-problems {"src/shiftlefter/runner/setup.clj" fake-setup}
+                                        (str "## Verification appendix\n| lints | "
+                                             "`src/shiftlefter/runner/setup.clj:745-767` (`lint-setups`) |\n"))]
+        (is (= ["[lints] src/shiftlefter/runner/setup.clj:745-767 has `lint-setups` 15 lines in (line 760) — a range starts at what it names (at most 4 leading lines); re-pin to start at or just above line 760"]
+               problems))))
+    (testing "sl-s4w0: up to four leading lines are allowed"
+      (let [fake (vec (concat [";; a" ";; b" ";; c" ";; d" "(defn x"]))]
+        (is (= [] (appendix-problems {"f.clj" fake} "## Verification appendix\n| c | `f.clj:1-5` (`defn x`) |\n")))
+        (is (= 1 (count (appendix-problems {"f.clj" (into [";; e"] fake)}
+                                           "## Verification appendix\n| c | `f.clj:1-6` (`defn x`) |\n"))))))
     (testing "a pin that holds is silent"
       (is (not-any? #(str/includes? % "events.clj") problems)))
     (testing "a missing file is named"

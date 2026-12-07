@@ -18,6 +18,13 @@
    parser just produces a flat `:path`. At most one `[*]` per address (single-`[*]`
    MVP boundary — see `_docs/active/intent-addressing-nesting.md` §11).
 
+   Depth (sl-w4eq, 2026-10-22): two collection levels with indexes and
+   post-index elements (`UserManagement.accounts[-1].logins[-1].ip`) are the
+   promised contract — asserted in the unit suite and by the locator
+   playground's self-check on both browser backends. Deeper addresses resolve
+   by the same walk (no cap, no warning) but are incidental: unpromised,
+   unblocked, unasserted.
+
    ## Naming Conventions
 
    - Intent names: PascalCase (starts with uppercase)
@@ -39,7 +46,8 @@
    (parse-intent-ref \"invalid\")
    ;; => {:error {:type :intent/invalid-reference ...}}
    ```"
-  (:require [shiftlefter.intent.loader :as loader]
+  (:require [shiftlefter.browser.url-match :as url-match]
+            [shiftlefter.intent.loader :as loader]
             [clojure.spec.alpha :as s]
             [clojure.string :as str]))
 
@@ -80,19 +88,52 @@
                          "or a nested address like Intent.collection[n].element")
            :input ref-str}})
 
+(def ^:private overflow
+  "The index of a segment whose `[n]` does not fit a long (sl-nemg b,
+   Astra's sl-r4eg): never read as no index."
+  ::overflow)
+
 (defn- parse-index
-  "Parse an index capture string into nil | int | :all."
+  "Parse an index capture string into nil | int | :all, or `overflow` when
+   the digits do not fit a long — `parse-long` answers nil there, which is
+   exactly the value an OMITTED index has, so `Page.row[99999999999999999999]`
+   used to read as `Page.row` and a count took the whole collection."
   [index-str]
   (cond
     (nil? index-str) nil
     (= "*" index-str) :all
-    :else (parse-long index-str)))
+    :else (or (parse-long index-str) overflow)))
 
 (defn- parse-segment
-  "Parse one `name[idx]?` token into `{:name :index}`, or nil if malformed."
+  "Parse one `name[idx]?` token into `{:name :index}` (plus `:written`, the
+   index exactly as spelled, kept only for a zero index's message), or nil
+   if malformed."
   [token]
   (when-let [[_ nm index-str] (re-matches segment-pattern token)]
-    {:name nm :index (parse-index index-str)}))
+    (let [index (parse-index index-str)]
+      (cond-> {:name nm :index index}
+        (and (int? index) (zero? index)) (assoc :written index-str)))))
+
+(defn- zero-index
+  "sl-zg4q (Chair, section G): `[0]` — and `[-0]`, `[00]`, every spelling
+   that reads as zero — names no member, so it is a malformed reference,
+   refused at planning (exit 2), never read at the look. Same type and
+   rule as the look's own refusal (`shiftlefter.browser.intent`), which
+   stays as the backstop."
+  [ref-str written]
+  {:error {:type :intent/zero-index
+           :message (str ref-str ": index [" written "] is invalid — intent indices are "
+                         "1-based: [1] is the first, [-1] the last")
+           :input ref-str
+           :index written}})
+
+(defn- index-overflow
+  [ref-str]
+  {:error {:type :intent/invalid-reference
+           :message (str "Invalid intent reference: \"" ref-str "\" — an index must fit "
+                         Long/MIN_VALUE " to " Long/MAX_VALUE
+                         "; a larger one is never read as no index")
+           :input ref-str}})
 
 (defn parse-intent-ref
   "Parse an intent reference string into `{:intent :path :raw}`.
@@ -106,7 +147,8 @@
            :path  [{:name <lowercase> :index nil|int|:all} ...]   ; >= 1 segment
            :raw   <ref-str>}}
    - {:error {:type :intent/invalid-reference ...}}    on a malformed reference
-   - {:error {:type :intent/multiple-wildcards ...}}   on >1 `[*]` (single-[*] MVP)"
+   - {:error {:type :intent/multiple-wildcards ...}}   on >1 `[*]` (single-[*] MVP)
+   - {:error {:type :intent/zero-index ...}}           on `[0]` / `[-0]` (sl-zg4q)"
   [ref-str]
   (if-not (and (string? ref-str) (not (str/blank? ref-str)))
     (invalid-ref ref-str)
@@ -120,6 +162,12 @@
           (cond
             (some nil? segments)
             (invalid-ref ref-str)
+
+            (some #(= overflow (:index %)) segments)
+            (index-overflow ref-str)
+
+            (some :written segments)
+            (zero-index ref-str (some :written segments))
 
             (> (count (filter #(= :all (:index %)) segments)) 1)
             {:error {:type :intent/multiple-wildcards
@@ -192,6 +240,20 @@
 ;; Static path validation (browser-free; for SVO :unknown-object)
 ;; -----------------------------------------------------------------------------
 
+(defn shape-only-element-error
+  "The error for using an element that has no locator on `interface` (an
+   empty binding — `{:bindings {:web {}}}`) as something to find: it only
+   declares a :shape, which the capture steps read (sl-b6dg)."
+  [intent-name element-name interface]
+  {:type :shape-only-element
+   :message (str intent-name "." element-name " has no " (name interface) " locator (its "
+                 (name interface) " binding is empty): it only declares a :shape, which a capture"
+                 " step reads (`matching " intent-name "." element-name "`). A step that finds"
+                 " an element cannot use it; give it a locator to click or read it")
+   :segment element-name
+   :intent intent-name
+   :interface interface})
+
 (defn validate-path-static
   "Statically validate a parsed multi-segment reference against the loaded
    schema, WITHOUT a browser. Walks the path: the intent must be known; each
@@ -237,7 +299,18 @@
             ;; Terminal element: confirm a binding exists for this interface.
             terminal?
             (let [r (loader/get-binding intents cur nm interface)]
-              (when (:error r)
+              (cond
+                ;; sl-b6dg: an element with an EMPTY binding on this
+                ;; interface and a :shape is a readable with no locator —
+                ;; the capture steps read its shape (`matching Url.token`),
+                ;; but nothing can find it to click or read. Said here, at
+                ;; planning, with the way out, instead of a bare
+                ;; "Map locator has no valid selector key" at the step.
+                (and (:ok r) (= {} (:ok r)))
+                (shape-only-element-error cur nm interface)
+
+                :else
+                (when (:error r)
                 (let [err (:error r)]
                   (cond-> {:type (if (= :intent/no-binding-for-interface (:type err))
                                    :no-binding-for-interface
@@ -246,7 +319,7 @@
                            :segment nm
                            :intent cur}
                     (:available-interfaces err)
-                    (assoc :available-interfaces (:available-interfaces err))))))
+                    (assoc :available-interfaces (:available-interfaces err)))))))
 
             :else
             {:type :unknown-segment
@@ -309,24 +382,48 @@
 
    Returns nil when valid, else {:type <kind> :message <human-readable>} where
    :type is :unknown-intent | :no-location | :no-location-for-interface
-   (callers use it to attach did-you-mean suggestions, sl-q81m)."
-  [intents intent-name interface]
-  (let [location (loader/get-location intents intent-name)]
-    (cond
-      (not (loader/known-intent? intents intent-name))
-      {:type :unknown-intent
-       :message (str "Unknown intent \"" intent-name "\"")}
+   (callers use it to attach did-you-mean suggestions, sl-q81m).
 
-      (nil? location)
-      {:type :no-location
-       :message (str "Intent \"" intent-name "\" declares no :location")}
+   opts (sl-ltlf): `{:navigation? true}` — the caller means to NAVIGATE to
+   the location, so a parametric :path (`/article/:slug`) is one more
+   failure, `:parametric-path`: nothing fills the parameter (no capture-fed
+   spelling until the data plane, 0.6); navigation to such a region is by
+   affordance. Without the opt a parametric path is valid — the region
+   assertion matches it segment-wise."
+  ([intents intent-name interface]
+   (validate-location-static intents intent-name interface nil))
+  ([intents intent-name interface {:keys [navigation?]}]
+   (let [location (loader/get-location intents intent-name)
+         path (get-in location [interface :path])]
+     (cond
+       (not (loader/known-intent? intents intent-name))
+       {:type :unknown-intent
+        :message (str "Unknown intent \"" intent-name "\"")}
 
-      (nil? (get-in location [interface :path]))
-      {:type :no-location-for-interface
-       :message (str "Intent \"" intent-name "\" :location has no :path for "
-                     "interface " interface)}
+       (nil? location)
+       {:type :no-location
+        :message (str "Intent \"" intent-name "\" declares no :location")}
 
-      :else nil)))
+       (nil? path)
+       {:type :no-location-for-interface
+        :message (str "Intent \"" intent-name "\" :location has no :path for "
+                      "interface " interface)}
+
+       (and navigation? (url-match/parametric-path? path))
+       (let [params (url-match/path-params path)]
+         {:type :parametric-path
+          :path path
+          :params params
+          :message (str "Intent \"" intent-name "\" :location :path " (pr-str path)
+                        (if (seq params)
+                          (str " has parameter" (when (next params) "s") " "
+                               (str/join ", " (map str params)) " that nothing fills")
+                          " ends in a splat, which names a region, not a page")
+                        " — navigation to a parametric region is by affordance "
+                        "(click the link that leads there); 'should be on "
+                        intent-name "' still asserts the region")})
+
+       :else nil))))
 
 (defn located-intents
   "Names of loaded intents whose :location carries a :path for `interface` —
@@ -334,6 +431,18 @@
   [intents interface]
   (filterv #(some? (get-in (loader/get-location intents %) [interface :path]))
            (:intents intents)))
+
+(defn join-base
+  "THE join of an interface's `base-url` and an app path (\"/admin\"):
+   trailing slashes of the base stripped, the path appended — exactly one
+   slash at the join, and a base's own path segment KEPT (\"http://h/app\" +
+   \"/admin\" → \"http://h/app/admin\"). A nil or blank base gives the path
+   unchanged. `resolve-location` assembles with it, and so does the
+   derived-denials matrix, both to navigate to a door and to judge the
+   address it lands on (sl-5tam: judging against the bare door read a page
+   mounted under a base path as left)."
+  [base-url path]
+  (str (str/replace (str base-url) #"/+$" "") path))
 
 (defn resolve-location
   "Resolve a named-location ref to a full URL: the interface's `base-url` plus
@@ -382,4 +491,53 @@
                 " — set [:interfaces " interface " :config :base-url]"))
 
       :else
-      {:ok (str (str/replace base-url #"/+$" "") path)})))
+      {:ok (join-base base-url path)})))
+
+(defn resolve-location-with-params
+  "The rider (sl-ltlf, from the derived-denials groom sl-64yh R4):
+   `resolve-location` with the path's `:name` parameters filled from
+   `params`, a keyword-keyed map — the pure assembly a fixture (setup.clj
+   handing back a created article's slug) or, later, the data plane will
+   feed PROGRAMMATICALLY. There is NO Gherkin spelling for it; the
+   capture-fed spelling waits for the data plane (0.6).
+
+   Values are inserted VERBATIM via `str` — no percent-encoding; that is
+   the caller's job (the matcher's ruled deferral valve). A trailing `*`
+   takes `(:* params)` when present, else is dropped (the region root). A
+   key present with a nil value counts as filled (empty segment).
+
+   Returns {:ok url} — the same join as `resolve-location`, the pattern's
+   own slashes kept — or the 4-arity's errors, plus
+   `{:error {:type :intent/unfilled-path-params :missing [:slug] :path … }}`
+   when a `:name` has no entry in `params`."
+  [intents intent-name interface base-url params]
+  (let [base (resolve-location intents intent-name interface base-url)]
+    (if (:error base)
+      base
+      (let [path    (get-in (loader/get-location intents intent-name) [interface :path])
+            missing (vec (remove #(contains? params %) (url-match/path-params path)))]
+        (if (seq missing)
+          {:error {:type :intent/unfilled-path-params
+                   :message (str "Intent \"" intent-name "\" :location :path " (pr-str path)
+                                 " has unfilled parameter" (when (next missing) "s") " "
+                                 (str/join ", " (map str missing)))
+                   :missing missing :path path
+                   :intent intent-name :interface interface}}
+          ;; sl-xk4v (Warden 0.5.8): the segments are classified as
+          ;; matching classifies them (url-match/path-segments: trailing
+          ;; slashes stripped), so `/docs/*/` fills its splat as `/docs/*`
+          ;; does; the slashes the pattern was written with come back after.
+          (let [segs     (url-match/path-segments path)
+                trailing (if (= "/" (url-match/normalize-path path))
+                           ""
+                           (subs path (count (url-match/normalize-path path))))
+                last-i   (dec (count segs))
+                filled   (keep-indexed
+                          (fn [i seg]
+                            (cond
+                              (and (= "*" seg) (= i last-i)) (some-> (:* params) str)
+                              (re-matches #":[A-Za-z][A-Za-z0-9_-]*" seg)
+                              (str (get params (keyword (subs seg 1))))
+                              :else seg))
+                          segs)]
+            {:ok (str (str/replace base-url #"/+$" "") "/" (str/join "/" filled) trailing)}))))))

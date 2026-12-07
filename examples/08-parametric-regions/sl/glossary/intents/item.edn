@@ -1,0 +1,11 @@
+;; Item — ONE item's page. A PARAMETRIC region: `:id` is exactly one non-empty
+;; segment, so /playground/items/7 and /playground/items/42 are both on Item,
+;; while /playground/items (the list) and /playground/items/7/edit are not.
+;;
+;; Nothing in a feature file fills :id. A feature reaches an Item the way a
+;; user does — by clicking the link that leads there — and `should be on Item`
+;; then asserts the region of a URL nobody typed. `opens the browser to Item`
+;; is a planning error that names this file (see ../../counterexample/).
+{:intent "Item"
+ :location {:web {:path "/playground/items/:id"}}
+ :elements {:heading {:bindings {:web {:css "[data-testid='heading']"}}}}}

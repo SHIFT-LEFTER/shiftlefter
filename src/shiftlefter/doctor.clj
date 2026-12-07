@@ -36,11 +36,14 @@
             [clojure.spec.alpha :as s]
             [clojure.spec.gen.alpha :as sgen]
             [clojure.string :as str]
+            [cheshire.core]
+            [clojure.java.io]
             [shiftlefter.adapters.registry :as adapters]
             [shiftlefter.browser.chrome :as chrome]
             [shiftlefter.config.user :as user]
             [shiftlefter.project-context :as project-context]
             [shiftlefter.config :as config]
+            [shiftlefter.readiness :as ready]
             [shiftlefter.runner.reporter :as reporter]))
 
 ;; -----------------------------------------------------------------------------
@@ -361,6 +364,82 @@
                                   (str/join ", " (map (comp :adapter second) gated))))))))))
 
 ;; -----------------------------------------------------------------------------
+;; Probe: :base-url-families — which loopback family a :base-url answers on
+;; (sl-xiur, Conduit F8). The JVM resolves a hostname to a list and dials the
+;; FIRST address only; a dev server bound to one family alone (ng serve on
+;; [::1]) is then "down" to a setup.clj probe and fine to the browser. Doctor
+;; dials every address once, through the same resolution the readiness
+;; helper uses, and says which answered. Mixed = WARN (the F8 shape); all or
+;; none = OK (nothing listening at pre-flight time is normal — the server is
+;; started before the run, not before doctor).
+;; -----------------------------------------------------------------------------
+
+(defn- family-reach-line
+  "One sentence per interface: what its :base-url host resolves to and which
+   of those addresses answered."
+  [{:keys [interface url bad remote port addresses]}]
+  (let [who (str (name interface) " " url " — ")
+        lits (fn [coll] (str/join " and " (map :literal coll)))
+        answered (filter :answers? addresses)
+        refused  (remove :answers? addresses)]
+    (cond
+      bad (str who "not a URL doctor can dial (" bad ")")
+      remote (str who "not probed: " remote " is not a loopback host (doctor dials this machine only)")
+      (empty? addresses) (str who "host does not resolve")
+      (empty? answered) (str who "nothing listening now on " (lits addresses)
+                             " (start it before the run)")
+      (empty? refused) (str who "answers on " (lits answered))
+      :else (str who "answers on " (lits answered) " only (" (lits refused)
+                 " refused); the JVM dials " (:literal (first addresses)) " first — a"
+                 " setup.clj probe should use shiftlefter.readiness/wait-for or a"
+                 " literal address (the browser tries both and is unaffected)"
+                 (when port "")))))
+
+(defn- probe-base-url-families [{:keys [project-context]}]
+  (if (or (nil? project-context)
+          (= :defaults (:config-source project-context)))
+    (result :base-url-families :skip
+            :message "no project config — no :base-url configured here")
+    (let [{:keys [status] :as loaded}
+          (config/load-config-safe {:project-context project-context})]
+      (if (= :error status)
+        (result :base-url-families :skip
+                :message "project config unreadable — diagnose with `sl orient`")
+        (let [targets (keep (fn [[iface-name iface-cfg]]
+                              (when-let [u (get-in iface-cfg [:config :base-url])]
+                                [iface-name u]))
+                            (sort-by (comp name key)
+                                     (config/get-interfaces (:config loaded))))]
+          (if (empty? targets)
+            (result :base-url-families :skip
+                    :message "no interface configures a :base-url")
+            (let [reports (mapv (fn [[iface-name url]]
+                                  (-> (try
+                                        ;; sl-bfmd (c): loopback hosts only —
+                                        ;; doctor makes no outbound connection,
+                                        ;; and a remote host's families are not
+                                        ;; the loopback question this answers
+                                        (let [{:keys [host]} (ready/parse-target url)]
+                                          (if (ready/loopback-host? host)
+                                            (ready/probe url {:connect-timeout-ms 500})
+                                            {:remote host :addresses []}))
+                                        (catch clojure.lang.ExceptionInfo e
+                                          {:bad (ex-message e) :addresses []}))
+                                      (assoc :interface iface-name :url url)))
+                                targets)
+                  mixed? (some (fn [{:keys [addresses]}]
+                                 (and (some :answers? addresses)
+                                      (some (complement :answers?) addresses)))
+                               reports)]
+              (result :base-url-families (if mixed? :warn :ok)
+                      :message (str/join "; " (map family-reach-line reports))
+                      ;; data only — the InetAddress objects stay out of the report
+                      :details {:targets (mapv (fn [r]
+                                                 (update r :addresses
+                                                         #(mapv (fn [a] (dissoc a :address)) %)))
+                                               reports)}))))))))
+
+;; -----------------------------------------------------------------------------
 ;; Probe: :daemon-health — daemon.edn vs live pid
 ;; -----------------------------------------------------------------------------
 
@@ -379,7 +458,11 @@
 
 (defn- daemon-staleness
   "Which recorded daemon facts no longer match disk. Empty = fresh.
-   Mirrors bin/sl read_daemon's staleness legs (jar identity, lib-sig)."
+   Mirrors bin/sl read_daemon's staleness legs (jar identity, lib-sig). The
+   environment leg (sl-cqtk) is PRESENCE-ONLY here: the exclusion list and
+   the digest live in bash alone (one language, one list), so doctor reports
+   a daemon spawned before env-sig existed and points at `sl daemon status`,
+   which owns the compare."
   [root {:keys [jar-path jar-size]}]
   (let [recorded-sig-file (fs/path root ".shiftlefter" "lib-sig")
         recorded-sig (when (fs/exists? recorded-sig-file)
@@ -391,7 +474,10 @@
       (conj :jar-changed)
 
       (not= (or recorded-sig "") live-sig)
-      (conj :lib-sig-drift))))
+      (conj :lib-sig-drift)
+
+      (not (fs/exists? (fs/path root ".shiftlefter" "env-sig")))
+      (conj :env-sig-unrecorded))))
 
 (defn- probe-daemon-health [{:keys [project-context]}]
   (let [root (project-context/instance-root project-context)]
@@ -432,7 +518,10 @@
                                    (seq stale)
                                    (str " — stale vs disk "
                                         (str/join "+" (map name stale))
-                                        "; next warm run bounces it"))
+                                        "; next idle warm run bounces it")
+                                   (some #{:env-sig-unrecorded} stale)
+                                   (str " (environment: `sl daemon status`"
+                                        " compares this shell's with the daemon's)"))
                         :details (cond-> daemon-map
                                    (seq stale) (assoc :stale stale)))))))))))
 
@@ -469,6 +558,244 @@
                             " — doctor scans, it does not reap (sl-34fu);"
                             " kill " (str/join " " pids))
               :details {:pids pids}))))
+
+;; -----------------------------------------------------------------------------
+;; Probe: :playwright-chrome-drift — a Playwright costume runs on the installed
+;; Chrome (sl-3j7c). Playwright talks to it over CDP with no driver between,
+;; so no version gap is refused; this warns when the gap is outside what has
+;; been MEASURED. Warn only.
+;; -----------------------------------------------------------------------------
+
+(def ^:private oldest-measured-chrome-major
+  "The oldest Chrome major a Playwright costume has been measured working on
+   (sl-3j7c spike: Playwright 1.65 over CDP to 147, 148, 157 and 158 — every
+   operation passed). The window widens only as it is measured."
+  147)
+
+(defn- bundled-chromium
+  "Playwright's bundled Chromium as {:version \"158.0.8127.18\" :major 158}
+   read from the driver's browsers.json on the classpath — no browser is
+   launched, nothing unpacked. nil when Playwright is not on the classpath.
+   Redefinable seam for tests."
+  []
+  (when-let [r (clojure.java.io/resource "driver/package/browsers.json")]
+    (let [browsers (:browsers (cheshire.core/parse-string (slurp r) true))
+          v (some #(when (= "chromium" (:name %)) (:browserVersion %)) browsers)]
+      (when v {:version v :major (major-version v)}))))
+
+(defn- playwright-costume-interfaces
+  "Names of the interfaces a costume is declared on whose adapter is
+   :playwright, from the project config ([] when there is none)."
+  [project-context]
+  (if (or (nil? project-context) (= :defaults (:config-source project-context)))
+    []
+    (let [{:keys [status config]} (config/load-config-safe {:project-context project-context})]
+      (if (= :error status)
+        []
+        (vec (distinct
+              (for [[_ cdef] (when (map? (:costumes config)) (:costumes config))
+                    :when (map? cdef)
+                    :let [iface (:interface cdef)]
+                    :when (= :playwright (get-in config [:interfaces iface :adapter]))]
+                iface)))))))
+
+(defn- costumes-declared
+  "The costume names the project config declares under `:costumes` ([] when
+   there is no readable project config)."
+  [project-context]
+  (if (or (nil? project-context) (= :defaults (:config-source project-context)))
+    []
+    (let [{:keys [status config]} (config/load-config-safe {:project-context project-context})]
+      (if (or (= :error status) (not (map? (:costumes config))))
+        []
+        (vec (sort (keys (:costumes config))))))))
+
+(defn- lsof-available?
+  "Whether `lsof` can be started on this machine (any exit: it ran)."
+  []
+  (try (shell/sh "lsof" "-v") true
+       (catch java.io.IOException _ false)))
+
+;; -----------------------------------------------------------------------------
+;; Probe: :lsof — what costume custody's identity check needs (sl-v4vr)
+;; -----------------------------------------------------------------------------
+
+(defn- probe-lsof [{:keys [project-context]}]
+  (let [declared (costumes-declared project-context)]
+    (cond
+      (empty? declared)
+      (result :lsof :skip :message "no costume is declared — custody's identity check is not used")
+
+      (lsof-available?)
+      (result :lsof :ok :message "lsof present — costume custody can read who owns a costume's port")
+
+      :else
+      (result :lsof :warn
+              :message (str "lsof is not installed: costume custody cannot read who owns a costume's port,"
+                            " so a run wears whatever answers there with no open-by-hand or"
+                            " other-program check (it says so), and `sl costume close` / `hand-over`"
+                            " refuse; install lsof (Debian/Ubuntu `apt-get install lsof`,"
+                            " Alpine `apk add lsof`)")
+              :details {:costumes declared}))))
+
+(defn drift-verdict
+  "The drift verdict for an installed Chrome major against the bundled
+   Chromium major. Pure."
+  [chrome-major bundled-major]
+  (cond
+    (> chrome-major bundled-major) :newer
+    (< chrome-major oldest-measured-chrome-major) :older
+    :else :inside))
+
+(defn- probe-playwright-chrome-drift [{:keys [project-context]}]
+  (let [ifaces (playwright-costume-interfaces project-context)]
+    (if (empty? ifaces)
+      (result :playwright-chrome-drift :skip
+              :message "no costume is declared on a Playwright interface")
+      (let [bundled (bundled-chromium)
+            chrome-path (chrome/find-binary
+                         (select-keys (or (:ok (user/load-user-config-safe)) {}) [:chrome-path]))
+            chrome-line (when-not (:errors chrome-path) (version-line (str chrome-path)))
+            chrome-major (major-version chrome-line)
+            window (str "measured: Playwright driving Chrome " oldest-measured-chrome-major
+                        " to " (:major bundled) " through a costume")]
+        (cond
+          (nil? bundled)
+          (result :playwright-chrome-drift :skip
+                  :message "Playwright is not on the classpath (see :playwright-dep)")
+
+          (nil? chrome-major)
+          (result :playwright-chrome-drift :warn
+                  :message "could not read the installed Chrome's version")
+
+          :else
+          (case (drift-verdict chrome-major (:major bundled))
+            :inside (result :playwright-chrome-drift :ok
+                            :message (str chrome-line " under Playwright's bundled Chromium "
+                                          (:version bundled) " — inside the " window))
+            :newer (result :playwright-chrome-drift :warn
+                           :message (str chrome-line " is NEWER than Playwright's bundled Chromium "
+                                         (:version bundled) ": not yet measured (" window
+                                         "); nothing is refused, but a failure on a new"
+                                         " browser feature may be the gap")
+                           :details {:chrome-major chrome-major :bundled-major (:major bundled)})
+            :older (result :playwright-chrome-drift :warn
+                           :message (str chrome-line " is older than any Chrome measured (" window
+                                         "); nothing is refused, but a Playwright call newer"
+                                         " than this Chrome may fail")
+                           :details {:chrome-major chrome-major :bundled-major (:major bundled)})))))))
+
+;; -----------------------------------------------------------------------------
+;; Probe: :leftover-browser-files — count only, never remove (sl-hvi0; the
+;; removal of what custody records prove is ours is sl-lnqf, 0.5.9)
+;; -----------------------------------------------------------------------------
+
+(def ^:private leftover-prefixes
+  [["org.chromium.Chromium.scoped_dir." "ChromeDriver session profiles"]
+   ["playwright-java-" "unpacked Playwright drivers"]
+   ["playwright-artifacts-" "Playwright artifact folders"]
+   ["playwright_chromiumdev_profile-" "Playwright browser profiles"]])
+
+(defn- temp-dir
+  "The JVM's temp directory (on macOS the per-user DARWIN_USER_TEMP_DIR,
+   where ChromeDriver and Playwright both write). Redefinable seam."
+  []
+  (System/getProperty "java.io.tmpdir"))
+
+(defn- dir-size
+  "Total bytes under `path`, best effort (unreadable entries count 0)."
+  [path]
+  (try
+    (with-open [st (java.nio.file.Files/walk (fs/path path) (into-array java.nio.file.FileVisitOption []))]
+      (reduce (fn [acc p] (+ acc (try (if (fs/regular-file? p) (fs/size p) 0) (catch Exception _ 0))))
+              0 (iterator-seq (.iterator st))))
+    (catch Exception _ 0)))
+
+(defn- human-size [bytes]
+  (cond (>= bytes (* 1024 1024 1024)) (format "%.1f GB" (/ bytes 1024.0 1024 1024))
+        (>= bytes (* 1024 1024)) (format "%.0f MB" (/ bytes 1024.0 1024))
+        :else (format "%.0f KB" (/ bytes 1024.0))))
+
+(defn leftover-counts
+  "For each leftover kind: {:prefix :what :count :bytes}, from a listing of
+   `dir`. Kinds with none are left out."
+  [dir]
+  (let [names (try (mapv #(str (fs/file-name %)) (fs/list-dir dir)) (catch Exception _ []))]
+    (vec (for [[prefix what] leftover-prefixes
+               :let [hits (filter #(str/starts-with? % prefix) names)]
+               :when (seq hits)]
+           {:prefix prefix :what what :count (count hits)
+            :bytes (reduce + (map #(dir-size (fs/path dir %)) hits))}))))
+
+(defn- probe-leftover-browser-files [_ctx]
+  (let [dir (temp-dir)
+        found (leftover-counts dir)]
+    (if (empty? found)
+      (result :leftover-browser-files :ok
+              :message (str "no leftover browser profiles or Playwright folders in " dir))
+      (result :leftover-browser-files :warn
+              :message (str (str/join ", " (for [{:keys [what count bytes]} found]
+                                             (str count " " what " (" (human-size bytes) ")")))
+                            " in " dir " — doctor counts, it does not remove; what"
+                            " ShiftLefter can prove is its own is cleared by sl-lnqf (0.5.9)")
+              :details {:dir dir :found found}))))
+
+;; -----------------------------------------------------------------------------
+;; Probe: :orphan-browser-processes — scan only, never stop (sl-hvi0)
+;; -----------------------------------------------------------------------------
+
+(defn- orphaned?
+  "A process whose parent is gone or PID 1 (orphans reparent to init)."
+  [^java.lang.ProcessHandle h]
+  (let [parent (.parent h)]
+    (or (not (.isPresent parent))
+        (= 1 (.pid ^java.lang.ProcessHandle (.get parent))))))
+
+(defn classify-orphan
+  "What an orphaned process is, from its command line, or nil when it is
+   none of ours to count. A Chrome on a ChromeDriver or Playwright TEMP
+   profile, or a Playwright driver run from an unpacked playwright-java-*
+   folder. A costume's Chrome orphaned to PID 1 is normal (it outlives the
+   command that opened it) and is not counted. Pure."
+  [command-line]
+  (let [c (or command-line "")]
+    (cond
+      (re-find #"--user-data-dir=\S*(org\.chromium\.Chromium\.scoped_dir\.|playwright_chromiumdev_profile-)" c)
+      (when-not (re-find #"--type=" c) :browser)
+      (re-find #"/playwright-java-\d+/" c) :playwright-driver
+      :else nil)))
+
+(defn- list-orphan-browser-processes
+  "[{:pid :kind}] for orphaned browser processes. ps for the command line
+   (ProcessHandle often has none for another process on macOS). Redefinable
+   seam for tests."
+  []
+  (->> (iterator-seq (.iterator (java.lang.ProcessHandle/allProcesses)))
+       (filter orphaned?)
+       (keep (fn [^java.lang.ProcessHandle h]
+               (let [pid (.pid h)
+                     cmd (or (try (let [{:keys [exit out]} (shell/sh "ps" "-ww" "-o" "args=" "-p" (str pid))]
+                                    (when (zero? exit) (str/trim out)))
+                                  (catch Exception _ nil))
+                             (.orElse (.commandLine (.info h)) nil))]
+                 (when-let [kind (classify-orphan cmd)]
+                   {:pid pid :kind kind}))))
+       (sort-by :pid)
+       vec))
+
+(defn- probe-orphan-browser-processes [_ctx]
+  (let [found (list-orphan-browser-processes)]
+    (if (empty? found)
+      (result :orphan-browser-processes :ok
+              :message "no orphaned test browsers or Playwright drivers")
+      (let [by-kind (group-by :kind found)
+            phrase (fn [k label] (when-let [xs (seq (get by-kind k))]
+                                   (str (count xs) " " label " (pids " (str/join " " (map :pid xs)) ")")))]
+        (result :orphan-browser-processes :warn
+                :message (str (str/join "; " (remove nil? [(phrase :browser "orphaned test Chrome(s)")
+                                                           (phrase :playwright-driver "orphaned Playwright driver(s)")]))
+                              " — doctor scans, it does not stop them")
+                :details {:processes found})))))
 
 ;; -----------------------------------------------------------------------------
 ;; Probe: :lib-jars — sl/lib user-jar sanity
@@ -546,6 +873,12 @@
     :scar (str "sl-gcdu: playwright configured but not bundled used to load "
                "clean and die at first provisioning")
     :fn probe-playwright-dep}
+   {:probe :base-url-families
+    :desc "a configured :base-url answers on every loopback family the JVM resolves its host to"
+    :scar (str "Conduit F8 (sl-xiur): `ng serve` bound [::1] only; the JVM dials "
+               "127.0.0.1 first, so a setup.clj probe said the frontend was down "
+               "while Chrome reached it — ~40 hand-written lines of fallback")
+    :fn probe-base-url-families}
    {:probe :daemon-health
     :desc "this project's daemon.edn agrees with a live daemon process"
     :scar (str "DEAD (stale daemon.edn) is the standing failure `sl daemon "
@@ -557,6 +890,29 @@
                "confirmed at pid level on sl-34fu — reaping is that bead's, "
                "not doctor's")
     :fn probe-orphan-chromedriver}
+   {:probe :playwright-chrome-drift
+    :desc "a Playwright costume's installed Chrome is inside the measured version range (warn only)"
+    :scar (str "sl-3j7c: a Playwright costume runs on the installed Chrome, not on "
+               "Playwright's own Chromium, and no gap is refused; the spike measured "
+               "147–158 with Playwright 1.65, and the installed Chrome auto-updated to "
+               "158 within a day (2026-11-19)")
+    :fn probe-playwright-chrome-drift}
+   {:probe :lsof
+    :desc "lsof is present when a costume is declared (custody's identity check needs it; warn only)"
+    :scar (str "sl-v4vr (Warden A11): without lsof (Debian slim, Alpine, most CI images) "
+               "custody's owner check is silently off — a run wore a costume open by hand "
+               "with no refusal and no notice, and close / hand-over refused")
+    :fn probe-lsof}
+   {:probe :leftover-browser-files
+    :desc "leftover ChromeDriver profiles and Playwright folders in the temp directory (count only)"
+    :scar (str "sl-hvi0: 5445 ChromeDriver profiles, ~148 MB each, filled the disk "
+               "(2026-11-18); a killed Playwright JVM leaves its 155 MB unpacked driver")
+    :fn probe-leftover-browser-files}
+   {:probe :orphan-browser-processes
+    :desc "no test Chrome or Playwright driver orphaned to PID 1 (scan only — never stops)"
+    :scar (str "sl-hvi0: a killed run leaves ChromeDriver and its Chrome running "
+               "(measured 2026-11-18)")
+    :fn probe-orphan-browser-processes}
    {:probe :lib-jars
     :desc "sl/lib user jars are readable archives; lib-sig drift vs the running daemon"
     :scar (str "seed chartered on sl-afsp: a truncated sl/lib download or a "

@@ -1,0 +1,4 @@
+{:intent "Admin"
+ :location {:web {:path "/access/admin"}}
+ :landmark :panel
+ :elements {:panel {:bindings {:web {:css "#admin-panel"}}}}}

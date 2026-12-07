@@ -21,7 +21,7 @@
    ## costume-meta Shape
 
    ```clojure
-   {:debug-port 9222
+   {:debug-port 51234
     :chrome-pid 12345
     :user-data-dir \".shiftlefter/wardrobe/finance/chrome-profile\"
     :created-at \"2026-01-08T12:00:00Z\"
@@ -37,6 +37,7 @@
             [clojure.java.shell :as shell]
             [clojure.spec.alpha :as s]
             [clojure.string :as str]
+            [shiftlefter.costume.names :as names]
             [shiftlefter.gherkin.io :as gio]
             [shiftlefter.paths :as paths]
             [shiftlefter.project-context :as project-context])
@@ -68,7 +69,9 @@
 (defn costume-dir
   "Get the directory for a named costume.
 
-   Costume names can be keywords or strings.
+   Costume names can be keywords or strings. Throws `:costume/invalid-name`
+   for a name `names/valid-costume-name?` refuses — the backstop for any caller
+   that did not check first (sl-a8j1); the costume API checks first.
 
    Examples:
    ```clojure
@@ -79,6 +82,9 @@
    ;; => \".shiftlefter/wardrobe/work\"
    ```"
   [costume-name]
+  (when-not (names/valid-costume-name? costume-name)
+    (throw (ex-info (names/invalid-name-message costume-name)
+                    {:type :costume/invalid-name :costume costume-name})))
   (str (wardrobe-dir) "/" (name costume-name)))
 
 (defn chrome-profile-dir
@@ -211,16 +217,25 @@
    ```"
   [costume-name]
   (let [dir (costume-dir costume-name)]
-    (if (fs/exists? dir)
+    (if (fs/exists? dir {:nofollow-links true})
       (do
+        ;; sl-a8j1, belt and braces: only a real folder directly inside the
+        ;; wardrobe is ever deleted — not a link out of it, not the wardrobe.
+        (when-not (and (fs/directory? dir {:nofollow-links true})
+                       (= (str (fs/canonicalize (fs/parent dir)))
+                          (str (fs/canonicalize (wardrobe-dir)))))
+          (throw (ex-info (str "Refusing to delete " dir ": not a folder directly inside the wardrobe "
+                               (wardrobe-dir))
+                          {:type :costume/outside-wardrobe :costume costume-name :path dir})))
         (fs/delete-tree dir)
         true)
       false)))
 
 (defn costume-exists?
-  "Check if a costume directory exists."
+  "Check if a costume exists: a real folder (a link does not count,
+   sl-a8j1) named for it inside the wardrobe."
   [costume-name]
-  (fs/exists? (costume-dir costume-name)))
+  (fs/directory? (costume-dir costume-name) {:nofollow-links true}))
 
 ;; -----------------------------------------------------------------------------
 ;; costume-meta Spec (boundary)
@@ -255,7 +270,7 @@
    Examples:
    ```clojure
    (load-costume-meta :finance)
-   ;; => {:debug-port 9222 :chrome-pid 12345 ...}
+   ;; => {:debug-port 51234 :chrome-pid 12345 ...}
 
    (load-costume-meta :nonexistent)
    ;; => nil
@@ -285,7 +300,7 @@
 
    Examples:
    ```clojure
-   (save-costume-meta! :finance {:debug-port 9222
+   (save-costume-meta! :finance {:debug-port 51234
                                  :chrome-pid 12345
                                  :user-data-dir \".shiftlefter/wardrobe/finance/chrome-profile\"})
    ```"
@@ -331,8 +346,22 @@
 ;; Costume Listing
 ;; -----------------------------------------------------------------------------
 
+(defn- wardrobe-folders
+  "The names of the real folders directly inside the wardrobe, sorted."
+  []
+  (let [dir (wardrobe-dir)]
+    (if (fs/exists? dir)
+      (->> (fs/list-dir dir)
+           (filter #(fs/directory? % {:nofollow-links true}))
+           (map #(str (fs/file-name %)))
+           (sort)
+           (vec))
+      [])))
+
 (defn list-costumes
-  "List all costume names that have directories in the wardrobe.
+  "List all costume names that have directories in the wardrobe — only
+   names `names/valid-costume-name?` accepts, so nothing is listed that no verb
+   can name (sl-a8j1; `not-costume-folders` has the rest).
 
    Returns a vector of costume name strings.
 
@@ -342,11 +371,10 @@
    ;; => [\"finance\" \"work\" \"personal\"]
    ```"
   []
-  (let [dir (wardrobe-dir)]
-    (if (fs/exists? dir)
-      (->> (fs/list-dir dir)
-           (filter fs/directory?)
-           (map #(str (fs/file-name %)))
-           (sort)
-           (vec))
-      [])))
+  (filterv names/valid-costume-name? (wardrobe-folders)))
+
+(defn not-costume-folders
+  "The folders inside the wardrobe whose names are not costume names
+   (sl-a8j1): `sl costume list` counts them, and no verb acts on them."
+  []
+  (into [] (remove names/valid-costume-name?) (wardrobe-folders)))

@@ -76,6 +76,7 @@
             [clojure.spec.gen.alpha :as gen]
             [clojure.string :as str]
             [clojure.tools.logging :as log]
+            [shiftlefter.costume.names :as names]
             [shiftlefter.gherkin.io :as sio]))
 
 ;; -----------------------------------------------------------------------------
@@ -95,7 +96,7 @@
          #(if (contains? % :desc) (string? (:desc %)) true)
          ;; Per-instance :wears is nilable: an explicit nil opts the persona
          ;; out of an inherited type-level default (sl-4e91).
-         #(if (contains? % :wears) (or (nil? (:wears %)) (keyword? (:wears %))) true)))
+         #(if (contains? % :wears) (or (nil? (:wears %)) (s/valid? ::wears (:wears %))) true)))
 (s/def ::instance-entry
   (s/or :bare keyword?
         ;; Custom generator: the bare map? gen can't satisfy the
@@ -111,11 +112,14 @@
                                           (gen/one-of [(gen/return nil)
                                                        (gen/string-alphanumeric)])
                                           (gen/one-of [(gen/return nil)
-                                                       (gen/keyword)])
+                                                       (s/gen ::wears)])
                                           (gen/boolean)))))))
 (s/def ::instances (s/coll-of ::instance-entry :kind vector?))
 (s/def ::instance-meta (s/map-of keyword? ::instance-meta-entry))
-(s/def ::wears keyword?)
+;; sl-a8j1: a costume name is a path segment in the wardrobe; one rule
+;; everywhere (`names/valid-costume-name?`), checked here at load.
+(s/def ::wears (s/with-gen (s/and keyword? names/valid-costume-name?)
+                 #(gen/fmap keyword (gen/such-that seq (gen/string-alphanumeric)))))
 (s/def ::subject-entry (s/and map?
                               #(if (contains? % :instances)
                                  (s/valid? ::instances (:instances %))
@@ -157,11 +161,16 @@
 ;; admission, no normalization.
 (s/def ::arg-kind #{:value :matcher})
 (s/def ::arg-kinds (s/map-of ::arg-name ::arg-kind))
+;; :arrival? (sl-lqhv): the frame MOVES the subject to its object (the
+;; navigate slot) — an arrival at a region is never evidence the subject
+;; is allowed there. Read by nothing in this release (the allowed set is
+;; declared, sl-xl0c); kept for the suggest-rows draft, a later slice.
+(s/def ::arrival? boolean?)
 
 (s/def ::frame
   (s/keys :req-un [::args ::pattern]
           :opt-un [::implicit-object ::object-kind ::location-refs?
-                   ::arg-kinds]))
+                   ::arg-kinds ::arrival?]))
 
 ;; A verb must declare at least one frame; a frame-less verb is
 ;; effectively unimplemented and shouldn't be in a loaded glossary.
@@ -586,7 +595,10 @@
    `validate-instances-entry` to report. Inline persona keys win over a
    pre-existing `:instance-meta` entry for the same instance."
   [entry]
-  (if-let [instances (:instances entry)]
+  ;; sl-p6g1: only a sequence is normalized — a string `:instances` would
+  ;; be read character by character; it is left as written, for the
+  ;; validator to quote
+  (if-let [instances (when (sequential? (:instances entry)) (:instances entry))]
     (let [split (reduce (fn [acc inst]
                           (if (and (map? inst) (keyword? (:id inst)))
                             (let [m (dissoc inst :id)]
@@ -619,6 +631,14 @@
    persona map without a keyword :id survives normalization and lands
    here). Returns error or nil."
   [type-kw instances]
+  (if-not (sequential? instances)
+    {:type :glossary/invalid-instances
+     :message (str "Type :" (name type-kw)
+                   " has invalid instances: " (pr-str instances)
+                   " — :instances is a vector of keywords or persona maps"
+                   " with a keyword :id (sl-4e91)")
+     :subject-type type-kw
+     :invalid [instances]}
   (let [bad (remove keyword? instances)]
     (when (seq bad)
       {:type :glossary/invalid-instances
@@ -627,7 +647,7 @@
                      " — each entry must be a keyword or a persona map"
                      " with a keyword :id (sl-4e91)")
        :subject-type type-kw
-       :invalid (vec bad)})))
+       :invalid (vec bad)}))))
 
 (defn build-instance-index
   "Build reverse index from instance keyword to type keyword.
@@ -936,7 +956,12 @@
                            (attach-provenance defaults project sources def-sites))
                 indexed (attach-instance-index merged true)]
             (if (:error indexed)
-              indexed
+              ;; sl-p6g1: an entry error (invalid instances) is about the
+              ;; project's subjects file — name it, so the planning error
+              ;; says where to look
+              (cond-> indexed
+                (and subject-path (nil? (get-in indexed [:error :path])))
+                (assoc-in [:error :path] subject-path))
               {:ok indexed :warnings warnings})))))))
 
 ;; -----------------------------------------------------------------------------

@@ -131,22 +131,44 @@
   (= (str/upper-case (name request-method))
      (str/upper-case route-method)))
 
-(defn- path-matches?
-  "Check if request path matches route path.
-   Simple exact match for now."
-  [request-path route-path]
-  (= request-path route-path))
+(defn- path-segments
+  "The non-empty segments of a path (`/a//b/` → [\"a\" \"b\"])."
+  [path]
+  (vec (remove str/blank? (str/split (or path "") #"/"))))
+
+(defn match-path
+  "Match a request path against a route path, segment by segment (sl-5va3).
+   A route segment starting with `:` is a parameter and binds exactly one
+   non-empty request segment; every other segment must be byte-equal, and
+   the two paths must have the same number of segments. Returns the bound
+   params map ({} for a literal route) on a match, nil otherwise.
+
+   The fixture's own ten lines, on purpose: it must not validate the
+   framework's path-pattern matcher (shiftlefter.browser.url-match) with
+   itself. No splat, no regex — fixture pages do not need them."
+  [route-path request-path]
+  (let [rs (path-segments route-path)
+        qs (path-segments request-path)]
+    (when (= (count rs) (count qs))
+      (reduce (fn [params [r q]]
+                (cond
+                  (str/starts-with? r ":") (assoc params (keyword (subs r 1)) q)
+                  (= r q) params
+                  :else (reduced nil)))
+              {}
+              (map vector rs qs)))))
 
 (defn- find-route
-  "Find matching route from compiled routes.
-   Returns [page-key handler-key] or nil."
+  "Find the first matching route from compiled routes, in declaration order
+   (so a literal `/things/new` declared before `/things/:id` wins).
+   Returns [page-key handler-key params] or nil."
   [request routes]
   (let [method (name (:request-method request))
         path (:uri request)]
     (some (fn [[route-method route-path page-key handler-key]]
-            (when (and (method-matches? method route-method)
-                       (path-matches? path route-path))
-              [page-key handler-key]))
+            (when (method-matches? method route-method)
+              (when-let [params (match-path route-path path)]
+                [page-key handler-key params])))
           routes)))
 
 ;; -----------------------------------------------------------------------------
@@ -194,10 +216,13 @@
                       :sms sms :sms-from sms-from}]
     (wrap-session
      (fn [request]
-       (if-let [[page-key handler-key] (find-route request routes)]
+       (if-let [[page-key handler-key params] (find-route request routes)]
          (let [handler (pages/page-handler page-key handler-key)]
            (if handler
-             (handler request session-atom users-map behaviors ctx)
+             ;; Bound `:name` segments ride the request as :path-params
+             ;; ({} for a literal route), so a page reads (:path-params req).
+             (handler (assoc request :path-params params)
+                      session-atom users-map behaviors ctx)
              (not-found-handler request)))
          (not-found-handler request)))
      session-atom)))

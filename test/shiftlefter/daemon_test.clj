@@ -304,6 +304,14 @@
 ;; JVM-global, so when this suite runs inside a REPL JVM other sessions
 ;; legitimately coexist.
 
+(def ^:private reap-wait-ms
+  "How long a sweep pin waits for a two-strike reap. The reap itself is two
+   ticks of 100-150 ms; the wait is generous because it measures a scheduler
+   thread under whatever load the box carries (the 2026-10-20 flake ran
+   beside eleven other JVMs — sl-q0l1), and because a pin that times out
+   under load is noise, not evidence."
+  15000)
+
 (defn- nrepl-sessions
   "Session-id set via a fresh ls-sessions exchange on `port`."
   [port]
@@ -337,7 +345,7 @@
                        id))]
         ;; with-open dropped the socket with no close op — the kill.
         (is (string? orphan))
-        (is (wait-for #(not (contains? (nrepl-sessions port) orphan)) 5000)
+        (is (wait-for #(not (contains? (nrepl-sessions port) orphan)) reap-wait-ms)
             "two-strike sweep reaps the orphaned session")))))
 
 (deftest sweep-spares-active-dispatch-and-closed-sessions
@@ -445,14 +453,75 @@
       (fn [{:keys [data]}]
         (let [port (:port data)
               id   (orphan-session! port)]
-          (is (wait-for #(not (contains? (nrepl-sessions port) id)) 5000)
+          (is (wait-for #(not (contains? (nrepl-sessions port) id)) reap-wait-ms)
               "precondition: the orphan was reaped")
           (let [lines (->> (str/split-lines (str err))
-                           (filter #(str/includes? % "reaped orphaned session")))]
+                           (filter #(str/includes? % "reaped orphaned session")))
+                line  (first lines)]
             (is (= 1 (count lines)) (str "one reap line expected; stderr:\n" err))
-            (is (str/includes? (first lines) id) "the line names the reaped id")
-            (is (str/includes? (first lines) "without closing it")
+            ;; nil-safe: a missing line already failed the count above — it
+            ;; must not cascade into an NPE that hides the real message.
+            (is (str/includes? (str line) id) "the line names the reaped id")
+            (is (str/includes? (str line) "without closing it")
                 "and says what it means: the client died mid-run")))))))
+
+;; -----------------------------------------------------------------------------
+;; sl-q0l1 — the stop/tick race can neither resurrect the state nor leak the lock
+;; -----------------------------------------------------------------------------
+;;
+;; The 2026-10-20 flake (11 errors / 3 failures in one bare run, green on the
+;; same seed): a stop interleaved a sweep tick between its read of
+;; daemon-state and its write-back, `(swap! daemon-state assoc …)` on the
+;; nil'd atom left `{:sweep-marked #{}}` behind as a live state, the next
+;; direct dispatch! NPE'd in reset-idle-timer! on `(long nil)`, and that
+;; throw skipped the unlock in dispatch!'s finally — the run lock stayed held
+;; for the JVM, so every later sweep tick skipped (the 5 s reap timeouts) and
+;; every later dispatch was busy-rejected. Each half, pinned without a race.
+
+(defn- daemon-state-atom [] @#'daemon/daemon-state)
+(defn- dispatch-lock [] @#'daemon/dispatch-lock)
+
+(deftest partial-state-never-reaches-the-timer
+  (testing "update-state! never resurrects a stopped daemon: nil stays nil"
+    (let [state (daemon-state-atom)]
+      (reset! state nil)
+      (#'daemon/update-state! #(assoc % :sweep-marked #{"s1"}))
+      (is (nil? @state))))
+  (testing "reset-idle-timer! no-ops on a state with no scheduler/timeout (the resurrected shape) instead of NPE-ing"
+    (let [state (daemon-state-atom)]
+      (try
+        (reset! state {:sweep-marked #{"s1"}})
+        (is (nil? (#'daemon/reset-idle-timer!)))
+        (is (= {:sweep-marked #{"s1"}} @state) "and writes nothing back")
+        (finally (reset! state nil))))))
+
+(deftest sweep-tick-after-a-stop-leaves-no-state-behind
+  ;; The race, made deterministic: the tick's close handler IS the stop —
+  ;; it nils the state mid-tick, exactly where stop-daemon! used to land.
+  ;; Before sl-q0l1 the tick's write-back resurrected `{:sweep-marked …}`.
+  (let [state  (daemon-state-atom)
+        ledger (atom #{"s1"})
+        closed (atom [])]
+    (try
+      (reset! state {:session-ledger ledger
+                     :sweep-marked #{"s1"}
+                     :server {:handler (fn [msg]
+                                         (swap! closed conj (:session msg))
+                                         (reset! state nil))}})
+      (silently #(#'daemon/sweep-orphan-sessions!))
+      (is (= ["s1"] @closed) "the two-strike close still happened")
+      (is (nil? @state) "and the stopped daemon stays stopped — no resurrection")
+      (finally (reset! state nil)))))
+
+(deftest dispatch-releases-the-run-lock-even-when-the-timer-throws
+  (let [lock (dispatch-lock)]
+    (with-redefs [daemon/reset-idle-timer! (fn [] (throw (NullPointerException. "timer plumbing")))]
+      (is (thrown? NullPointerException
+                   (silently #(daemon/dispatch! {:argv ["--version"] :cwd (abs-cwd)})))
+          "the throw propagates (a finally does not swallow it)"))
+    (is (not (.isLocked lock)) "but the run lock is released regardless")
+    (is (= {:exit 0} (silently #(daemon/dispatch! {:argv ["--version"] :cwd (abs-cwd)})))
+        "and the next dispatch is admitted, not busy-rejected")))
 
 ;; -----------------------------------------------------------------------------
 ;; serve! — idle timeout reaps and cleans up

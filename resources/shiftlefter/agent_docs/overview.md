@@ -20,7 +20,8 @@ Core commands:
 - `sl doctor` probes the MACHINE (orient's machine-side counterpart):
   chromedriver↔Chrome version lockstep, `~/.shiftlefter/config.edn` validity,
   extra-dependency adapters present when configured, daemon health, orphaned
-  chromedriver processes, `sl/lib` jar sanity. `sl doctor --list` prints
+  chromedriver processes, `sl/lib` jar sanity, `lsof` when a costume is
+  declared (costume custody's owner check needs it). `sl doctor --list` prints
   exactly what is and isn't checked; `--edn` is machine-readable. Exit 0 =
   healthy, 1 = issues found. When runs fail for machine-shaped reasons
   (browser won't start, versions drifted), run doctor before debugging.
@@ -53,6 +54,13 @@ Core commands:
   file covers only the groups that ran and can be all green beside exit 2 —
   so gate CI on the process exit code, not the report's presence or
   greenness (see ERRATA E009).
+- A project with `sl/expectations.edn` runs its derived-denials matrix after
+  the scenarios, and the result is in every report: `--edn` carries the
+  record as `:matrix` on the summary form (the `denials-record` topic is its
+  reference; `:run/exit-code` folds the matrix in, `:run/scenario-exit-code`
+  is the scenarios' alone), the JUnit file gains a `derived denials` suite,
+  the HTML report a section. `sl run --skip-denials` runs the scenarios
+  alone and every surface says the matrix was skipped by the filter.
 - `sl run <path> --html PATH` also writes a self-contained HTML run report
   (config mirror `[:runner :report :html]`; the flag wins). One file, no
   external requests — open it via double-click/`file://`, attach it to CI
@@ -63,11 +71,13 @@ Core commands:
   (thousands of scenarios) build a big DOM and will scroll sluggishly.
 - `sl run <path> --capture kind=policy,…` captures artifacts into the run's
   results directory (config mirror `[:runner :capture]`; the flag wins as a
-  whole value). Kinds are adapter-contributed — the WebDriver backend
-  (`:etaoin`, the default) provides `screenshot`, `console`, `page-source`;
-  the Playwright backend provides `screenshot` and `page-source` but not
-  `console` (no browser-side buffer to drain there — Playwright console is
-  listener events; the subscription-shape design is sl-lam0). A configured
+  whole value; a policy other than `never`, `on-failure` or `every-step`,
+  in the flag or the config, is a planning error). Kinds are adapter-contributed — both browser backends
+  (`:etaoin`, the default, and `:playwright`) provide `screenshot`,
+  `console`, `page-source`. `console` reads the browser's own log under
+  WebDriver and a ShiftLefter-kept buffer under Playwright (the newest 1000
+  messages per browser; drops are the file's first line) — docs/hooks.md
+  has the differences. A configured
   kind supported by none of a group's adapters gets a per-group plan-time
   warning (`:capture/adapter-unsupported`, visible in dry-run previews);
   policies are `never` (default),
@@ -90,8 +100,18 @@ Core commands:
   wall-clock changes. Scenarios tagged `@serial` are exclusive: they run one
   at a time after the parallel batch (a feature-level `@serial` marks each
   scenario individually, NOT the feature as an atomic block). Scenarios that
-  wear costumes or touch a shared-impl interface are auto-serialized the same
-  way (a notice line says so).
+  wear costumes, use an interface attached through `:cdp-endpoint`, or touch
+  a shared-impl interface are auto-serialized the same way (a notice line
+  says so).
+- `sl run <path> --step-delay 800ms` paces a run for a person watching: every
+  step that ran (passed, failed or pending; each step of a macro) ends with
+  the pause (config mirror `[:runner :step-delay-ms 800]`, an integer in ms;
+  the flag needs its unit, `ms` or `s`, and wins; `0ms` turns a configured
+  pace off). Step `:duration-ms` leave the pause out; scenario durations are
+  wall clocks and hold it, so a paced record carries `:run/step-delay-ms`
+  (also the HTML header, a console line, a JUnit property). Not paced: the
+  derived-denials matrix, hooks, a dry run. Headless runs pause too. Never
+  pace a run whose timings you will compare against an unpaced one.
 - `sl fmt --check <path>` checks that features parse and match canonical formatting.
 - `sl verify` is a framework-development tool: in a consumer project it prints a
   notice to stderr and exits 2 (the un-runnable-invocation code — never a silent
@@ -101,6 +121,18 @@ Core commands:
 `sl orient --edn` dumps the entire project projection as one EDN value — the
 machine-readable feed for a planning or disposable sub-agent reasoning over the
 project's whole shape (coverage, negative space) rather than editing it.
+The value's `:not-checked` key says what orient did not look at:
+`[{:what :features :gate "sl run --dry-run"}]`. `:status :ok` is a verdict on
+the project's config, glossaries, step definitions, macros, setup
+declarations, `hooks.clj` and `expectations.edn`, never on the features; the
+dry run is the gate for those. A fact that needs no feature (a config error,
+an adapter whose dependency is not on the classpath, a `hooks.clj` that does
+not compile, an invalid `expectations.edn`) is reported the same by `sl
+orient` and by the run: both call the same project check.
+`sl orient` exits 0 when the project checks are clean, 1 when the
+projection's `:status` is `:error`, and 2 when it cannot tell which project
+it is in. The exit code is the same with and without `--edn`; `--edn` prints
+the whole value either way.
 
 Costume custody (projects using `:wears`): the wardrobe
 (`.shiftlefter/wardrobe/`) holds live credentials — a costume is as sensitive

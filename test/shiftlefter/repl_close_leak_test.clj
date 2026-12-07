@@ -88,14 +88,22 @@
 (deftest test-real-shaped-driver-is-actually-quit
   (testing "cleanup closes the shape eta/chrome actually returns (sl-vmc5)"
     (let [quit-calls (atom 0)
+          stop-calls (atom 0)
           record (make-real-SHAPED-etaoin-record "session-real-shape")]
-      (with-redefs [eta/quit (fn [_] (swap! quit-calls inc))]
+      ;; sl-hvi0: a driver WITH a spawned :process no longer goes through
+      ;; `eta/quit` but through `session/quit!` — the session delete, a wait
+      ;; for ChromeDriver's own clean-up, then the process stop. Both halves
+      ;; are counted (the fake process has no browser under it, so there is
+      ;; nothing to wait for).
+      (with-redefs [eta/disconnect-driver (fn [d] (swap! quit-calls inc) d)
+                    eta/stop-driver (fn [d] (swap! stop-calls inc) d)]
         (inject-record-into-ctx! :carol record)
         (let [actions (repl/reset-ctxs!)]
           ;; Pre-fix: close-session! NPE'd on the missing :webdriver-url →
           ;; :close-failed, zero quits, driver process leaked.
           (is (= :closed (-> actions first :action)))
-          (is (= 1 @quit-calls)))))))
+          (is (= 1 @quit-calls) "the session was deleted")
+          (is (= 1 @stop-calls) "and the driver process stopped"))))))
 
 (deftest test-costume-survives-clear-by-mode-skip
   (testing "a connected costume survives clear! by design: the :persistent skip"

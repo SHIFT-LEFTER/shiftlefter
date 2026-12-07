@@ -59,7 +59,9 @@ and binds honestly: a group declares its custom adapters as pure data
 (`:adapters [{:name .. :provides [..]}]`, the delta vs the default registry);
 the preview binds against the declarations and the registry `:start` returns
 is verified to match them (mismatch = planning error
-`:setup/registry-mismatch`). An undeclared `:start`-returned registry still
+`:setup/registry-mismatch`). The returned registry is laid over the built-in
+adapters by name, a whole entry at a time: a built-in it names is replaced,
+one it leaves out is still there, so no group can remove a built-in. An undeclared `:start`-returned registry still
 works this release with a preview-blind warning (deprecated shape). The warm
 daemon re-load-files `setup.clj`
 per dispatch — the framework re-derives everything and sees your file fresh;
@@ -104,8 +106,30 @@ protective wardrobe line to `.gitignore`.
 
 ## Environment variables
 
-`SL_NO_DAEMON=1` runs cold for the shell session; **any** `SHIFTLEFTER_*`
-variable also forces the cold path (daemon env is frozen at spawn);
-`NO_COLOR` disables ANSI; `TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN` are the
-Twilio adapter's credential fallback. `SL_USER_CWD` is internal — don't set
-it.
+`SL_NO_DAEMON=1` runs cold for the shell session; `NO_COLOR` disables ANSI;
+`TWILIO_ACCOUNT_SID`/`TWILIO_AUTH_TOKEN` are the Twilio adapter's credential
+fallback. `SL_USER_CWD` is internal — don't set it.
+
+**Your environment reaches warm runs by respawn.** The warm daemon is a JVM,
+and a JVM's environment is frozen at start, so `System/getenv` in `setup.clj`
+or a step sees the environment the daemon spawned with. The wrapper hashes your
+environment at spawn and compares on every call: when it differs and the daemon
+is idle, the next call respawns it, so `MY_VAR=x sl run` sees `MY_VAR` from the
+next call onward (an exported variable persists, so that is one respawn per
+change, not per call). Per-terminal and per-pane noise is excluded from the
+hash — `PWD`, `OLDPWD`, `SHLVL`, `_`, `COLUMNS`, `LINES`, `WINDOWID`, `STY`,
+and by pattern every `*_SESSION_ID` (`CLAUDE_CODE_SESSION_ID` among them),
+`TERM_SESSION*`, `*_WINDOW_ID`, `*_PANE*`, `*_SURFACE_ID` and VS Code's
+`VSCODE_*IPC*` sockets, so two agents in two panes do not respawn each other's
+daemon — and every other variable counts, `SHIFTLEFTER_*` included. When the daemon is busy, a call with a
+changed environment gets the busy rejection (exit 2), never a cold run beside
+the warm one; no staleness check ever aborts a run. `sl daemon status` says
+whether your shell matches the daemon.
+
+**`localhost` is one address.** The JVM resolves `localhost` to `127.0.0.1`
+first and connects to the first address only, while dev servers often bind
+`[::1]` alone (or the reverse); a readiness check in `setup.clj` that dials
+`localhost` can then report a server down that a browser reaches fine. Probe
+both families, or dial a literal address (`127.0.0.1`, `[::1]`) and give the
+browser the same one. A framework readiness helper that dials every address of
+a hostname is sl-xiur.

@@ -35,6 +35,10 @@
     :summary "Two-phase run model: plan guarantees, the execution weave, failure semantics by stage, parallelism."}
    {:topic "exit-codes"
     :summary "Exit-code decision procedure: the ladder table, per-exit imperatives, the classification razor."}
+   {:topic "denials"
+    :summary "Derived denials: expectations.edn, sessions and landmarks, refusal signatures (short and long form, the guard), how a visit is named, vacuous checks, the console result, the three report surfaces, the skip flag."}
+   {:topic "denials-record"
+    :summary "The derived-denials :matrix record: every key, every value it may take, what each means, which combinations occur, how it grows."}
    {:topic "sieve"
     :summary "Vocabulary bootstrap and proposal reconciliation workflow."}
    {:topic "examples"

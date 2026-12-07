@@ -18,8 +18,10 @@
    - `NO_COLOR` env var set
    - Not a TTY (future enhancement)"
   (:require [clojure.string :as str]
+            [shiftlefter.denials.result-view :as result-view]
             [shiftlefter.runner.reporter :as reporter]
-            [shiftlefter.svo.validate :as validate]))
+            [shiftlefter.svo.validate :as validate]
+            [shiftlefter.intent.identity :as identity]))
 
 ;; -----------------------------------------------------------------------------
 ;; ANSI Color Codes
@@ -161,6 +163,17 @@
     (str "     " (colorize (str "class: " (name c) " — " (error-class-gloss c))
                            :gray use-color?) "\n")))
 
+(defn- without-raw
+  "A step error's data for the console (sl-u5gg): the adapter boundary's
+   `:raw` — the full driver map, kept for the EDN envelope — is dropped
+   here, at the top level and under a poll timeout's `:last-error`. The
+   console shows the composed line and the projection; `--edn` has it all."
+  [data]
+  (if (map? data)
+    (cond-> (dissoc data :raw)
+      (map? (:last-error data)) (update :last-error dissoc :raw))
+    data))
+
 (defn- format-step-failure
   "Format a single step failure for display."
   [step-result idx source-file use-color?]
@@ -176,7 +189,7 @@
            (str "     " (colorize (str "Error: " (:message error)) :red use-color?) "\n"))
          (format-error-class-line error use-color?)
          (when-let [data (:data error)]
-           (str "     " (colorize (str "Data: " (pr-str data)) :gray use-color?) "\n")))))
+           (str "     " (colorize (str "Data: " (pr-str (without-raw data))) :gray use-color?) "\n")))))
 
 (defn- format-scenario-error
   "Format a scenario-level :error (the infrastructure-failure family,
@@ -579,7 +592,7 @@
       (binding [*out* *err*]
         (println)
         (println (colorize (str plannable " of " total " scenario(s) plan; "
-                                unplannable " are held by undefined, ambiguous or binding-error steps.")
+                                unplannable " are held by undefined, ambiguous, vocabulary-error or binding-error steps.")
                            :cyan use-color?))
         (println (str "To run the " plannable " now and list the " unplannable
                       ", pass --hold-unplannable."))))))
@@ -587,13 +600,14 @@
 (defn held-reason-phrase
   "The reason phrase for one run-level :held entry, by kind (sl-6wh9,
    sl-617t, sl-190x): `not plannable (2 undefined, 0 ambiguous)` — with
-   `, 1 binding error(s): element-has-no-shape` appended when lint errors
-   held it (sl-8ezu) — `@wip`, `@skip=flaky-on-ci`, `blocked by REF — failed
-   at step 2: …`, `aborted after step 1` / `aborted`."
+   `, 1 vocabulary error(s): unknown-object` (sl-gsua) and/or `, 1 binding
+   error(s): element-has-no-shape` (sl-8ezu) appended when such errors held
+   it — `@wip`, `@skip=flaky-on-ci`, `blocked by REF — failed at step 2: …`,
+   `aborted after step 1` / `aborted`."
   [{:keys [reason tag undefined ambiguous after-step] :as entry}]
   (case reason
     :unplannable (str "not plannable (" undefined " undefined, " ambiguous " ambiguous"
-                      (when-let [b (reporter/binding-errors-phrase entry)] (str ", " b))
+                      (when-let [c (reporter/held-cause-phrase entry)] (str ", " c))
                       ")")
     :blocked (blocked-held-phrase entry)
     :aborted (if after-step (str "aborted after step " after-step) "aborted")
@@ -729,6 +743,21 @@
           (println (str "  " scenario " — " capability
                         " (" adapter "): " error)))))))
 
+(defn print-identity-lints!
+  "The identity channel (sl-37b2): one stderr line per ref per run for every
+   drift / missing / unverified finding the run's steps carry, with its
+   occurrence count. No-op on a clean run. Warn-level: the step passed, the
+   binding found something; this says whether it was still the control the
+   glossary names."
+  [scenario-results opts]
+  (let [use-color? (colors-enabled? opts)
+        lints (identity/aggregate-findings (mapcat :steps scenario-results))]
+    (when (seq lints)
+      (binding [*out* *err*]
+        (println (colorize "\nIdentity findings (declared :role/:name vs the page):" :yellow use-color?))
+        (doseq [lint lints]
+          (println (str "  " (identity/format-lint lint))))))))
+
 ;; -----------------------------------------------------------------------------
 ;; Summary Output
 ;; -----------------------------------------------------------------------------
@@ -797,6 +826,12 @@
                                   (when scenario (str " (" scenario ")"))
                                   ": observation failure"))
                            :red use-color?)))
+      ;; sl-pc58: a paced run says so on the human plane too — its
+      ;; scenario times are wall clocks that hold the pauses.
+      (when-let [d (:step-delay-ms result)]
+        (println (colorize (str "paced: " d " ms after each step (step times leave it out;"
+                                " scenario times include it)")
+                           :gray use-color?)))
       (when-let [duration (:duration-ms opts)]
         (println (colorize (format "Completed in %.2fs" (/ duration 1000.0)) :gray use-color?))))))
 
@@ -864,6 +899,15 @@
                                 " results unaffected — observations may be gapped")
                            :yellow (colors-enabled? opts)))))
     (print-warnings! (:diagnostics @state) opts)
+    (print-identity-lints! (:scenarios @state) opts)
+    ;; sl-beaw (S23): the derived-denials block, built from the record the
+    ;; summary carries — after everything the ordinary summary prints, as
+    ;; it always was, now as a view of the same data the EDN stream holds.
+    (when-let [section (:matrix run-summary)]
+      (binding [*out* *err*]
+        (println)
+        (doseq [line (result-view/lines section)]
+          (println line))))
     nil))
 
 (defn make-reporter

@@ -1,0 +1,6 @@
+;; Reached only through state (ruling S20): Members.startDraft leads here;
+;; opened cold it sends the user back to Members. Not in expectations.edn.
+{:intent "Confirm"
+ :location {:web {:path "/access/confirm"}}
+ :landmark :summary
+ :elements {:summary {:bindings {:web {:css "#confirm-summary"}}}}}

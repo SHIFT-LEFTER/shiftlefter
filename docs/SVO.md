@@ -408,6 +408,14 @@ does.`
 Each interface declares a `:type` (verb vocabulary), an `:adapter` (capability
 provider, e.g. `:etaoin` for browsers), and adapter `:config`.
 
+The keys are checked. An entry takes `:type`, `:adapter`, `:config`,
+`:shared-impl?` and `:timing`; a bundled adapter's `:config` takes the keys
+that adapter reads, plus `:base-url`. Anything else is a planning-time
+config error (`:config/unknown-interface-key`), never a setting silently
+not applied; so is a key inside `:adapter-opts` that the adapter does not
+read (`:config/unknown-adapter-opt`). The per-adapter key table is in
+[INSTALL-TIERS.md § Interface keys are checked](INSTALL-TIERS.md#interface-keys-are-checked).
+
 **Replace semantics** (since 0.5.6; announced as provisional in 0.5.5):
 
 | Config | Meaning |
@@ -454,7 +462,8 @@ browser instance:
   :unknown-object    :warn     ; :warn | :error | :off (see below)
   :unknown-interface :error    ; :warn | :error — :all does not touch it
   :untyped-stepdef   :warn     ; a matched defstep with no :svo metadata
-  :raw-locator       :off}}    ; follows :unknown-object's conditional default
+  :raw-locator       :off      ; follows :unknown-object's conditional default
+  :identity-drift    :warn}}   ; :warn | :error | :off — declared :role/:name vs the live page
 ```
 
 The block holds nothing but levels, and these are the defaults: leaving it out
@@ -471,6 +480,21 @@ errors — an undefined or ambiguous step — block unconditionally.
 
 `:unknown-object` and `:raw-locator` default `:warn` when an `:intents`
 glossary is configured and `:off` otherwise (an explicit value always wins).
+
+`:identity-drift` is the one kind that acts at run time rather than bind
+time: when an intent element declares a `:role` or `:name`, every resolution
+of it reads the browser's computed role and accessible name. At `:warn` a
+mismatch, a missing value, or an unverifiable read is a warn-level finding
+and the step still acts. At `:error` a mismatch or a missing value fails the
+step: the read polls within the step's own deadline (a label mid-render may
+settle), then the step fails as an assertion — "the control you meant is not
+the control you would have touched" — and the op never runs on it; the
+scenario is `:failed`, exit 1, and the run continues. An unverifiable read
+never fails at any level (a read that could not complete is not a mismatch).
+`:off` skips the read. `:all` reaches it like every kind but
+`:unknown-interface`: `{:all :error}` fails on drift, `{:all :off}` silences
+it, and a named `:identity-drift` key wins over `:all`. See
+[Extend the vocabulary](extending-vocabulary.md).
 
 ---
 

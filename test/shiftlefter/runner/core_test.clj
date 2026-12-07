@@ -849,7 +849,8 @@
   ;; sl-q9wp DP1: 'N scenario(s) auto-serialized: X costume, Y shared-impl,
   ;; Z hook' — stderr, i608 notice pattern, suppressed in EDN + dry-run;
   ;; @serial (:tag) is user intent and is not counted. The hook segment
-  ;; landed with sl-esq AC8 (deliberate format change).
+  ;; landed with sl-esq AC8 (deliberate format change), the cdp-attach
+  ;; segment with sl-xh38 (the same).
   (let [notice! #'runner/print-auto-serial-notice!
         plans [{:plan/schedule {:serial? true :reason :costume}}
                {:plan/schedule {:serial? true :reason :costume}}
@@ -860,12 +861,14 @@
                   (let [sw (java.io.StringWriter.)]
                     (binding [*err* sw] (notice! opts ps))
                     (str sw)))]
-    (is (= "3 scenario(s) auto-serialized: 2 costume, 1 shared-impl, 0 hook\n"
+    (is (= "3 scenario(s) auto-serialized: 2 costume, 0 cdp-attach, 1 shared-impl, 0 hook\n"
            (capture {} plans)))
-    (is (= "4 scenario(s) auto-serialized: 2 costume, 1 shared-impl, 1 hook\n"
+    (is (= "4 scenario(s) auto-serialized: 2 costume, 0 cdp-attach, 1 shared-impl, 1 hook\n"
            (capture {} (conj plans
                              {:plan/schedule {:serial? true
                                               :reason [:hook "reset-db"]}}))))
+    (is (= "1 scenario(s) auto-serialized: 0 costume, 1 cdp-attach, 0 shared-impl, 0 hook\n"
+           (capture {} [{:plan/schedule {:serial? true :reason :cdp-attach}}])))
     (is (= "" (capture {:edn true} plans)) "suppressed in EDN mode")
     (is (= "" (capture {:dry-run true} plans)) "suppressed in dry-run")
     (is (= "" (capture {} [{:plan/schedule {:serial? true :reason :tag}} {}]))
@@ -900,10 +903,11 @@
       (binding [*err* sw] (notice! {} "/p" []))
       (is (= "" (str sw)) "clean config: no output at all"))))
 
-(deftest test-misplaced-step-paths-warns-and-still-runs
+(deftest test-misplaced-step-paths-is-refused-with-the-path
   ;; The sl-hlkz evidence case end-to-end: example 03's silent top-level
-  ;; :step-paths now produces a stderr warning; the run itself is unaffected
-  ;; (warning, never error — forward compat).
+  ;; :step-paths warned from 0.5.2; since sl-ev84 (the Chair 11-24,
+  ;; superseding the forward-compat warning) it is a planning error that
+  ;; still names where the key belongs.
   (let [tmp-dir (str (fs/create-temp-dir))
         config-file (str (fs/path tmp-dir "shiftlefter.edn"))]
     (try
@@ -914,11 +918,9 @@
                                        :step-paths [step-path]
                                        :config-path config-file
                                        :no-color true}))]
-        (is (= 0 (:exit-code result)) "warning never affects the exit code")
-        (is (str/includes? (str err) "Config warning:"))
-        (is (str/includes? (str err) "[:runner :step-paths]"))
-        (is (str/includes? (str err) config-file)
-            "the notice names the config file"))
+        (is (= 2 (:exit-code result)) "a planning error")
+        (is (str/includes? (str err) "Config error: config key :step-paths is not read at the top level"))
+        (is (str/includes? (str err) "did you mean [:runner :step-paths]?")))
       (finally
         (fs/delete-tree tmp-dir)))))
 
@@ -948,15 +950,15 @@
 (deftest test-edn-summary-carries-config-lints
   ;; sl-lnj1 chartered acceptance: machine mode is no longer the silent
   ;; corner — the same lints the human sees on stderr ride the EDN summary.
+  ;; (The costume lint: since sl-ev84 a misplaced key is an error.)
   (let [{:keys [summary err result]}
-        (run-edn-with-config "{:step-paths [\"nowhere/\"]}" {})]
+        (run-edn-with-config "{:interfaces {:sms {:type :sms :adapter :sms-mock}} :costumes {:finance {:interface :sms}}}" {})]
     (is (= 0 (:exit-code result)) "warnings never affect the exit code")
     (is (= 0 (:run/exit-code summary)))
     (let [[lint :as lints] (get-in summary [:diagnostics :config-lints])]
       (is (= 1 (count lints)))
-      (is (= :config/misplaced-key (:type lint)))
-      (is (= :step-paths (:key lint)))
-      (is (= [:runner :step-paths] (:suggested-path lint)))
+      (is (= :config/costume-adapter-unsupported (:type lint)))
+      (is (= :finance (:key lint)))
       (is (s/valid? ::config/lint-warnings lints)
           "envelope field conforms to the sl-hlkz warning spec"))
     (is (not (str/includes? err "Config warning:"))
@@ -965,18 +967,17 @@
 
 (deftest test-dry-run-edn-summary-carries-config-lints
   (let [{:keys [summary]}
-        (run-edn-with-config "{:step-paths [\"nowhere/\"]}" {:dry-run true})]
+        (run-edn-with-config "{:interfaces {:sms {:type :sms :adapter :sms-mock}} :costumes {:finance {:interface :sms}}}" {:dry-run true})]
     (is (= :dry-run (:run/status summary)))
-    (is (= [:runner :step-paths]
-           (-> summary :diagnostics :config-lints first :suggested-path)))))
+    (is (= :finance (-> summary :diagnostics :config-lints first :key)))))
 
 (deftest test-planning-edn-summary-carries-config-lints
   ;; a run that fails planning still had a lintable config
   (let [{:keys [summary]}
-        (run-edn-with-config "{:step-paths [\"nowhere/\"]}"
+        (run-edn-with-config "{:interfaces {:sms {:type :sms :adapter :sms-mock}} :costumes {:finance {:interface :sms}}}"
                              {:paths [undefined-feature]})]
     (is (= 2 (:run/exit-code summary)))
-    (is (= :step-paths (-> summary :planning :config-lints first :key)))))
+    (is (= :finance (-> summary :planning :config-lints first :key)))))
 
 (deftest test-config-stage-exit-edn-summary-carries-config-lints
   ;; sl-8cvd (Warden P2-5): the CONFIG-STAGE exit 2 — the path sl-74w8 made
@@ -985,13 +986,13 @@
   ;; config error suppressed the stderr notice. Both must ride :planning.
   (let [{:keys [summary err]}
         (run-edn-with-config
-         "{:step-paths [\"nowhere/\"] :timing {:interval 250}}" {})]
+         "{:interfaces {:sms {:type :sms :adapter :sms-mock}} :costumes {:finance {:interface :sms}} :timing {:interval 250}}" {})]
     (is (= 2 (:run/exit-code summary)))
     (is (some #(str/includes? (:message %) ":timing")
               (get-in summary [:planning :errors]))
         "the config error rides :planning :errors")
-    (is (= :step-paths (-> summary :planning :config-lints first :key))
-        "the misplaced-key lint rides :planning :config-lints beside it")
+    (is (= :finance (-> summary :planning :config-lints first :key))
+        "the costume lint rides :planning :config-lints beside it")
     (is (not (str/includes? err "Config warning:"))
         "EDN mode stderr suppression still holds — the envelope is the carrier")))
 
@@ -1265,18 +1266,17 @@
         "one stderr warn, and only one")
     (fs/delete-tree root)))
 
-(deftest test-capture-invalid-config-value-warns-and-inerts
+(deftest test-capture-invalid-config-value-is-a-planning-error
+  ;; sl-ct0v (the Chair 11-24, superseding sl-3q9r's warn-and-inert)
   (let [{:keys [result err root]}
         (run-in-temp-project {:paths [simple-feature]
                               :step-paths [step-path]
                               :config-content {:runner {:step-paths []
                                                         :capture {:screenshot :sometimes}}}
                               :no-color true})]
-    (is (= 0 (:exit-code result))
-        "a config-file bad VALUE never bricks the run (forward compat)")
-    (is (str/includes? err "invalid value :sometimes"))
-    (is (not (fs/exists? (fs/path (:results-dir result) "attachments")))
-        "the kind is inert")
+    (is (= 2 (:exit-code result)) err)
+    (is (str/includes? err "Config error: [:runner :capture :screenshot] must be one of :every-step :never :on-failure, got: :sometimes")
+        err)
     (fs/delete-tree root)))
 
 (deftest test-capture-without-results-dir-warns-and-disables
@@ -1328,12 +1328,17 @@
 
 (def browser-feature "test/fixtures/features/browser_smoke.feature")
 
-(deftest test-capture-adapter-unsupported-playwright-dry-run
-  ;; The silent-nothing edge, killed at PLAN time: a pure-Playwright project
-  ;; with :console configured learns under dry-run that the kind can never
-  ;; fire there — the registry-level unknown-kind check can't see it because
-  ;; etaoin contributes :console in the same registry. Agents live on
-  ;; dry-run; the test classpath has Playwright, so the probe passes.
+(def ^:private registry-without-playwright-console
+  "Since sl-lam0 every built-in browser adapter contributes all three
+   capture kinds, so the per-adapter gap the lint exists for needs an adapter
+   that lacks one. This registry is the default with Playwright's :console
+   taken away again — standing for any adapter (a custom one, say) that does
+   not contribute a kind another adapter does."
+  (update-in adapters/default-registry [:playwright :capture] dissoc :console))
+
+(deftest test-capture-console-on-playwright-is-supported
+  ;; sl-lam0: a pure-Playwright project with :console configured is no
+  ;; longer the unsupported case — no lint, in dry-run or under --edn.
   (let [{:keys [out err root]}
         (run-in-temp-project {:paths [browser-feature]
                               :step-paths []
@@ -1341,6 +1346,28 @@
                                                :interfaces {:web {:type :web
                                                                   :adapter :playwright}}}
                               :capture {:console :on-failure}
+                              :dry-run true
+                              :edn true})]
+    (is (not (str/includes? err "Capture warning")))
+    (is (empty? (get-in (edn/read-string out) [:diagnostics :capture-lints])))
+    (fs/delete-tree root)))
+
+(deftest test-capture-adapter-unsupported-playwright-dry-run
+  ;; The silent-nothing edge, killed at PLAN time: a project whose only
+  ;; adapter lacks a configured kind learns under dry-run that the kind can
+  ;; never fire there — the registry-level unknown-kind check can't see it
+  ;; because etaoin contributes :console in the same registry. Agents live on
+  ;; dry-run; the test classpath has Playwright, so the probe passes.
+  ;; (Playwright itself has had :console since sl-lam0; the registry here
+  ;; takes it away to keep the gap under test.)
+  (let [{:keys [out err root]}
+        (run-in-temp-project {:paths [browser-feature]
+                              :step-paths []
+                              :config-content {:runner {:step-paths []}
+                                               :interfaces {:web {:type :web
+                                                                  :adapter :playwright}}}
+                              :capture {:console :on-failure}
+                              :adapter-registry registry-without-playwright-console
                               :dry-run true
                               :edn true})]
     (is (not (str/includes? err "Capture warning"))
@@ -1361,6 +1388,7 @@
                                                :interfaces {:web {:type :web
                                                                   :adapter :playwright}}}
                               :capture {:console :on-failure}
+                              :adapter-registry registry-without-playwright-console
                               :dry-run true
                               :no-color true})]
     (is (= 1 (count (re-seq #"kind :console is supported by none of the adapters this run uses \(:playwright\)" err)))
@@ -1447,8 +1475,8 @@
 
 (deftest test-capture-invalid-boundary
   ;; sl-3q9r: the programmatic execute! boundary (CLI input is caught by
-  ;; tools.cli). Config-FILE values are deliberately NOT gated here — they
-  ;; warn-and-inert at resolution (forward compat).
+  ;; tools.cli). A config-FILE value is normalize's since sl-ct0v
+  ;; (test-capture-invalid-config-value-is-a-planning-error).
   (testing "malformed :capture at the execute! boundary is a planning error"
     (doseq [bad [{:screenshot :sometimes} {"screenshot" :never}
                  [:screenshot :never] "screenshot=never"]]

@@ -160,12 +160,13 @@
             (is (= {:file (:hooks fx) :entry :code} (:def-site issue)))
             (is (str/includes? err "Did you mean: {code}?"))
             (is (str/includes? err (str "Produced at: " (:hooks fx))))))
-        (testing "F7 — config key: exit 0 with the warning, the suggested path and the config file"
+        (testing "F7 — config key: exit 2 since sl-ev84 (the Chair 11-24, superseding the
+                  sl-hlkz warning), with the suggested path and the config file"
           (let [{:keys [exit edn-exit err summary]} (run-class fx :green :config-path (:config-misplaced fx))
-                lint (->> summary :diagnostics :config-lints
+                lint (->> summary :planning :errors
                           (filter #(= :config/misplaced-key (:type %))) first)]
-            (is (= 0 exit) err) (is (= 0 edn-exit) (pr-str summary))
-            (is (= [:runner :report :junit-xml] (:suggested-path lint)))
+            (is (= 2 exit) err) (is (= 2 edn-exit) (pr-str summary))
+            (is (= [:runner :report :junit-xml] (get-in lint [:data :suggested-path])))
             (is (= {:file (:config-misplaced fx)} (:def-site lint)))
             (is (str/includes? err "did you mean [:runner :report :junit-xml]?"))
             (is (str/includes? err (str "[" (:config-misplaced fx) "]")))))))))

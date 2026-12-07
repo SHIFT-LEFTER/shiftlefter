@@ -1,0 +1,6 @@
+{:intent "Login"
+ :location {:web {:path "/login"}}
+ :landmark :submit
+ :elements {:email {:bindings {:web {:css "[name='email']"}}}
+            :password {:bindings {:web {:css "[name='password']"}}}
+            :submit {:bindings {:web {:css "button[type='submit']"}}}}}

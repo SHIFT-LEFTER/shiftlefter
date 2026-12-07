@@ -29,6 +29,9 @@
   (fill! [this loc text]
     (swap! calls-atom conj [:fill! loc text])
     this)
+  (type! [this loc text]
+    (swap! calls-atom conj [:type! loc text])
+    this)
   (element-count [_ loc]
     (swap! calls-atom conj [:element-count loc])
     42)
@@ -111,6 +114,16 @@
   (switch-to-next-window! [this]
     (swap! calls-atom conj [:switch-to-next-window!])
     this)
+  (list-windows [this] (bp/list-windows this {}))
+  (list-windows [_ opts]
+    (swap! calls-atom conj [:list-windows opts])
+    [{:handle :w1 :current? true} {:handle :w2 :current? false}])
+  (switch-to-window! [this handle]
+    (swap! calls-atom conj [:switch-to-window! handle])
+    this)
+  (switch-to-window-at! [this rule]
+    (swap! calls-atom conj [:switch-to-window-at! rule])
+    this)
 
   ;; --- Frames ---
   (switch-to-frame! [this loc]
@@ -126,7 +139,12 @@
 
   (query-all-pruned [_ scope locator boundary-css]
     (swap! calls-atom conj [:query-all-pruned scope locator boundary-css])
-    []))
+    [])
+
+  ;; Identity read (sl-37b2): the stub never finds an element.
+  (computed-identity [_ target declared]
+    (swap! calls-atom conj [:computed-identity target declared])
+    {:outcome :absent}))
 
 (defn make-fake-browser []
   (->FakeBrowser (atom [])))
@@ -199,6 +217,14 @@
       (is (identical? b result))
       (is (= [[:fill! loc "test@example.com"]] (get-calls b))))))
 
+(deftest type!-test
+  (testing "type! appends text and returns this (sl-cjpk)"
+    (let [b (make-fake-browser)
+          loc {:q {:css "input[name='q']"}}
+          result (bp/type! b loc "ada")]
+      (is (identical? b result))
+      (is (= [[:type! loc "ada"]] (get-calls b))))))
+
 (deftest element-count-test
   (testing "element-count returns count"
     (let [b (make-fake-browser)
@@ -246,3 +272,27 @@
           (bp/fill! {:q {:css "#pass"}} "secret")
           (bp/click! {:q {:css "#submit"}}))
       (is (= 4 (count (get-calls b)))))))
+
+;; -----------------------------------------------------------------------------
+;; Windows as values (sl-zpau): the one definition of "next"
+;; -----------------------------------------------------------------------------
+
+(deftest next-window-handle-test
+  (testing "the entry after the current one, in list order"
+    (is (= :b (bp/next-window-handle [{:handle :a :current? true} {:handle :b} {:handle :c}])))
+    (is (= :c (bp/next-window-handle [{:handle :a} {:handle :b :current? true} {:handle :c}]))))
+  (testing "wraps to the first"
+    (is (= :a (bp/next-window-handle [{:handle :a} {:handle :b} {:handle :c :current? true}]))))
+  (testing "one window: the same window"
+    (is (= :a (bp/next-window-handle [{:handle :a :current? true}]))))
+  (testing "no window is current (the current one was closed): the FIRST — the recovery"
+    (is (= :a (bp/next-window-handle [{:handle :a} {:handle :b}]))))
+  (testing "no windows: nil"
+    (is (nil? (bp/next-window-handle [])))))
+
+(deftest go-to-next-window-uses-the-two-operations
+  (let [calls (atom [])
+        b (->FakeBrowser calls)]
+    (is (identical? b (bp/go-to-next-window! b)))
+    (is (= [[:list-windows {}] [:switch-to-window! :w2]] @calls)
+        "lists without details, then switches to the next handle")))

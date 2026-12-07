@@ -505,3 +505,21 @@
                      :plan {:plan/pickle {:pickle/id (java.util.UUID/randomUUID)}}
                      :steps []})]
       (is (not (contains? envelope :schedule))))))
+
+(deftest envelope-carries-the-stale-retry-mark
+  ;; sl-g42r: the allowlist admits the step's :stale-retry (the references an
+  ;; action found twice), so the event stream and the HTML report's data
+  ;; island carry it; a step without one has no key.
+  (let [step (fn [extra] (merge {:status :passed
+                                 :step {:step/id #uuid "00000000-0000-0000-0000-000000000003"
+                                        :step/text ":alice clicks Feed.post[2].like"}
+                                 :binding {}}
+                                extra))
+        env (reporter/scenario-envelope
+             {:status :passed
+              :plan {:plan/pickle {:pickle/id #uuid "00000000-0000-0000-0000-000000000002"
+                                   :pickle/name "Likes"}}
+              :steps [(step {:stale-retry ["Feed.post[2].like"]}) (step {})]})]
+    (is (= ["Feed.post[2].like"] (-> env :steps first :stale-retry)))
+    (is (not (contains? (-> env :steps second) :stale-retry)))
+    (is (reporter/edn-safe? env))))

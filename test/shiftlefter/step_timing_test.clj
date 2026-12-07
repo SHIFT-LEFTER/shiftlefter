@@ -61,7 +61,8 @@
 
   (testing "bare ctx degrades to the framework default (REPL free mode)"
     (let [t (step/timing {})]
-      (is (= step/default-timing (select-keys t [:deadline-ms :interval-ms])))
+      (is (= (select-keys step/default-timing [:deadline-ms :interval-ms])
+             (select-keys t [:deadline-ms :interval-ms])))
       (is (= :default (:deadline-source t)))
       (is (= :default (:interval-source t)))))
 
@@ -374,3 +375,51 @@
         (is (pos? (-> r :poll-counts :attempts)))
         (is (= (-> r :error :data :poll-counts) (:poll-counts r))
             "one poll: the record's digest and the step's digest agree")))))
+
+;; -----------------------------------------------------------------------------
+;; timing-value — one key down the same ladder (sl-5ns1, :settle-ms)
+;; -----------------------------------------------------------------------------
+
+(deftest timing-value-walks-the-same-ladder-for-the-settle-time
+  (testing "the framework default when no rung carries :settle-ms"
+    (is (= {:value 500 :source :default} (step/timing-value laddered-ctx :settle-ms {})))
+    (is (= {:value 250 :source :default} (step/timing-value {} :settle-ms {:defaults {:settle-ms 250}}))
+        "a caller default is the bottom rung"))
+  (testing "global, interface and instance rungs, in that precedence"
+    (let [global (assoc laddered-ctx :run/timing {:deadline-ms 2000 :interval-ms 100 :settle-ms 900})]
+      (is (= {:value 900 :source :global} (step/timing-value global :settle-ms {})))
+      (let [iface (assoc-in global [:run/interfaces :web :timing :settle-ms] 700)]
+        (is (= {:value 700 :source :interface} (step/timing-value iface :settle-ms {})))
+        (let [inst (assoc-in iface [:run/interfaces :admin-web :timing :settle-ms] 300)]
+          (is (= {:value 300 :source :instance} (step/timing-value inst :settle-ms {})))
+          (is (= {:value 50 :source :override} (step/timing-value inst :settle-ms {:settle-ms 50}))
+              "an explicit override beats every rung")))))
+  (testing "the verify-class defaults live in step so the executor and `should see` read one number"
+    (is (= {:deadline-ms 3000 :interval-ms 100} step/verify-timing-defaults))))
+
+;; -----------------------------------------------------------------------------
+;; sl-p4cl: a timed-out poll never ends before its deadline in real time
+;; -----------------------------------------------------------------------------
+
+(deftest poll-until-never-times-out-before-its-deadline
+  ;; The kernel once kept time with System/currentTimeMillis, a millisecond-
+  ;; quantized wall clock: floor(now) − floor(start) read the deadline while
+  ;; real time was still under it by the start instant's lost fraction, and a
+  ;; live lower bound caught it (1199 ms against 1200, sl-p4cl). The kernel
+  ;; runs on System/nanoTime now; this bracket encloses it, so every timed-out
+  ;; poll measures at or past its deadline — no slack, no tolerance.
+  (let [deadline-ms 20
+        deadline-ns (* deadline-ms 1000000)
+        one-poll (fn []
+                   (let [t0 (System/nanoTime)
+                         data (try (step/poll-until {} (constantly nil)
+                                                    {:deadline-ms deadline-ms :interval-ms 1})
+                                   (catch clojure.lang.ExceptionInfo e (ex-data e)))]
+                     {:real-ns (- (System/nanoTime) t0) :elapsed-ms (:elapsed-ms data)}))
+        polls (vec (repeatedly 30 one-poll))
+        early (filterv #(< (:real-ns %) deadline-ns) polls)]
+    (is (empty? early)
+        (str (count early) " of 30 timed-out polls ended before the deadline (real ns): "
+             (pr-str (mapv :real-ns early))))
+    (is (every? #(>= (:elapsed-ms %) deadline-ms) polls)
+        "the record's :elapsed-ms is never under :deadline-ms on a timeout")))

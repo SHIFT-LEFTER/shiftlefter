@@ -8,7 +8,7 @@
  *   .feature .feature-name .feature-path
  *   .scenario .scenario-name .tags .tag .duration
  *   .steps .step .step-status .step-text .macro-marker .error-detail
- *   .diagnostics .run-footer
+ *   .diagnostics .warnings .run-footer
  * Status modifiers: .st-passed .st-failed .st-error .st-unobserved .st-pending .st-skipped .st-held
  * State: body.failures-only, .scenario.red, .feature.has-red
  */
@@ -477,6 +477,14 @@ body {
   margin-bottom: 0.2rem;
 }
 
+/* sl-54jn: the error class (assertion / sut / observation) as a detail
+   line — the console's gray `class:` continuation, never the row's word. */
+.error-detail .error-class {
+  font-size: 0.75rem;
+  opacity: 0.75;
+  margin-bottom: 0.2rem;
+}
+
 .error-detail pre {
   margin: 0;
   white-space: pre-wrap;
@@ -486,19 +494,22 @@ body {
 
 /* ---- diagnostics & footer ------------------------------------------- */
 
-.diagnostics {
+.diagnostics,
+.warnings {
   margin: 2rem 0 0;
   padding: 0.75rem 1rem;
   border: 1px solid var(--pending);
   border-radius: 6px;
 }
 
-.diagnostics h2 {
+.diagnostics h2,
+.warnings h2 {
   font-size: 0.95rem;
   margin: 0 0 0.4rem;
 }
 
-.diagnostics ul {
+.diagnostics ul,
+.warnings ul {
   margin: 0;
   padding-left: 1.2rem;
   font-size: 0.85rem;
@@ -514,7 +525,8 @@ body {
   font-size: 0.9rem;
 }
 
-.diagnostics h3 {
+.diagnostics h3,
+.warnings h3 {
   font-size: 0.85rem;
   margin: 0.8rem 0 0.3rem;
   color: var(--fg-muted);
@@ -595,4 +607,167 @@ body.failures-only .feature:not(.has-red) {
 .toc-no-page {
   font-size: 0.85rem;
   opacity: 0.6;
+}
+
+/* sl-37b2: identity findings under a step row (warn-level, never the verdict) */
+.identity-finding {
+  margin: 0.25rem 0 0 1.75rem;
+  font-size: 0.85em;
+  color: #8a6d00;
+}
+.identity-kind {
+  font-weight: 600;
+  margin-right: 0.5rem;
+  text-transform: lowercase;
+}
+.identity-message {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* ---- derived denials (sl-beaw, S23): a view of the :matrix record ---- */
+
+.matrix {
+  margin: 2rem 0 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.matrix h2 {
+  font-size: 1rem;
+  margin: 0 0 0.4rem;
+}
+
+.matrix h3 {
+  font-size: 0.85rem;
+  margin: 1rem 0 0.3rem;
+  color: var(--fg-muted);
+}
+
+.matrix-status {
+  margin-left: 0.6rem;
+  padding: 0.1rem 0.5rem;
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--bg);
+  background: var(--skipped);
+}
+
+.matrix-status.mx-ran {
+  background: var(--passed);
+}
+
+.matrix-status.mx-aborted {
+  background: var(--error);
+}
+
+.matrix-group,
+.matrix-headline,
+.matrix-note,
+.matrix-failures {
+  font-size: 0.85rem;
+  color: var(--fg-muted);
+}
+
+.matrix-group {
+  margin-left: 0.6rem;
+  font-weight: normal;
+}
+
+.matrix-bounds,
+.matrix-sessions {
+  margin: 0.4rem 0;
+  padding-left: 1.2rem;
+  font-size: 0.85rem;
+}
+
+.matrix-bound-label {
+  color: var(--fg-muted);
+}
+
+.matrix-session-type {
+  font-weight: 600;
+}
+
+.matrix-sessions .mx-unprovisioned,
+.matrix-sessions .mx-aborted {
+  color: var(--failed);
+}
+
+.matrix-sessions .mx-degraded {
+  color: var(--error);
+}
+
+.matrix-grid {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.25rem 0 0.75rem;
+  font-size: 0.85rem;
+}
+
+.matrix-grid th,
+.matrix-grid td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.4rem 0.6rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.matrix-grid thead th {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.matrix-name {
+  white-space: nowrap;
+}
+
+.matrix-recognition {
+  display: block;
+  font-size: 0.75rem;
+  font-weight: normal;
+  color: var(--fg-muted);
+}
+
+.matrix-check + .matrix-check {
+  margin-top: 0.4rem;
+}
+
+.matrix-verdict {
+  font-weight: 600;
+}
+
+.mx-match .matrix-verdict {
+  color: var(--passed);
+}
+
+.mx-fail .matrix-verdict {
+  color: var(--failed);
+}
+
+.mx-degraded .matrix-verdict {
+  color: var(--error);
+}
+
+.mx-muted .matrix-verdict {
+  color: var(--pending);
+}
+
+.matrix-expected,
+.matrix-instance,
+.matrix-revisit,
+.matrix-seen {
+  font-size: 0.78rem;
+  color: var(--fg-muted);
+}
+
+.matrix-seen {
+  font-family: var(--mono);
+}
+
+.matrix-none {
+  color: var(--fg-muted);
 }

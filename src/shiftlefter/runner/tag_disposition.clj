@@ -47,7 +47,7 @@
 (s/def ::selected? boolean?)
 (s/def ::reason (s/nilable map?))
 ;; The scheduling facet (sl-q9wp): {:serial? true :reason :tag|:costume|
-;; :shared-impl}. This seam only ever produces :reason :tag (the @serial
+;; :cdp-attach|:shared-impl}. This seam only ever produces :reason :tag (the @serial
 ;; tag); the auto-serial gates in runner/schedule.clj produce the same
 ;; facet shape from plan inspection — the scheduler consumes one facet
 ;; and never knows why.
@@ -57,7 +57,7 @@
 ;; so its name rides the reason for the notice line and derived-scheduling
 ;; surfacing.
 (s/def :shiftlefter.schedule/reason
-  (s/or :source #{:tag :costume :shared-impl}
+  (s/or :source #{:tag :costume :cdp-attach :shared-impl}
         :hook (s/tuple #{:hook} string?)))
 (s/def ::schedule (s/keys :req-un [:shiftlefter.schedule/serial?
                                    :shiftlefter.schedule/reason]))

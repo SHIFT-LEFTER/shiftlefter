@@ -1,0 +1,13 @@
+;; Self-contained mini-project: pulls in the shiftlefter framework from the
+;; repo root via :local/root. Running `clj -M:demo` from THIS directory means
+;; cwd = example root, so the sl/ project (config, glossary, features, intents)
+;; resolves correctly. (Same convention as examples/04–06; the coordinate is
+;; build.clj's `com.shiftlefter/shiftlefter`.)
+{:deps {com.shiftlefter/shiftlefter {:local/root "../.."}}
+
+ :aliases
+ {:demo {:main-opts ["-m" "shiftlefter.core" "run" "sl/features/"]}
+  ;; The counterexample: a feature that navigates straight to a parametric
+  ;; region. It is a planning error by design, so it is only ever PLANNED
+  ;; (--dry-run): the error prints, nothing opens, no browser needed.
+  :counterexample {:main-opts ["-m" "shiftlefter.core" "run" "--dry-run" "sl/counterexample/"]}}}

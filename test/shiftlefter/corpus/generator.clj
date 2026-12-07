@@ -100,7 +100,7 @@
 (s/def :corpus.scenario/feature-file string?)
 (s/def :corpus.scenario/feature-name string?)
 (s/def :corpus.scenario/tags (s/coll-of string? :kind vector?))
-;; :error = a step throws (scenario :failed, JUnit <error>); :hook-error = a
+;; :error = a step throws (scenario :failed, JUnit <failure> — sl-54jn); :hook-error = a
 ;; lifecycle hook throws (scenario-level :error, sl-esq) — distinct outcomes
 ;; with distinct report shapes, so the verifier branches on them separately.
 (s/def :corpus.scenario/expected-status

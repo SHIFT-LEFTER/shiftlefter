@@ -1,0 +1,6 @@
+;; Sessions — the self-rooted side: the collection has NO :selector and falls
+;; back to Session's own :root (§7.5).
+{:intent "Sessions"
+ :elements {}
+ :root {:web {:css "[data-testid='sessions']"}}
+ :collections {:active {:intent "Session" :cardinality :many}}}

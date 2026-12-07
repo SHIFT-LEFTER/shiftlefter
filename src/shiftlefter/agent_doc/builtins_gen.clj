@@ -77,12 +77,16 @@
    this doc, so a :location slot says whether it takes an intent ref, a
    literal URL, a {binding} token, or several)."
   [frame-kw {:keys [args pattern implicit-object object-kind location-refs?
-                    arg-kinds]}]
+                    arg-kinds note]}]
   (str "- frame `" frame-kw "` — schema (not a step): " pattern
        (when (seq args)
          (str " — args " (str/join ", " (map #(arg-cell % arg-kinds) args))))
        (when implicit-object
          (str " — implicit object `" implicit-object "`"))
+       ;; sl-d5c4: a frame whose reading differs by design between the
+       ;; browser backends says so here and points at the errata
+       (when note
+         (str " — note: " note))
        (when object-kind
          (str " — O: " (case object-kind
                          :location (if location-refs?

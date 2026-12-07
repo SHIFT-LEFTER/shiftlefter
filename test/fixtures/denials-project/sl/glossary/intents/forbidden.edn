@@ -1,0 +1,6 @@
+;; A signature region: the :denied/forbidden class recognizes it. No door,
+;; so its landmark is the whole recognizer (S11: a region with no address
+;; is recognized by its landmark alone).
+{:intent "Forbidden"
+ :landmark :notice
+ :elements {:notice {:bindings {:web {:css "[data-testid='forbidden']"}}}}}

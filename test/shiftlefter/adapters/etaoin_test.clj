@@ -8,7 +8,9 @@
    never {:ok :closed} — a silent success here left chromedriver + Chrome
    orphans running for days."
   (:require [clojure.test :refer [deftest is testing]]
-            [shiftlefter.adapters.etaoin :as etaoin]))
+            [etaoin.api :as eta]
+            [shiftlefter.adapters.etaoin :as etaoin]
+            [shiftlefter.webdriver.etaoin.session :as session]))
 
 (deftest close-browser-rejects-the-wrapped-map
   (testing "create-browser's wrapped {:ok {...}} result is the wrong shape"
@@ -68,3 +70,29 @@
       (is (true? (:headless opts)))
       (is (= "/fake/chromedriver" (:path-driver opts)))
       (is (= etaoin/automation-hygiene-prefs (:prefs opts))))))
+
+(deftest a-throw-after-the-browser-is-up-quits-it
+  ;; sl-bznf (a), Warden B07: the factory answered {:error} and dropped a
+  ;; live ChromeDriver, Chrome and profile, once per scenario — reachable
+  ;; through a page-load timeout of "soon". Whoever creates a browser owns
+  ;; it until it is handed over. No browser starts: eta/chrome is stubbed.
+  (let [driver {:type :chrome :session "s1" :fake true}
+        quit (atom [])]
+    (doseq [[what redefs] [["the page-load timeout" {#'eta/set-page-load-timeout (fn [& _] (throw (ex-info "bad timeout" {})))}]
+                           ["the profile-directory read" {#'session/profile-dir-of (fn [_] (throw (ex-info "no ps" {})))}]]]
+      (testing what
+        (reset! quit [])
+        (with-redefs-fn (merge {#'eta/chrome (fn [_] driver)
+                                #'session/profile-dir-of (constantly nil)
+                                #'session/quit-driver! (fn [d] (swap! quit conj d) {:ok :quit})}
+                               redefs)
+          (fn []
+            (let [r (etaoin/create-browser {:headless true :page-load-timeout-ms 5})]
+              (is (= :adapter/create-failed (get-in r [:error :type])))
+              (is (= [driver] @quit) "the driver that was made is quit, once"))))))
+    (testing "no browser made (eta/chrome threw): nothing to quit"
+      (reset! quit [])
+      (with-redefs [eta/chrome (fn [_] (throw (ex-info "no chromedriver" {})))
+                    session/quit-driver! (fn [d] (swap! quit conj d) {:ok :quit})]
+        (is (:error (etaoin/create-browser {:headless true})))
+        (is (= [] @quit))))))

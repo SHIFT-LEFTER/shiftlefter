@@ -1,0 +1,6 @@
+;; Flips between its content and the access error and never settles.
+;; Not in expectations.edn: adding it makes the run red (unclassified) on purpose.
+{:intent "Restless"
+ :location {:web {:path "/access/restless"}}
+ :landmark :content
+ :elements {:content {:bindings {:web {:css "#restless-content"}}}}}

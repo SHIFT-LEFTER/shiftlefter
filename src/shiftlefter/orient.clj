@@ -133,7 +133,8 @@
      ["## Project checks"
       ""
       (str "Checked: config, glossaries, step files, stepdefs against the"
-           " glossary, macros, setup declarations.")
+           " glossary, macros, setup declarations, hooks.clj, expectations.edn"
+           " (the same project checks `sl run --dry-run` makes).")
       (str "Not checked: your features — orient does not read them."
            " `sl run --dry-run` (under Validate / run) is the gate for features.")
       ""]
@@ -199,7 +200,9 @@
   "Render project orientation. Returns a CLI exit code.
 
    - 0: oriented successfully (thin or --edn), or no-config bootstrap.
-   - 1: project found but the projection failed to load (`:status :error`).
+   - 1: project found but the projection's `:status` is :error. The same
+        in both forms (sl-j2c3): `--edn` prints the whole projection
+        value, then exits 1.
    - 2: orient cannot resolve a usable context (ambiguous config).
 
    `project-context` is the resolved sl-a4a context dispatch already built."
@@ -226,9 +229,12 @@
 
       :else
       (let [projection-value (projection/build-projection project-context)]
+        ;; sl-j2c3: one exit ladder for both forms. `--edn` used to exit 0
+        ;; whatever the projection said, so an agent gating on the exit
+        ;; code read a broken project as fine; the whole value is still
+        ;; printed either way.
         (if edn
-          (do (emit-edn! projection-value) (flush) 0)
-          (do
-            (print (render-thin projection-value))
-            (flush)
-            (if (= :error (:status projection-value)) 1 0)))))))
+          (emit-edn! projection-value)
+          (print (render-thin projection-value)))
+        (flush)
+        (if (= :error (:status projection-value)) 1 0)))))

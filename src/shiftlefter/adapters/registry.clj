@@ -54,6 +54,20 @@
                         rather than at the failing instant. A kind absent
                         from this map is a no-op for this adapter's
                         capabilities, never an error.
+   - `:config-spec`  — optional spec name (sl-6q0n, was sl-djlc's
+                        `:config-keys` set): an `s/keys` spec of the
+                        interface `:config` this adapter's factory reads —
+                        both the closed key set and each value's shape.
+                        Any other key in that `:config` is a planning
+                        error (`:config/unknown-interface-key`), and so is
+                        a value its key's spec refuses
+                        (`:config/invalid-interface-config`), instead of a
+                        setting silently not applied. The framework adds
+                        the keys it reads itself (`:base-url`). Absent =
+                        that adapter's interfaces are not checked. Read at
+                        PLANNING, from `default-registry`; an adapter name
+                        a setup.clj group declares in `:adapters` is the
+                        project's own and is not checked (sl-6q0n).
 
    The suite-load lint (sl-unz) consults `:provides` post-bind when a
    stepdef declares `:requires-protocols`; if any required protocol is
@@ -85,7 +99,8 @@
             [shiftlefter.adapters.playwright :as playwright]
             [shiftlefter.adapters.sms-mock :as sms-mock]
             [shiftlefter.adapters.twilio :as twilio]
-            [shiftlefter.sms.adapter-hooks :as sms-hooks]))
+            [shiftlefter.sms.adapter-hooks :as sms-hooks]
+            [shiftlefter.spec-keys :as spec-keys]))
 
 ;; -----------------------------------------------------------------------------
 ;; Specs — the registry-entry contract (sl-wntk)
@@ -125,11 +140,37 @@
 (s/def ::requires-class string?)
 (s/def ::requires-dep string?)
 (s/def ::not-bundled-note string?)
+;; sl-6q0n (was sl-djlc's :config-keys set): the interface :config this
+;; adapter READS, as ONE declaration — a spec name whose `s/keys` form is the
+;; closed key set (`config-keys-by-adapter` derives it with spec-keys) and
+;; each value's shape. Planning refuses any other key
+;; (:config/unknown-interface-key) and a value its spec refuses
+;; (:config/invalid-interface-config). Optional: an entry without it is not
+;; checked. :adapter-opts is one such key; its CONTENTS are checked against
+;; :adapter-opts-spec.
+(s/def ::config-spec qualified-keyword?)
+;; sl-0jjj: the keys of an interface's `[:config :adapter-opts]` this
+;; adapter READS, as ONE declaration — a spec name whose `s/keys` form is
+;; both the closed key set (`adapter-opts-by-adapter` derives it from the
+;; form) and each key's value shape. Planning refuses any other key
+;; (:config/unknown-adapter-opt) and a value that fails its spec
+;; (:config/invalid-adapter-opts). Optional, like :config-spec.
+(s/def ::adapter-opts-spec qualified-keyword?)
+;; sl-3j7c (answers sl-bbqb): how this adapter WEARS a costume — attaches
+;; to the costume's already-running Chrome on its debug port instead of
+;; launching a browser. `(fn [interface-config port] -> {:ok {:browser
+;; <IBrowser> :release (fn []) :alive? (fn [] -> bool|nil) :dead-connection?
+;; (fn [ex browser] -> bool)}} | {:error {...}})` — `browser` is the
+;; attach's browser that threw (sl-iq8l). :release ends the attach WITHOUT
+;; closing the costume's Chrome. Its presence IS the capability flag: an
+;; adapter without it cannot wear a costume.
+(s/def ::costume-attach (s/with-gen ifn? #(sgen/return (fn [_config _port] {:error {:type :test}}))))
 
 (s/def ::adapter-entry
   (s/keys :req-un [::factory ::cleanup ::provides]
           :opt-un [::impl-key ::on-provision ::capture
-                   ::requires-class ::requires-dep ::not-bundled-note]))
+                   ::requires-class ::requires-dep ::not-bundled-note
+                   ::config-spec ::adapter-opts-spec ::costume-attach]))
 
 (s/def ::registry (s/map-of keyword? ::adapter-entry))
 
@@ -141,6 +182,135 @@
 (s/def ::factory-result
   (s/or :ok (s/keys :req-un [::ok])
         :error (s/keys :req-un [::error])))
+
+;; -----------------------------------------------------------------------------
+;; What each bundled adapter reads from its interface :config (sl-6q0n)
+;; -----------------------------------------------------------------------------
+
+;; Typed: a string "false" is truthy (the browser ran headless), a string
+;; timeout reached etaoin as a string, a non-map :adapter-opts was never
+;; read. :members' value has its own message (config/validate-playwright-
+;; members); its spec here is the same set.
+(s/def :shiftlefter.adapters.config/headless boolean?)
+(s/def :shiftlefter.adapters.config/adapter-opts map?)
+(s/def :shiftlefter.adapters.config/page-load-timeout-ms pos-int?)
+(s/def :shiftlefter.adapters.config/members #{:current :found})
+(s/def :shiftlefter.adapters.config/from-number string?)
+(s/def :shiftlefter.adapters.config/account-sid string?)
+(s/def :shiftlefter.adapters.config/auth-token string?)
+(s/def ::etaoin-config
+  (s/keys :opt-un [:shiftlefter.adapters.config/headless
+                   :shiftlefter.adapters.config/adapter-opts
+                   :shiftlefter.adapters.config/page-load-timeout-ms]))
+(defn cdp-endpoint?
+  "Whether `v` is an address connectOverCDP takes (sl-xh38): a string that
+   starts http://, https://, ws:// or wss:// and names a host. A bare port
+   or host:port is not one."
+  [v]
+  (boolean (and (string? v) (re-matches #"(?:https?|wss?)://\S+" v))))
+;; sl-xh38: attach to a running Chromium or Electron app instead of
+;; launching a browser. What may not sit beside it has its own message
+;; (config/validate-playwright-cdp-endpoint).
+(s/def :shiftlefter.adapters.config/cdp-endpoint
+  (s/with-gen cdp-endpoint? #(sgen/return "http://127.0.0.1:9222")))
+(s/def ::playwright-config
+  (s/keys :opt-un [:shiftlefter.adapters.config/headless
+                   :shiftlefter.adapters.config/adapter-opts
+                   :shiftlefter.adapters.config/members
+                   :shiftlefter.adapters.config/cdp-endpoint]))
+(s/def ::sms-mock-config
+  (s/keys :opt-un [:shiftlefter.adapters.config/from-number]))
+(s/def ::sms-twilio-config
+  (s/keys :opt-un [:shiftlefter.adapters.config/account-sid
+                   :shiftlefter.adapters.config/auth-token
+                   :shiftlefter.adapters.config/from-number]))
+
+;; -----------------------------------------------------------------------------
+;; What each bundled browser adapter reads from :adapter-opts (sl-0jjj)
+;; -----------------------------------------------------------------------------
+
+;; Playwright: launch-playwright-browser and launch-options read exactly
+;; these three. Every other key was merged into a map nobody read (how
+;; :channel went unread until sl-3lq4). :members is refused on its own
+;; (sl-74hq, config/validate-playwright-members), so it is not here.
+(s/def :shiftlefter.adapters.playwright.opts/browser-type #{:chromium :firefox :webkit})
+(s/def :shiftlefter.adapters.playwright.opts/channel string?)
+(s/def :shiftlefter.adapters.playwright.opts/headless boolean?)
+(s/def ::playwright-adapter-opts
+  (s/keys :opt-un [:shiftlefter.adapters.playwright.opts/browser-type
+                   :shiftlefter.adapters.playwright.opts/channel
+                   :shiftlefter.adapters.playwright.opts/headless]))
+
+;; Etaoin: :adapter-opts reach etaoin.api/chrome UNTRANSLATED, so the keys
+;; it reads are etaoin's own option surface — read off the etaoin-source
+;; for the version pinned in deps.edn (etaoin-opts-read-at, below; a test
+;; fails when the pin moves and this does not): -create-driver,
+;; -run-driver*, -run-driver and -connect-driver. ShiftLefter itself reads
+;; :path-driver (chromedriver discovery) and :prefs (the hygiene merge).
+;; Values are typed where the shape is certain, any? elsewhere; :size's
+;; message is config/validate-etaoin-size-opt's (the map-form did-you-mean).
+(def etaoin-opts-read-at
+  "The etaoin version whose source the ::etaoin-adapter-opts key list was
+   read from (sl-0jjj). Re-read the four launch functions and update both
+   when deps.edn's etaoin pin changes; `etaoin-opts-pin-test` holds them
+   equal."
+  "1.1.43")
+(s/def :shiftlefter.adapters.etaoin.opts/host string?)
+(s/def :shiftlefter.adapters.etaoin.opts/port pos-int?)
+(s/def :shiftlefter.adapters.etaoin.opts/webdriver-url string?)
+(s/def :shiftlefter.adapters.etaoin.opts/locator string?)
+(s/def :shiftlefter.adapters.etaoin.opts/dev any?)
+(s/def :shiftlefter.adapters.etaoin.opts/env map?)
+(s/def :shiftlefter.adapters.etaoin.opts/log-level any?)
+(s/def :shiftlefter.adapters.etaoin.opts/log-stdout any?)
+(s/def :shiftlefter.adapters.etaoin.opts/log-stderr any?)
+(s/def :shiftlefter.adapters.etaoin.opts/args-driver (s/coll-of string? :kind sequential?))
+(s/def :shiftlefter.adapters.etaoin.opts/path-driver string?)
+(s/def :shiftlefter.adapters.etaoin.opts/download-dir string?)
+(s/def :shiftlefter.adapters.etaoin.opts/path-browser string?)
+(s/def :shiftlefter.adapters.etaoin.opts/driver-log-level any?)
+(s/def :shiftlefter.adapters.etaoin.opts/post-stop-fns
+  (s/with-gen (s/coll-of ifn? :kind sequential?) #(sgen/return [(fn [_driver] nil)])))
+(s/def :shiftlefter.adapters.etaoin.opts/webdriver-failed-launch-retries nat-int?)
+(s/def :shiftlefter.adapters.etaoin.opts/url string?)
+(s/def :shiftlefter.adapters.etaoin.opts/size
+  (s/with-gen (s/and sequential? #(= 2 (count %)) #(every? pos-int? %))
+    #(sgen/tuple (sgen/large-integer* {:min 1 :max 4000}) (sgen/large-integer* {:min 1 :max 4000}))))
+(s/def :shiftlefter.adapters.etaoin.opts/args (s/coll-of string? :kind sequential?))
+(s/def :shiftlefter.adapters.etaoin.opts/prefs map?)
+(s/def :shiftlefter.adapters.etaoin.opts/proxy map?)
+(s/def :shiftlefter.adapters.etaoin.opts/profile string?)
+(s/def :shiftlefter.adapters.etaoin.opts/headless boolean?)
+(s/def :shiftlefter.adapters.etaoin.opts/user-agent string?)
+(s/def :shiftlefter.adapters.etaoin.opts/capabilities map?)
+(s/def :shiftlefter.adapters.etaoin.opts/load-strategy (s/or :keyword keyword? :string string?))
+(s/def ::etaoin-adapter-opts
+  (s/keys :opt-un [:shiftlefter.adapters.etaoin.opts/host
+                   :shiftlefter.adapters.etaoin.opts/port
+                   :shiftlefter.adapters.etaoin.opts/webdriver-url
+                   :shiftlefter.adapters.etaoin.opts/locator
+                   :shiftlefter.adapters.etaoin.opts/dev
+                   :shiftlefter.adapters.etaoin.opts/env
+                   :shiftlefter.adapters.etaoin.opts/log-level
+                   :shiftlefter.adapters.etaoin.opts/log-stdout
+                   :shiftlefter.adapters.etaoin.opts/log-stderr
+                   :shiftlefter.adapters.etaoin.opts/args-driver
+                   :shiftlefter.adapters.etaoin.opts/path-driver
+                   :shiftlefter.adapters.etaoin.opts/download-dir
+                   :shiftlefter.adapters.etaoin.opts/path-browser
+                   :shiftlefter.adapters.etaoin.opts/driver-log-level
+                   :shiftlefter.adapters.etaoin.opts/post-stop-fns
+                   :shiftlefter.adapters.etaoin.opts/webdriver-failed-launch-retries
+                   :shiftlefter.adapters.etaoin.opts/url
+                   :shiftlefter.adapters.etaoin.opts/size
+                   :shiftlefter.adapters.etaoin.opts/args
+                   :shiftlefter.adapters.etaoin.opts/prefs
+                   :shiftlefter.adapters.etaoin.opts/proxy
+                   :shiftlefter.adapters.etaoin.opts/profile
+                   :shiftlefter.adapters.etaoin.opts/headless
+                   :shiftlefter.adapters.etaoin.opts/user-agent
+                   :shiftlefter.adapters.etaoin.opts/capabilities
+                   :shiftlefter.adapters.etaoin.opts/load-strategy]))
 
 ;; -----------------------------------------------------------------------------
 ;; Default Registry
@@ -162,6 +332,13 @@
                 :cleanup  etaoin/close-browser
                 :impl-key :browser
                 :provides [:shiftlefter.browser.protocol/IBrowser]
+                ;; sl-6q0n (sl-djlc): what etaoin/create-browser reads off :config.
+                :config-spec ::etaoin-config
+                ;; sl-0jjj: what etaoin reads from :adapter-opts
+                :adapter-opts-spec ::etaoin-adapter-opts
+                ;; sl-3j7c: wears a costume through a WebDriver session
+                ;; attached by debuggerAddress.
+                :costume-attach etaoin/attach-costume
                 ;; sl-3q9r: the browser capture kinds. :console is the
                 ;; destructive drain (returns-and-clears, Chrome/Edge only
                 ;; — capture-console no-ops legibly elsewhere).
@@ -173,6 +350,13 @@
                 :cleanup  playwright/close-browser
                 :impl-key :browser
                 :provides [:shiftlefter.browser.protocol/IBrowser]
+                ;; sl-6q0n (sl-djlc): what playwright/create-browser reads off :config.
+                :config-spec ::playwright-config
+                ;; sl-0jjj: what playwright reads from :adapter-opts
+                :adapter-opts-spec ::playwright-adapter-opts
+                ;; sl-3j7c: wears a costume through connectOverCDP, on the
+                ;; browser's DEFAULT context (a new context is logged out).
+                :costume-attach playwright/attach-costume
                 ;; Supported but NOT bundled in the run classpath/uberjar
                 ;; (sl-gcdu): config load probes :requires-class and fails
                 ;; with a not-bundled error naming :requires-dep. Keep the
@@ -181,13 +365,16 @@
                 ;; docs/INSTALL-TIERS.md § Using Playwright (sl-wgnw) —
                 ;; three pin sites, one version.
                 :requires-class "com.microsoft.playwright.Playwright"
-                :requires-dep "com.microsoft.playwright/playwright {:mvn/version \"1.50.0\"}"
-                :not-bundled-note "the driver bundle alone is ~200MB"
-                ;; sl-sehc: the pull-at-capture kinds. No :console — impossible
-                ;; in the drain shape (no browser-side buffer; Playwright
-                ;; console messages are listener events); the subscription-
-                ;; shape design is sl-lam0.
+                :requires-dep "com.microsoft.playwright/playwright {:mvn/version \"1.65.0\"}"
+                :not-bundled-note "the driver bundle alone is ~230MB"
+                ;; sl-sehc: the pull-at-capture kinds. sl-lam0: :console is
+                ;; the subscription shape — Playwright has no browser-side
+                ;; log, so a listener attached at session birth fills a
+                ;; buffer of ours and capture-console drains THAT
+                ;; (returns-and-clears, like the WebDriver drain).
                 :capture  {:screenshot  {:fn playwright/capture-screenshot}
+                           :console     {:fn playwright/capture-console
+                                         :scenario-scoped? true}
                            :page-source {:fn playwright/capture-page-source}}}
    ;; sl-uv3r: both SMS factories return the bundle {:sms impl
    ;; :from-number ...}; :impl-key extracts the protocol object for steps
@@ -198,12 +385,44 @@
                 :impl-key     :sms
                 :provides     [:shiftlefter.sms.protocol/ISMS
                                :shiftlefter.sms.protocol/ISMSInbound]
+                :config-spec  ::sms-mock-config
                 :on-provision sms-hooks/set-scenario-start-ts}
    :sms-twilio {:factory      twilio/create-sms
                 :cleanup      twilio/close-sms
                 :impl-key     :sms
                 :provides     [:shiftlefter.sms.protocol/ISMS]
+                :config-spec  ::sms-twilio-config
                 :on-provision sms-hooks/set-scenario-start-ts}})
+
+(defn config-keys-by-adapter
+  "`{adapter-name {config-key spec}}` for every entry of `registry` that
+   declares `:config-spec` (sl-6q0n; sl-djlc) — the table
+   `config/normalize` checks an interface's `:config` against, keys and
+   values. Entries that declare none are absent, so their interfaces are
+   not checked."
+  ([] (config-keys-by-adapter default-registry))
+  ([registry]
+   (into {}
+         (keep (fn [[adapter-name entry]]
+                 (when-let [spec (and (map? entry) (:config-spec entry))]
+                   (when-let [ks (spec-keys/keys-of spec)]
+                     [adapter-name ks]))))
+         registry)))
+
+(defn adapter-opts-by-adapter
+  "`{adapter-name {:spec spec :keys {key qualified-spec}}}` for every entry
+   of `registry` that declares `:adapter-opts-spec` (sl-0jjj) — the table
+   `config/normalize` checks an interface's `[:config :adapter-opts]`
+   against. Entries that declare none are absent, so their interfaces'
+   :adapter-opts are not checked."
+  ([] (adapter-opts-by-adapter default-registry))
+  ([registry]
+   (into {}
+         (keep (fn [[adapter-name entry]]
+                 (when-let [spec (and (map? entry) (:adapter-opts-spec entry))]
+                   (when-let [ks (spec-keys/keys-of spec)]
+                     [adapter-name {:spec spec :keys ks}]))))
+         registry)))
 
 ;; -----------------------------------------------------------------------------
 ;; Registry Validation (sl-wntk) — legible boundary errors for custom registries
@@ -216,7 +435,8 @@
    the boundary check exists to kill. Unknown-key detection pairs with the
    spec (config-lint / doctor precedent)."
   #{:factory :cleanup :impl-key :provides :on-provision :capture
-    :requires-class :requires-dep :not-bundled-note})
+    :requires-class :requires-dep :not-bundled-note :config-spec
+    :adapter-opts-spec :costume-attach})
 
 (defn- entry-problems
   "Problems with one registry entry: spec violations (legible s/explain-str)
@@ -313,6 +533,25 @@
               :adapter adapter-name
               :known (vec (keys registry))}})))
 
+(defn costume-attach
+  "The named adapter's `:costume-attach` fn (sl-3j7c), or nil when the
+   adapter is unknown or cannot wear a costume."
+  ([adapter-name]
+   (costume-attach adapter-name default-registry))
+  ([adapter-name registry]
+   (get-in registry [adapter-name :costume-attach])))
+
+(defn adapters-without-costume-attach
+  "The adapters KNOWN to `registry` (default: `default-registry`) that
+   cannot wear a costume — the set the config lint and the derived-denials
+   planner's guard refuse a costume on (sl-bbqb, sl-3j7c). An adapter the
+   registry does not know is not in it: a project's own registry arrives
+   from setup.clj after planning, so planning cannot say (the sl-djlc
+   bound); provisioning refuses at run time instead."
+  ([] (adapters-without-costume-attach default-registry))
+  ([registry]
+   (into #{} (for [[k entry] registry :when (nil? (:costume-attach entry))] k))))
+
 (defn known-adapters
   "Returns list of known adapter names from the registry."
   ([]
@@ -401,6 +640,38 @@
           :data {:interface interface-name
                  :adapter adapter-name
                  :requires-class cls}})))))
+
+
+(defn adapter-availability-errors
+  "Probe every configured interface's adapter for classpath availability
+   (sl-gcdu). An adapter that is supported-but-not-bundled (registry declares
+   `:requires-class`, e.g. :playwright) with its dependency absent is a
+   dead-end config: it would load clean and only fail per-scenario at
+   provisioning. Returns a vector of `:config/adapter-not-bundled` errors
+   (empty when all adapters are available), sorted by interface name for
+   stable output.
+
+   `interfaces` is the config's interface map (`config/get-interfaces`).
+   The probe asks what is reachable on the classpath NOW, each call; it is
+   not a fact recorded when the jar was built.
+
+   ONE fn for both surfaces (sl-j2c3, parity rule 1): the run's config
+   stage and the projection (`sl orient`) both call it, so they cannot
+   disagree about the same config.
+
+   Shape-safe (sl-a7sx, Warden W-B2): a non-map `interfaces` or a non-map
+   entry is normalize's error to name (:config/invalid-interface(s)); this
+   probe returns [] for them instead of throwing on the destructure."
+  [interfaces]
+  (if-not (map? interfaces)
+    []
+    (->> interfaces
+         (sort-by (comp name key))
+         (into []
+               (keep (fn [[iface-name iface-cfg]]
+                       (when (map? iface-cfg)
+                         (adapter-unavailable-error
+                          iface-name (:adapter iface-cfg)))))))))
 
 (defn on-provision
   "Return the adapter's `:on-provision` hook fn, or nil.
@@ -500,6 +771,8 @@
    - Success: Result from adapter's factory (typically {:ok {...}})
    - Error: {:error {:type :adapter/unknown ...}} if adapter not found
    - Error: Result from factory on creation failure
+   - Error: {:error {:type :adapter/factory-threw ...}} when the factory
+     throws (sl-1xen)
 
    Examples:
    ```clojure
@@ -512,7 +785,20 @@
    (let [adapter (get-adapter adapter-name registry)]
      (if (:error adapter)
        adapter
-       ((:factory adapter) config)))))
+       ;; sl-1xen: a factory is user code when a project supplies the
+       ;; adapter; its throw is that scenario's failed provisioning (exit
+       ;; 4), never a runner crash (exit 3). Under parallel provisioning an
+       ;; escaped throw also lost the sibling interface that DID come up:
+       ;; returned as {:error}, the eager phase's ctx merge (sl-uu7x)
+       ;; hands it to cleanup.
+       (try
+         ((:factory adapter) config)
+         (catch Throwable t
+           {:error {:type :adapter/factory-threw
+                    :adapter adapter-name
+                    :message (str "adapter " (pr-str adapter-name) " :factory threw: "
+                                  (.getName (class t)) ": " (ex-message t))
+                    :cause (.getName (class t))}}))))))
 
 ;; The instrumentable face of the factory contract (sl-wntk): under test
 ;; instrumentation the :args spec shape-checks every custom registry that

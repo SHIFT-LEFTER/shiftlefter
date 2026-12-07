@@ -287,3 +287,51 @@
            (mapv #(dissoc % :scenario/name :scenario/id) (:failures summary)))
         "the XPASS failure entry carries the imperative; the held scenario contributes none")
     (is (= "Fixed" (-> summary :failures first :scenario/name)))))
+
+;; -----------------------------------------------------------------------------
+;; sl-ne6x — an :assertion-classed throw is a VERDICT on the JUnit surface
+;; -----------------------------------------------------------------------------
+
+(def ^:private assertion-error
+  ;; The verify-step poll-timeout shape VERBATIM: the step loop's
+  ;; :step/exception envelope around a :step/poll-timeout whose
+  ;; never-answered history inherited :assertion from the last signal
+  ;; (stepdefs.browser/classify-assertion → step/inherited-error-class).
+  {:type :step/exception
+   :message (str "Timed out after 3006ms (deadline 3000ms via default, interval 100ms)"
+                 " — Cart.items[-1].status should see text 'removed'."
+                 " Last error: Expected element text to contain 'removed' but was 'in cart'")
+   :exception-class "clojure.lang.ExceptionInfo"
+   :data {:type :step/poll-timeout :elapsed-ms 3006 :deadline-ms 3000
+          :deadline-source :default :interval-ms 100
+          :poll-counts {:attempts 30 :answered 0 :threw 30 :observation-throws 0}
+          :last-error {:message "Expected element text to contain 'removed' but was 'in cart'"
+                       :type :browser/assertion-failed
+                       :data {:expected "removed" :actual "in cart"
+                              :error/class :assertion}}
+          :error/class :assertion}
+   :error/class :assertion})
+
+(defn- assertion-scenario []
+  (reporter/scenario-envelope
+   {:status :failed
+    :duration-ms 3.0
+    :plan {:plan/pickle (pickle "Removed")}
+    :steps [{:step {:step/keyword "Then"
+                    :step/text "Cart.items[-1].status should see text 'removed'"}
+             :status :failed :duration-ms 3.0 :error assertion-error}]}))
+
+(deftest junit-assertion-class-is-a-failure
+  ;; Before sl-ne6x the :exception-class stamp alone decided the tag, so a
+  ;; verify step that timed out on its assertion was <error> in JUnit and
+  ;; ERROR in the HTML report while the console and the counts said FAILED.
+  (let [xml-str (ju/build-document [(assertion-scenario) (sut-scenario)] run-ctx)
+        parsed (xml/parse (java.io.ByteArrayInputStream. (.getBytes ^String xml-str "UTF-8")))]
+    (is (str/includes? xml-str "<failure type=\"step/poll-timeout\"")
+        "an :assertion-classed throw is a verdict — <failure>, typed by the signal")
+    (is (not (str/includes? xml-str "type=\"clojure.lang.ExceptionInfo\" message=\"Cart"))
+        "the exception class never types the assertion's element")
+    (is (zero? (count (re-seq #"<error\b" xml-str)))
+        "sl-54jn: the :sut throw is a <failure> too — exit-1 territory; <error> is exit 4's")
+    (is (str/includes? xml-str "<failure type=\"clojure.lang.ExceptionInfo\" message=\"[SUT error] the checkout completes -- HTTP 500\""))
+    (is (= :testsuites (:tag parsed)) "still parses")))

@@ -102,7 +102,7 @@ the upside and the gaps.
 | 2 | **New vs. existing** | Authoring new behavior. | Porting a production Cucumber/Selenium suite as-is → step code won't transfer; until its steps are typed the suite plans as unshifted (exit 2). |
 | 3 | **Who maintains tests** | Agents (esp. multiple models) + humans sharing one vocabulary. | A team that needs everything in their host language with zero Clojure. |
 | 4 | **Scenario shape** | Multiple actors, or web + SMS together. | Single linear single-actor flows (works, just less upside). |
-| 5 | **Reporting** | Console, machine-readable EDN, CI-ingestible JUnit XML (`--junit-xml`), or a self-contained HTML report (`--html`). | Need JSON or a custom report format today. |
+| 5 | **Reporting** | Console, machine-readable EDN, a self-contained HTML report (`--html`), or JUnit XML for a CI that reads it (`--junit-xml`). | Need JSON or a custom report format today. |
 | 6 | **Fixtures/hooks** | Before/After hooks via `hooks.clj` + `@hook=` tags; test data set up in a step or a Before hook; tag selection (`--tags`/`--skip-tags`) covers subset runs. | Need first-class declarative fixtures now (hooks are the escape hatch, not the destination). |
 
 **Verdict:** strong on 1–4 → **strong fit**. A gap on 5 or 6 but yes on 1–2 →

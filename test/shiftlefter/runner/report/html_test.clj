@@ -194,22 +194,34 @@
       (is (= ":</script><script>alert(1)</script>"
              (-> island :scenarios first :steps first :error :data :got))))))
 
-(deftest island-guard-aborts-on-unescapable-token
-  ;; Defense-in-depth (sl-27uh, Tower 2026-07-10): (keyword "x<" "script")
-  ;; genuinely round-trips EDN — it passes edn-safe? and sails through scrub
-  ;; untouched — yet prints :x</script, raw. EDN has no \uXXXX escapes inside
-  ;; keyword/symbol tokens, so the only safe move is a loud abort (reporter
-  ;; invariant 4): never emit a breakable island.
-  (doseq [hostile [(keyword "x<" "script") (keyword "a<!--b")]]
+(deftest an-unescapable-token-is-carried-as-a-string-never-a-throw
+  ;; sl-ktzu (Warden A32): (keyword "x<" "script") genuinely round-trips EDN
+  ;; — it passes edn-safe? and sails through scrub untouched — yet prints
+  ;; :x</script, raw, and EDN has no \uXXXX escapes inside a token. The
+  ;; guard used to THROW (exit 3, no HTML, the verdict lost). Now the token
+  ;; rides as its pr-str string, which escape-island escapes: never a
+  ;; breakable island, never a reporter throw.
+  (doseq [hostile [(keyword "x<" "script") (keyword "a<!--b") (symbol "s</x")]]
     (testing (pr-str hostile)
       (is (reporter/edn-safe? hostile)
           "precondition: the token is genuinely EDN-native; scrub passes it")
-      (let [e (is (thrown? clojure.lang.ExceptionInfo
-                           (html/island-edn {:run-ctx {:x hostile}
-                                             :scenarios []
-                                             :diagnostics nil
-                                             :summary {}})))]
-        (is (= :report/island-integrity (:type (ex-data e))))))))
+      (let [edn-str (html/island-edn {:run-ctx {:x hostile :k {hostile [hostile]}}
+                                      :scenarios []
+                                      :diagnostics nil
+                                      :summary {}})
+            back (edn/read-string edn-str)]
+        (is (not (re-find #"</|<!--" edn-str)) "nothing in the island can end the script element")
+        (is (= (pr-str hostile) (get-in back [:run-ctx :x])) "the token arrives as its printed string")
+        (is (= [(pr-str hostile)] (get-in back [:run-ctx :k (pr-str hostile)])))))))
+
+(deftest the-backstop-degrades-instead-of-throwing
+  ;; Should a violation ever survive the token pass, the island is written
+  ;; again with every keyword, symbol and character as a string: a form
+  ;; that cannot carry a raw '<' outside a string literal.
+  (let [edn-str (with-redefs [html/stringify-breaking-tokens identity]
+                  (html/island-edn {:run-ctx {:x (keyword "x<" "script")} :scenarios [] :diagnostics nil :summary {}}))]
+    (is (not (re-find #"</|<!--" edn-str)))
+    (is (= ":x</script" (get-in (edn/read-string edn-str) [":run-ctx" ":x"])))))
 
 (deftest ansi-stripped-from-island-strings
   (let [[_doc island] (doc-and-island
@@ -366,7 +378,71 @@
       (is (str/includes? js "xpassCount + \" xpass\""))
       (let [css (slurp (io/resource "report/report.css"))]
         (is (str/includes? css ".held-list"))
-        (is (str/includes? css ".ref-link"))))))
+        (is (str/includes? css ".ref-link"))))
+    (testing "sl-54jn: every row says the scenario verdict word — a :failed
+              scenario is FAILED however its step failed; the class is detail"
+      (is (str/includes? js "if (status === \":failed\") {\n    return \"st-failed\";")
+          "the scenario row: :failed is FAILED, no exception-class fork")
+      (is (not (str/includes? js "thrownUnclassified"))
+          "the JUnit-borrowed thrown→ERROR split is gone from the viewer")
+      (is (str/includes? js "const statusClass = \"st-\" + (status || \":unknown\").slice(1);")
+          "the step row says the step's own status word")
+      (is (str/includes? js "const ERROR_CLASS_GLOSS = {"))
+      (is (str/includes? js "el(\"div\", \"error-class\", \"class: \" + errorClass.slice(1)")
+          "the class renders as a detail line under the step")
+      (is (str/includes? (slurp (io/resource "report/report.css")) ".error-class")
+          "the class line is styled"))))
+
+(deftest the-matrix-record-rides-the-island-and-the-renderer-draws-it
+  ;; sl-beaw (S23): the record on the summary reaches the island untouched;
+  ;; the renderer has a section for it — bounds first, two grids apart.
+  (let [record {:status :ran :group "app" :reason nil
+                :bounds {:unmeasured ["Reports"] :regions-no-door ["Nav"]}
+                :sessions [{:subject :guest :interface :web :status :provisioned :login {:kind :anonymous :ms 100}}]
+                :pages [{:page "Admin" :recognition :landmark :any? false :allowed [:admin]
+                         :denied [{:subject :guest :expected :denied/redirect :interface :web}]}]
+                :controls []
+                :checks [{:check :denial :page "Admin" :subject :guest :interface :web :expected :denied/redirect
+                          :expected-from :default :expected-at 2 :door "/admin"
+                          :seen {:outcome :named :answer :denied/redirect :first-seen-ms 0 :settled-ms 500}
+                          :verdict :match}]
+                :result {:exit-code 0 :page-denials {:of 1 :demonstrated 1 :vacuous 0}}}
+        [_ island] (doc-and-island [] :summary (assoc run-summary :matrix record :scenario-exit-code 1))]
+    (is (= record (get-in island [:summary :matrix])))
+    (is (= 1 (get-in island [:summary :scenario-exit-code])))
+    (let [js (slurp (io/resource "report/report.js"))
+          css (slurp (io/resource "report/report.css"))]
+      (is (str/includes? js "function renderMatrix(summary)"))
+      (is (str/includes? js "const matrix = renderMatrix(summary);") "wired into render()")
+      (is (str/includes? js "k(matrix, \":bounds\")") "the bounds are read…")
+      (is (< (str/index-of js "// the bounds FIRST (R8)") (str/index-of js "matrixGrid(\"Pages\""))
+          "…and rendered before the grids")
+      (is (str/includes? js "matrixGrid(\"Controls\", controlLines,") "the controls grid is its own (its rows rendered in report_smoke_test, sl-g58b)")
+      (is (str/includes? js "\":session-aborted\": \"session aborted before its proof closed\""))
+      (testing "rework 2: a cell's word is what was seen, its colour whether that was expected"
+        (is (str/includes? js "function cellWord(check)"))
+        (is (str/includes? js "cell.appendChild(el(\"div\", \"matrix-verdict\", cellWord(c)));"))
+        (is (str/includes? js "if (answer === \":present\") word = \"shown\";"))
+        (is (str/includes? js "word = k(check, \":expected\") === \":present\" ? \"shown, disabled\" : \"disabled\";")
+            "S16 (sl-tf6n): a disabled control's word, and a shown check's 'shown, disabled' (pin P1)")
+        (is (str/includes? js "word = \"let in\";"))
+        (is (str/includes? js "word = \"refused · \" +"))
+        (is (str/includes? js "if (verdict !== \":match\") word += \" — \" + (VERDICT_WORDS[verdict]")
+            "the verdict's name rides beside a word that was not expected")
+        (is (str/includes? js "if (!seen || k(seen, \":outcome\") !== \":named\") return verdictText(check);")
+            "no seen answer: the verdict's own words"))
+      (is (str/includes? js "startsWith(\"shiftlefter.\")") "R1: the first ShiftLefter frame beside an aborted session")
+      (testing "sl-c809: the scope line last in the bounds; a dead app's counts and login"
+        (is (str/includes? js "if (k(bounds, \":scope\")) row(\"scope\", k(bounds, \":scope\"));"))
+        (is (< (str/index-of js "row(\"object\", k(bounds, \":object-sentence\")") (str/index-of js "row(\"scope\", k(bounds, \":scope\"))")))
+        (is (< (str/index-of js "row(\"flashes\", k(bounds, \":flash-sentence\"))") (str/index-of js "row(\"scope\", k(bounds, \":scope\"))"))
+            "sl-3z0k: the flashes line before the scope line")
+        (is (str/includes? js "\"; the page's landmark was showing to \"") "sl-3z0k: a seen flash, in words")
+        (is (str/includes? js "\" unobserved\""))
+        (is (str/includes? js "UNOBSERVED (the app never answered the login; degrades the run, exit 4): ")))
+      (is (not (str/includes? js "addEventListener(\"click\", () => matrix")) "nothing interactive")
+      (is (str/includes? css ".matrix-grid"))
+      (is (str/includes? css ".mx-fail .matrix-verdict")))))
 
 (deftest hold-family-island-carries-the-records
   ;; sl-190x: the island is the renderer's only input — the :held and
@@ -443,7 +519,7 @@
 (deftest write-failure-throws
   ;; A path whose parent is an existing FILE cannot be mkdir'd or written —
   ;; spit throws, and on-run-end must let it propagate.
-  (let [tmp (java.io.File/createTempFile "sl-html" ".notdir")
+  (let [tmp (doto (java.io.File/createTempFile "sl-html" ".notdir") (.deleteOnExit))
         bad-path (str (.getPath tmp) "/report.html")
         r (html/make-reporter {:path bad-path})]
     (reporter/on-run-start r run-ctx)

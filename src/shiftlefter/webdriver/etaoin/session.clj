@@ -22,8 +22,153 @@
    - `:webdriver/close-failed` — close operation failed
    - `:webdriver/create-failed` — session creation failed
    - `:webdriver/connect-failed` — connection to existing Chrome failed"
-  (:require [etaoin.api :as eta]
+  (:require [clojure.string :as str]
+            [etaoin.api :as eta]
             [shiftlefter.webdriver.etaoin.browser :as browser]))
+
+;; -----------------------------------------------------------------------------
+;; Ending a session without leaving its profile behind (sl-hvi0)
+;;
+;; ChromeDriver makes a temporary browser profile for each session and
+;; removes it when the session ends — but it finishes removing it a few tens
+;; of milliseconds AFTER it answers the session delete (measured: 23 to 30
+;; ms). Etaoin's `quit` deletes the session and kills the ChromeDriver
+;; process tree the moment the answer arrives, so every clean close lost
+;; that race and left the profile in the system temp directory: one per
+;; browser session, 8 MB and up, until a disk filled. `quit!` below is
+;; `eta/quit` with the one missing step: let ChromeDriver finish first.
+;; -----------------------------------------------------------------------------
+
+(def ^:dynamic *profile-wait-ms*
+  "How long `quit!` waits for ChromeDriver to remove a session's profile
+   directory before stopping it anyway. Fixed (no config key): the measured
+   need is tens of milliseconds, and expiry is reported, never an error."
+  5000)
+
+(def ^:private profile-poll-ms 10)
+
+(def ^:private fallback-grace-ms
+  "The pause used when the profile directory could not be read from the
+   process tree (see `quit!`)."
+  250)
+
+(defn- driver-process-handle
+  "The java ProcessHandle of the ChromeDriver process etaoin started for
+   this driver, or nil (no process: we did not start it)."
+  ^java.lang.ProcessHandle [eta-driver]
+  (when-let [p (:process eta-driver)]
+    (let [proc (or (:proc p) p)]
+      (when (instance? Process proc)
+        (.toHandle ^Process proc)))))
+
+(defn- browser-handles
+  "The processes BELOW the ChromeDriver we started, right now. Nothing
+   outside that process's own descendants is ever looked at."
+  [eta-driver]
+  (if-let [h (driver-process-handle eta-driver)]
+    (vec (iterator-seq (.iterator (.descendants h))))
+    []))
+
+(defn- temp-profile-name?
+  "True for a directory NAME ChromeDriver gives a temporary profile it made
+   itself (and will remove): `org.chromium.Chromium.scoped_dir.XXXXXX` on
+   macOS, `.org.chromium.Chromium.XXXXXX` on Linux, `scoped_dirN_N` on
+   Windows. A profile directory the project chose (`--user-data-dir` through
+   :adapter-opts) is not ChromeDriver's to remove and is never waited for."
+  [dir]
+  (boolean (re-find #"(?:^\.?org\.chromium\.Chromium\.|scoped_dir)"
+                    (.getName (java.io.File. (str dir))))))
+
+(defn- user-data-dir-arg [^java.lang.ProcessHandle h]
+  (let [info (.info h)
+        args (or (some-> (.orElse (.arguments info) nil) seq)
+                 (some-> (.orElse (.commandLine info) nil) (str/split #"\s+")))]
+    (some #(when (str/starts-with? % "--user-data-dir=")
+             (subs % (count "--user-data-dir=")))
+          args)))
+
+(defn profile-dir-of
+  "The temporary profile directory of this driver's session, read from OUR
+   OWN process tree: the browser ChromeDriver launched carries
+   `--user-data-dir=<directory>` on its command line. Returns the path, or
+   nil when we did not start this ChromeDriver, no browser process is under
+   it, its arguments cannot be read, or the directory is not one of
+   ChromeDriver's own temporary profiles. Read while the browser is alive
+   (the adapter does it right after the session is created)."
+  [eta-driver]
+  (let [dir (some user-data-dir-arg (browser-handles eta-driver))]
+    (when (and dir (temp-profile-name? dir))
+      dir)))
+
+(defn- await-gone!
+  "Wait until `dir` no longer exists, at most *profile-wait-ms*. → true when
+   gone, false on expiry."
+  [dir]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long *profile-wait-ms*)))
+        f (java.io.File. (str dir))]
+    (loop []
+      (cond (not (.exists f)) true
+            (>= (System/nanoTime) deadline) false
+            :else (do (Thread/sleep (long profile-poll-ms)) (recur))))))
+
+(defn- await-exited!
+  "Wait until every handle has exited, at most *profile-wait-ms*."
+  [handles]
+  (let [deadline (+ (System/nanoTime) (* 1000000 (long *profile-wait-ms*)))]
+    (loop []
+      (when (and (some #(.isAlive ^java.lang.ProcessHandle %) handles)
+                 (< (System/nanoTime) deadline))
+        (Thread/sleep (long profile-poll-ms))
+        (recur)))))
+
+(defn quit!
+  "End a raw etaoin driver's session and, if etaoin started its ChromeDriver,
+   stop that process — WITHOUT leaving the session's profile directory
+   behind (sl-hvi0). Use this wherever `eta/quit` would be used.
+
+   For a ChromeDriver WE started (the driver map holds its `:process`):
+   1. the session is deleted (`eta/disconnect-driver`);
+   2. we wait until the session's temporary profile directory is gone, at
+      most `*profile-wait-ms*` (5 s; ChromeDriver needs tens of
+      milliseconds). The directory is `profile-dir` when the caller recorded
+      it at session start (opts), else `profile-dir-of` now;
+   3. ChromeDriver is stopped. This is in a `finally`: a session delete that
+      throws still stops the process, as `eta/quit` does (and then there is
+      no wait — the session did not end cleanly, nothing is being removed).
+   If the wait expires, ONE line on stderr names the directory left behind,
+   and the quit still succeeds: a slow machine must not fail a run.
+
+   When the directory is not known but browser processes were under our
+   ChromeDriver (their arguments could not be read): we wait for those
+   processes to exit, then a fixed 250 ms, then stop. Best effort; the
+   directory cannot be checked, so nothing is reported.
+
+   For a ChromeDriver we did NOT start (a `:webdriver-url` session, or one
+   attached to a running Chrome): nothing changes. We never stopped that
+   process, so it finishes its own clean-up; there is no wait.
+
+   Throws what the session delete throws, after the stop."
+  ([eta-driver] (quit! eta-driver nil))
+  ([eta-driver {:keys [profile-dir]}]
+   (if-not (:process eta-driver)
+     (eta/quit eta-driver)
+     (let [handles (browser-handles eta-driver)
+           dir (or profile-dir (profile-dir-of eta-driver))]
+       (try
+         (eta/disconnect-driver eta-driver)
+         (cond
+           dir
+           (when-not (await-gone! dir)
+             (binding [*out* *err*]
+               (println (str "ShiftLefter: ChromeDriver did not remove its profile directory "
+                             dir " within " *profile-wait-ms*
+                             " ms of the session ending; it is left behind."))))
+
+           (seq handles)
+           (do (await-exited! handles)
+               (Thread/sleep (long fallback-grace-ms))))
+         (finally
+           (eta/stop-driver eta-driver)))))))
 
 ;; -----------------------------------------------------------------------------
 ;; Pure Functions
@@ -140,8 +285,8 @@
 
    Examples:
    ```clojure
-   ;; Chrome already running on port 9222
-   (connect-to-existing! {:port 9222})
+   ;; Chrome already running on port 51234
+   (connect-to-existing! {:port 51234})
    ;; => {:ok {...} :browser #EtaoinBrowser{...} :etaoin-driver {...}}
    ```"
   [{:keys [port path-driver] :as opts}]
@@ -157,8 +302,9 @@
                   :session session-id
                   :debug-port port
                   :connected-via :debugger-address}
-          ;; Create EtaoinBrowser for protocol operations
-          etaoin-browser (browser/make-etaoin-browser eta-driver)]
+          ;; Create EtaoinBrowser for protocol operations. An attach to a
+          ;; running Chrome cannot know its frame (sl-scrc, C1).
+          etaoin-browser (browser/make-etaoin-browser eta-driver {:frame-unknown? true})]
       {:ok driver
        :browser etaoin-browser
        :etaoin-driver eta-driver})
@@ -173,9 +319,10 @@
 
    Takes the `:etaoin-driver` value `create-session!`/`connect-to-existing!`
    return — the map holding the spawned `:process` — NOT this ns's own
-   driver maps (those go through `close-session!`). etaoin's `quit` stops
+   driver maps (those go through `close-session!`). `quit!` stops
    the process in a `finally`, so the process dies even when the session
-   delete throws; quitting an already-dead driver is therefore a safe
+   delete throws (and waits for ChromeDriver to remove the session's
+   profile directory first, sl-hvi0); quitting an already-dead driver is therefore a safe
    no-op. For a session attached to an existing Chrome via
    debuggerAddress, chromedriver does not close the browser on session
    delete — the attached Chrome survives (the costume-reap requirement).
@@ -187,7 +334,7 @@
   (if-not eta-driver
     {:ok :quit}
     (try
-      (eta/quit eta-driver)
+      (quit! eta-driver)
       {:ok :quit}
       (catch Throwable t
         {:error {:type :webdriver/quit-failed

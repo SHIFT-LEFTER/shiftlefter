@@ -1,0 +1,4 @@
+;; A :cardinality :one collection that finds two: document-scoped, so both
+;; carts answer — :intent/ambiguous-collection naming the declaration.
+{:intent "Header"
+ :collections {:cart {:intent "Cart" :cardinality :one}}}

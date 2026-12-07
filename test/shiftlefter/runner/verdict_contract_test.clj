@@ -360,6 +360,19 @@
     (is (= 1 (compute {:counts {:passed 1 :failed 1}} false)) "1 beats 0")
     (is (= 0 (compute {:counts {:passed 2}} false)))))
 
+(deftest an-interrupted-scenario-is-not-a-measurement
+  ;; sl-900i: a scenario held because its thread was interrupted mid-step
+  ;; was never measured — exit 4, as an aborted run is; a held @blocked
+  ;; failure (as claimed) still moves nothing
+  (let [compute #'core/compute-exit-code]
+    (is (= 4 (compute {:counts {:passed 1 :held 1}
+                       :scenarios [{:status :passed} {:status :skipped :held {:reason :interrupted :after-step 1}}]}
+                      false)))
+    (is (= 0 (compute {:counts {:passed 1 :held 1}
+                       :scenarios [{:status :passed} {:status :skipped :held {:reason :blocked}}]}
+                      false))
+        "only an interrupt; a held @blocked scenario never moves the code")))
+
 (deftest suite-aggregation-worst-wins-2-4-1-0
   (let [suite #'core/compute-suite-exit-code]
     (is (= 2 (suite [0 4 1 2])) "2 wins the suite (pre-execution exclusive)")

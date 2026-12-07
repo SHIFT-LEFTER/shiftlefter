@@ -115,10 +115,15 @@
 ;; contexts keep their historical shape (the sl-l9nj precedent).
 (s/def ::seed pos-int?)
 
+;; sl-pc58: the pause after each step in ms — present only on a paced run
+;; (step durations leave it out; scenario and run wall clocks hold it, so
+;; the record says so). Same key on the run summary.
+(s/def ::step-delay-ms pos-int?)
+
 (s/def ::run-ctx
   (s/keys :req-un [::run-id]
           :opt-un [::started-at ::version ::project-name ::selection
-                   ::results-dir ::artifacts-root ::seed]))
+                   ::results-dir ::artifacts-root ::seed ::step-delay-ms]))
 
 (s/def ::scenario-result
   ;; The per-scenario envelope: today's execute-suite result map for one
@@ -178,6 +183,29 @@
     (str (count binding-errors) " binding error(s): "
          (str/join ", " (distinct (map (comp name :type) binding-errors))))))
 
+(defn vocabulary-errors-phrase
+  "The sibling segment for the :error-level SVO issues that held a scenario
+   under --hold-unplannable (sl-gsua): `1 vocabulary error(s):
+   unknown-object` — same counting and naming rule as
+   `binding-errors-phrase`. nil when the entry carries no
+   :vocabulary-errors."
+  [{:keys [vocabulary-errors]}]
+  (when (seq vocabulary-errors)
+    (str (count vocabulary-errors) " vocabulary error(s): "
+         (str/join ", " (distinct (map (comp name :type) vocabulary-errors))))))
+
+(defn held-cause-phrase
+  "Every cause segment an :unplannable held entry carries beyond its
+   undefined/ambiguous counts, joined by `, ` — vocabulary errors first
+   (the typo), binding errors second; nil when it carries neither, so the
+   undefined/ambiguous-only phrase stays byte-identical. The one join the
+   console held line and the JUnit <skipped> message both use."
+  [entry]
+  (let [segments (keep identity [(vocabulary-errors-phrase entry)
+                                 (binding-errors-phrase entry)])]
+    (when (seq segments)
+      (str/join ", " segments))))
+
 (defn planning-held
   "The run-level :held entries for scenarios that never ran (sl-6wh9
    --hold-unplannable, sl-190x @wip/@skip) — the ones a reporter renders
@@ -189,7 +217,7 @@
 (s/def ::run-summary
   (s/keys :req-un [::run-id ::exit-code ::counts
                    :shiftlefter.runner.run/status]
-          :opt-un [::dropped-events ::results-path ::halted]))
+          :opt-un [::dropped-events ::results-path ::halted ::step-delay-ms]))
 
 (def ^:private safe-token-part-re
   ;; Fast-path charset for keyword/symbol name parts (sl-27uh): names made
@@ -344,6 +372,14 @@
                               ;; polled.
                               (:poll-counts step-result)
                               (assoc :poll-counts (:poll-counts step-result))
+                              ;; Identity findings (sl-37b2): plain maps of
+                              ;; keywords and strings; absent when none.
+                              (:identity-findings step-result)
+                              (assoc :identity-findings (:identity-findings step-result))
+                              ;; Stale retries (sl-g42r): a vector of the
+                              ;; step's reference strings; absent when none.
+                              (:stale-retry step-result)
+                              (assoc :stale-retry (:stale-retry step-result))
                               (:error step-result)
                               (assoc :error (error-envelope (:error step-result)))
                               ;; Attachment refs (sl-l9nj) — pure data by
@@ -372,7 +408,7 @@
      (assoc :xpass (:xpass scenario-result))
      ;; Derived-scheduling surfacing (sl-esq round-5 unification): effective
      ;; non-default scheduling with its reason — {:serial? true :reason
-     ;; :costume|:shared-impl|[:hook name]|:tag} — so a report reader can
+     ;; :costume|:cdp-attach|:shared-impl|[:hook name]|:tag} — so a report reader can
      ;; see a scenario ran exclusively and WHY. Retrofits the costume/
      ;; shared-impl reasons, which previously surfaced only as a stderr
      ;; notice. Absent for default-scheduled scenarios.

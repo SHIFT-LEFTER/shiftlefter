@@ -99,6 +99,21 @@ belong inside `:start`. The `:adapters` declaration is what keeps that preview
 honest for custom registries: dry-run binds against the declared shapes, and
 the registry `:start` returns is verified to match them.
 
+The registry `:start` returns is laid over the built-in adapters, by adapter
+name, a whole entry at a time. An adapter you name replaces the built-in of
+that name outright: nothing of the built-in entry survives unless your entry
+carries it, so build on the default entry (`(update reg/default-registry
+:sms-mock merge {...})`) when you mean to change one key. A built-in you
+leave out is still there. So a group can replace a built-in adapter and can
+never remove one, and `sl orient`, the dry run and the run agree on which
+adapters a project has.
+
+One bound to know: the keys in an interface's `:config` are checked at
+planning only for the bundled adapters. An adapter your registry supplies
+is not checked, because its registry arrives from `:start`, after planning;
+a misspelled key in its `:config` is simply handed to your factory, which is
+the place to refuse it.
+
 Honesty line: `setup.clj` is the sanctioned answer for run-level lifecycle
 today, and it works as described — but its full polish pass (failure-semantics
 documentation, a config spec, plan-shape lints, a dedicated page) is scheduled,
@@ -190,17 +205,35 @@ What the policy buys over a hand-rolled After hook:
   evidence. Already-red scenarios keep their status; the ref records the
   miss visibly.
 
-Kind support is adapter-level. The WebDriver backend (`:etaoin`)
-provides all three kinds (`:console` is a Chrome/Edge capability — other
-drivers no-op legibly). The Playwright backend provides `:screenshot`
-and `:page-source`; it does **not** provide `:console`, and that is a
-design fact, not a gap in effort: capture reads are destructive *drains*
-of a browser-side buffer, and Playwright has no browser-side console
-buffer to drain — its console messages are listener events delivered at
-fire time, so a pull-at-capture-time read finds nothing. Console capture
-for Playwright needs a subscription-shaped capture kind (attach a
-listener, buffer framework-side, drain our buffer); that design is
-sl-lam0.
+Kind support is adapter-level. Both browser backends provide all three
+kinds. On the WebDriver backend (`:etaoin`) `:console` is a Chrome/Edge
+capability — other drivers no-op legibly.
+
+**`:console` means slightly different things on the two backends.** Same
+config key, two sources:
+
+- **WebDriver reads the browser's log.** Each capture drains what the
+  browser has kept since the last read; the browser decides what it keeps.
+- **Playwright reads ours.** Playwright has no browser-side log to read
+  back — a console message is an event, delivered when it fires — so
+  ShiftLefter listens from the moment the session starts and keeps what it
+  hears: the newest 1000 messages per browser. If more than that arrive
+  between two captures, the oldest are dropped and the captured file's
+  **first line says how many** (`DROPPED 100 earlier message(s): the buffer
+  keeps the newest 1000`). The listener is on the browser context, so a tab
+  the application opens is heard too.
+
+Either way a capture returns exactly the lines since the previous one, so
+`:every-step` puts each line in one step's file. The file has one entry
+per message, `LEVEL source where text`. An uncaught exception in the page
+is included on both backends: WebDriver writes it as `SEVERE javascript …
+Uncaught Error: …`, Playwright as `SEVERE page-error Error: …`. Playwright's
+level words are mapped to WebDriver's (`log` and `info` → `INFO`,
+`warning` → `WARNING`, `error` → `SEVERE`, `debug` → `DEBUG`; any other is
+written as itself). The **text** of a message is each tool's own rendering
+and differs: `console.log('two', 'args', 3)` is `"two" "args" 3` under
+WebDriver and `two args 3` under Playwright; a logged object is `Object`
+under WebDriver and a preview (`{a: 1, b: Array(2)}`) under Playwright.
 
 **Composition is per capability, checked per group.** A capture kind
 fires on each live capability whose adapter supports it and is a quiet
@@ -219,8 +252,9 @@ config line, both truths. Two warnings keep this honest (under `--edn` both ride
 - A configured kind that exists but is supported by **none of the
   adapters a group actually uses** warns per group at *plan* time
   (`:capture/adapter-unsupported`) — it appears in `--dry-run` previews
-  too, so a pure-Playwright project with `:console` configured hears
-  that nothing is coming *before* a browser opens, and in a mixed
+  too, so a project whose only adapter lacks a configured kind (a custom
+  adapter, an SMS-only group with `:screenshot` set) hears
+  that nothing is coming *before* anything opens, and in a mixed
   multi-group run the warning names exactly the group whose evidence
   will be missing.
 
